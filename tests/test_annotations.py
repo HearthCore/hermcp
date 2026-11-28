@@ -8,8 +8,8 @@ regenerated and reviewed on purpose.
 
 What the hints must guarantee:
   * readOnlyHint=true never pairs with destructiveHint (the spec's own rule), and every tool
-    whose hint says read-only really is declared read and cannot mutate;
-  * the four tools that are declared read and still write are annotated as writes — that
+    whose hint says read-only really is declared read and decides no state;
+  * the five tools that are declared read and still write are annotated as writes — that
     mismatch is the point of the audit, and it is named here so it cannot rot;
   * an open-world hint is set exactly for the tools that do their own network I/O;
   * `tools/list` serves title + annotations, and a read-scoped key is offered nothing that
@@ -33,6 +33,7 @@ GOLDEN = json.loads((TESTS / "golden_tool_annotations.json").read_text(encoding=
 #: against their tier, never re-tiered. Each one is the reason for an entry in OVERRIDES.
 READ_DECLARED_MUTATORS = {
     "inbox_ack": "C-i",          # marks this consumer's inbox events read
+    "inbox_poll": "C-i",         # registers this consumer and freezes its floor
     "inbox_push": "C",           # appends events to another consumer's inbox
     "session_card_set": "C-i",   # registers/updates a session card
     "hermes_call": "G",          # dispatches any tool in the caller's scope
@@ -139,6 +140,21 @@ def test_dangerous_tools_are_destructive_and_not_read_only(reg):
             assert t.annotations.destructive and not t.annotations.read_only, name
 
 
+def test_the_overwrite_group_shares_one_destructive_class(reg):
+    """Review round 1 (#105): the same overwrite semantics must not be split across classes.
+
+    `sessions_rename`, `cron_edit`, `profiles_rename` and `config_set` all overwrite something
+    that already exists, so they carry the same `D-i`. The reversible boolean flags next to them
+    stay `C-i` — that is the rule the class legend in docs/tool-annotations.md states.
+    """
+    for name in ("sessions_rename", "cron_edit", "profiles_rename", "config_set", "config_unset"):
+        assert reg.tools[name].annotations.code == "D-i", name
+    for name in ("tools_enable", "tools_disable", "mcp_enable", "mcp_disable", "cron_pause",
+                 "sessions_pin", "sessions_archive"):
+        assert reg.tools[name].annotations.code == "C-i", name
+        assert not reg.tools[name].annotations.destructive, name
+
+
 def test_open_world_is_set_exactly_for_the_tools_with_own_network_io(reg):
     got = {n for n, t in reg.tools.items() if t.annotations.open_world}
     assert got == OPEN_WORLD, (sorted(got - OPEN_WORLD), sorted(OPEN_WORLD - got))
@@ -174,16 +190,19 @@ def test_tools_list_serves_title_and_annotations(happ):
     assert any(row["annotations"]["readOnlyHint"] is False for row in listed)
 
 
-def test_a_read_key_is_offered_only_read_only_tools_except_the_documented_two(happ):
-    """`tools/list` varies per key, so a read key sees no claim of writing — with two exceptions,
-    both annotated truthfully: `hermes_call` dispatches (destructive) and `inbox_ack` marks the
-    key's own inbox events read. Neither can mutate anything else: the scope gate decides."""
+def test_a_read_key_is_offered_only_read_only_tools_except_the_documented_three(happ):
+    """`tools/list` varies per key, so a read key sees no claim of writing — with three exceptions,
+    all annotated truthfully: `hermes_call` dispatches (destructive), `inbox_ack` marks the key's own
+    inbox events read, and `inbox_poll` registers the consumer and freezes its floor. None of them
+    can mutate anything else: the scope gate decides."""
     c, tok = _client(happ, access="read")
     listed = {row["name"]: row for row in _tools_list(c, tok)}
     writing = sorted(n for n, row in listed.items() if not row["annotations"]["readOnlyHint"])
-    assert writing == ["hermes_call", "inbox_ack"], writing
+    assert writing == ["hermes_call", "inbox_ack", "inbox_poll"], writing
     assert listed["hermes_call"]["annotations"]["destructiveHint"] is True
     assert listed["inbox_ack"]["annotations"]["idempotentHint"] is True
+    assert listed["inbox_poll"]["annotations"]["idempotentHint"] is True
+    assert listed["hermes_status"]["annotations"]["readOnlyHint"] is True   # digest writes no read state
     assert "inbox_push" not in listed            # needs the explicit inbox_push scope
     assert "config_set" not in listed
 

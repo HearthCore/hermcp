@@ -138,6 +138,11 @@ def render_annotations(out: Path) -> Path:
        "(`access`, `toolsets`, `deny_tools`, plus the explicit `approvals`, `dangerous`, "
        "`secrets_write`, `inbox_push` flags), and `tools/list` only advertises what that key may "
        "use. Never read a permission out of a hint.\n")
+    from_tier = sum(1 for t in tools if t.name not in A.OVERRIDES)
+    A_(f"{from_tier} of {len(tools)} tools take the four hints straight from their registry tier "
+       f"(`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other "
+       f"{len(A.OVERRIDES)} are named one by one in `hermcp/annotations.py` `OVERRIDES` because "
+       "the tier alone would be a wrong hint.\n")
     A_("Class codes (the four booleans, so they cannot drift apart):\n")
     A_("| code | readOnly | destructive | idempotent | openWorld | meaning |")
     A_("|---|---|---|---|---|---|")
@@ -155,6 +160,21 @@ def render_annotations(out: Path) -> Path:
         A_(f"| `{code}` | {'yes' if ro else 'no'} | {'yes' if dest else 'no'} | "
            f"{'yes' if idem else 'no'} | {'yes' if ow else 'no'} | {meaning[code]} |")
     A_("")
+    A_("**readOnlyHint=true means the call decides no state.** Housekeeping is not a write: a read "
+       "tool may lazily settle rows whose validity is a time predicate (a watch past its TTL, a done "
+       "watch past its retention) — the row is gone on the next call whoever looks. A write is state "
+       "whose content depends on *this* call: a consumer's inbox floor and `last_seen`, a read mark, "
+       "a card, a pushed event, a dispatched tool call. That is why `inbox_poll` is `C-i` (the first "
+       "poll registers the consumer and freezes its floor, so later polls never deliver what came "
+       "before it) while the counts-only `hermes_status` — which only reads the digest — stays `R`: "
+       "`Inbox.digest()` registers no consumer.\n")
+    A_("**destructiveHint=true means the call erases or replaces what already exists** — delete, "
+       "unset, overwrite a stored value/definition/name, abort a running thing, or authorise someone "
+       "else's destructive call. A boolean/status flag whose inverse call restores it "
+       "(`tools_enable`/`tools_disable`, `mcp_enable`/`mcp_disable`, `cron_pause`, `sessions_pin`, "
+       "`sessions_archive`) is `C-i`, and so is adding a new entry; `sessions_rename` and `cron_edit` "
+       "are `D-i` because they overwrite a stored name or definition, exactly like `profiles_rename` "
+       "and `config_set`.\n")
     A_("## Where the hints disagree with the declared access\n")
     A_("The registry tags a tool `read` / `write` / `admin`; the hint says what the call really "
        "does. These are the tools where the two disagree — each one is deliberate, and each is "
@@ -165,6 +185,8 @@ def render_annotations(out: Path) -> Path:
         "hermes_call": "access=read, but it dispatches any tool in the caller's scope, admin included",
         "inbox_push": "access=read, but it appends an event to another consumer's inbox (inbox_push scope)",
         "inbox_ack": "access=read, but it marks this consumer's inbox events read",
+        "inbox_poll": "access=read, but the first poll registers this consumer and freezes its floor "
+                      "(later polls never deliver what came before it)",
         "session_card_set": "access=read, but it registers or updates a session card",
         "audit_tail": "access=admin, but the call only reads the audit log",
         "keys_list": "access=admin, but the call only lists key names and scopes",

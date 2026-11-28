@@ -6,6 +6,8 @@ Every tool carries a `title` and the four MCP `ToolAnnotations` hints (`readOnly
 
 **Hints are advisory; scopes enforce.** The hints tell a client what kind of prompt to show before it calls a tool. What a key may actually call is decided by its scopes (`access`, `toolsets`, `deny_tools`, plus the explicit `approvals`, `dangerous`, `secrets_write`, `inbox_push` flags), and `tools/list` only advertises what that key may use. Never read a permission out of a hint.
 
+99 of 148 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 49 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
+
 Class codes (the four booleans, so they cannot drift apart):
 
 | code | readOnly | destructive | idempotent | openWorld | meaning |
@@ -19,6 +21,10 @@ Class codes (the four booleans, so they cannot drift apart):
 | `D-i` | no | yes | yes | no | destructive write, repeating it is a no-op |
 | `G` | no | yes | no | yes | generic dispatcher: conservative union of everything it can reach |
 
+**readOnlyHint=true means the call decides no state.** Housekeeping is not a write: a read tool may lazily settle rows whose validity is a time predicate (a watch past its TTL, a done watch past its retention) — the row is gone on the next call whoever looks. A write is state whose content depends on *this* call: a consumer's inbox floor and `last_seen`, a read mark, a card, a pushed event, a dispatched tool call. That is why `inbox_poll` is `C-i` (the first poll registers the consumer and freezes its floor, so later polls never deliver what came before it) while the counts-only `hermes_status` — which only reads the digest — stays `R`: `Inbox.digest()` registers no consumer.
+
+**destructiveHint=true means the call erases or replaces what already exists** — delete, unset, overwrite a stored value/definition/name, abort a running thing, or authorise someone else's destructive call. A boolean/status flag whose inverse call restores it (`tools_enable`/`tools_disable`, `mcp_enable`/`mcp_disable`, `cron_pause`, `sessions_pin`, `sessions_archive`) is `C-i`, and so is adding a new entry; `sessions_rename` and `cron_edit` are `D-i` because they overwrite a stored name or definition, exactly like `profiles_rename` and `config_set`.
+
 ## Where the hints disagree with the declared access
 
 The registry tags a tool `read` / `write` / `admin`; the hint says what the call really does. These are the tools where the two disagree — each one is deliberate, and each is gated by a scope (never by the annotation):
@@ -28,6 +34,7 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `audit_tail` | admin | `R` | access=admin, but the call only reads the audit log |
 | `keys_list` | admin | `R` | access=admin, but the call only lists key names and scopes |
 | `inbox_ack` | read | `C-i` | access=read, but it marks this consumer's inbox events read |
+| `inbox_poll` | read | `C-i` | access=read, but the first poll registers this consumer and freezes its floor (later polls never deliver what came before it) |
 | `inbox_push` | read | `C` | access=read, but it appends an event to another consumer's inbox (inbox_push scope) |
 | `session_card_set` | read | `C-i` | access=read, but it registers or updates a session card |
 | `hermes_call` | read | `G` | access=read, but it dispatches any tool in the caller's scope, admin included |
@@ -58,7 +65,7 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `config_set` | config | write | `D-i` | no | yes | yes | no | Config set |
 | `config_unset` | config | write | `D-i` | no | yes | yes | no | Config unset |
 | `cron_create` | cron | write | `C` | no | no | no | no | Cron create |
-| `cron_edit` | cron | write | `C-i` | no | no | yes | no | Cron edit |
+| `cron_edit` | cron | write | `D-i` | no | yes | yes | no | Cron edit |
 | `cron_list` | cron | read | `R` | yes | no | yes | no | Cron list |
 | `cron_model_set` | cron | admin | `C-i` | no | no | yes | no | Cron model set |
 | `cron_models_bulk` | cron | admin | `D` | no | yes | no | no | Cron models bulk |
@@ -75,7 +82,7 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `inbox_ack` | inbox | read | `C-i` | no | no | yes | no | Acknowledge inbox events |
 | `inbox_attention` | inbox | read | `R` | yes | no | yes | no | Inbox attention |
 | `inbox_list` | inbox | read | `R` | yes | no | yes | no | Inbox list |
-| `inbox_poll` | inbox | read | `R` | yes | no | yes | no | Inbox poll |
+| `inbox_poll` | inbox | read | `C-i` | no | no | yes | no | Inbox poll |
 | `inbox_push` | inbox | read | `C` | no | no | no | no | Push an inbox event |
 | `runs_active` | inbox | read | `R` | yes | no | yes | no | List active runs |
 | `session_card_set` | inbox | read | `C-i` | no | no | yes | no | Register or update a session card |
@@ -162,7 +169,7 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `sessions_list` | sessions | read | `R` | yes | no | yes | no | Sessions list |
 | `sessions_messages` | sessions | read | `R` | yes | no | yes | no | Sessions messages |
 | `sessions_pin` | sessions | write | `C-i` | no | no | yes | no | Sessions pin |
-| `sessions_rename` | sessions | write | `C-i` | no | no | yes | no | Sessions rename |
+| `sessions_rename` | sessions | write | `D-i` | no | yes | yes | no | Sessions rename |
 | `sessions_search` | sessions | read | `R` | yes | no | yes | no | Sessions search |
 | `skills_disable` | skills | write | `C` | no | no | no | no | Skills disable |
 | `skills_edit` | skills | write | `D` | no | yes | no | no | Skills edit |

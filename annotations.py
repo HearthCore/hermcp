@@ -13,10 +13,12 @@ reaches that gate — never encode a tier here or read one out of here.
 How a tool gets its four hints
 ------------------------------
 1. The registry tier decides the default: read -> R, write -> C, admin -> D, and any tool
-   flagged `dangerous=True` -> D. That covers 101 of 148 tools with no per-tool decision.
-2. `OVERRIDES` holds the 48 tools where the tier default would be wrong — the hint-lie scan
+   flagged `dangerous=True` -> D. Every tool without a per-tool decision gets its hints here.
+2. `OVERRIDES` holds the tools where the tier default would be wrong — the hint-lie scan
    (a read-declared tool that writes or reaches the internet) and the admin/write tools
-   whose real effect is additive, idempotent, destructive or open-world.
+   whose real effect is additive, idempotent, destructive or open-world. Its size is
+   `len(OVERRIDES)`; the number is deliberately not written out anywhere else, because a
+   copied count is the first thing to go stale.
 
 The four booleans come from a closed set of classes, so they cannot drift apart:
 
@@ -30,15 +32,31 @@ The four booleans come from a closed set of classes, so they cannot drift apart:
     G    generic dispatcher: arbitrary target, so the -> F T F T
          conservative union of every class it can reach
 
-readOnlyHint=true only if the tool itself cannot mutate anything, directly or through a
-dispatch/passthrough. That is how the three read-declared mutators in the registry stay
-honest instead of being re-tiered (they are read so that reading needs no approval, and the
-`inbox_push` / `dangerous` scopes still gate them):
+readOnlyHint=true only if the tool itself cannot change state the caller decides, directly or
+through a dispatch/passthrough. Five read-declared tools do change such state, so they are
+annotated against their tier instead of being re-tiered (they are read so that reading needs
+no approval, and the `inbox_push` / `dangerous` scopes still gate them):
 
     hermes_call        access=read, dispatches everything in scope  -> G
     inbox_push         access=read, appends to another inbox        -> C
     inbox_ack          access=read, marks events read               -> C-i
+    inbox_poll         access=read, freezes this consumer's floor   -> C-i
     session_card_set   access=read, registers/updates a card        -> C-i
+
+Housekeeping is not a write. A read tool may lazily settle rows whose validity is a time
+predicate (a watch past its TTL, a done watch past its retention): the row is gone on the next
+call whoever looks, so the call decides nothing. A write is state whose content depends on
+*this* call — a consumer's floor and `last_seen`, a read mark, a card, a pushed event, a
+dispatched tool call. `Inbox.digest()` therefore registers no consumer (only `poll` does), which
+is why `inbox_poll` is C-i while the counts-only `hermes_status` stays R.
+
+destructiveHint follows the MCP definition: true when the call erases or replaces what already
+exists — delete, unset, overwrite a stored value/definition/name, abort a running thing, or
+authorise someone else's destructive call. A boolean/status flag whose inverse call restores it
+(`tools_enable`/`tools_disable`, `mcp_enable`/`mcp_disable`, `cron_pause`, `sessions_pin`,
+`sessions_archive`) stays C-i, and so does adding a new entry — that is why `sessions_rename`
+and `cron_edit` sit at D-i next to `profiles_rename` and `config_set` (they overwrite a stored
+name or definition) while `sessions_archive` only flips a reversible flag.
 
 openWorldHint=true where the tool's *own* I/O leaves our network: a registry or package
 fetch, a provider API call, an OAuth exchange, a connection test, or `hermes doctor`'s
@@ -100,6 +118,7 @@ OVERRIDES: dict[str, str] = {
     "hermes_call": "G",             # dispatches any tool in scope, admin included
     "inbox_push": "C",              # appends events to another consumer's inbox
     "inbox_ack": "C-i",             # marks this consumer's events read
+    "inbox_poll": "C-i",            # registers this consumer and freezes its floor
     "session_card_set": "C-i",      # registers/updates a session card
     "skills_search": "R-o",         # `hermes skills search` queries public registries
     "models_list": "R-o",           # live provider model list when reachable
@@ -119,8 +138,7 @@ OVERRIDES: dict[str, str] = {
     "secret_set": "C-i",
     # -- flags and setters: repeating the same call changes nothing ---------------------
     "sessions_pin": "C-i",
-    "sessions_archive": "C-i",
-    "sessions_rename": "C-i",
+    "sessions_archive": "C-i",      # reversible flag; the description says it does not delete
     "models_set": "C-i",
     "tools_enable": "C-i",
     "tools_disable": "C-i",
@@ -128,10 +146,11 @@ OVERRIDES: dict[str, str] = {
     "mcp_disable": "C-i",
     "profiles_describe": "C-i",
     "kanban_complete": "C-i",
-    "cron_edit": "C-i",
     "cron_pause": "C-i",
     "memory_off": "C-i",
     # -- overwrites and aborts: destructive, repeating them is a no-op ------------------
+    "sessions_rename": "D-i",       # overwrites the session's existing title
+    "cron_edit": "D-i",             # overwrites job fields (an empty string clears script/workdir)
     "config_set": "D-i",            # overwrites a config value (backed up first)
     "config_unset": "D-i",
     "chat_run_stop": "D-i",

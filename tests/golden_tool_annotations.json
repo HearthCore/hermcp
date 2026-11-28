@@ -217,7 +217,7 @@
  },
  "cron_edit": {
   "annotations": {
-   "destructiveHint": false,
+   "destructiveHint": true,
    "idempotentHint": true,
    "openWorldHint": false,
    "readOnlyHint": false
@@ -454,7 +454,7 @@
    "destructiveHint": false,
    "idempotentHint": true,
    "openWorldHint": false,
-   "readOnlyHint": true
+   "readOnlyHint": false
   },
   "title": "Inbox poll"
  },
@@ -1162,7 +1162,7 @@
  },
  "sessions_rename": {
   "annotations": {
-   "destructiveHint": false,
+   "destructiveHint": true,
    "idempotentHint": true,
    "openWorldHint": false,
    "readOnlyHint": false

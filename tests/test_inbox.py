@@ -251,6 +251,30 @@ def test_hermes_status_is_a_small_digest_with_next_steps(home):
     assert r["inbox"]["unread"] == 0 and r["inbox"]["failed_runs_24h"] == 0
 
 
+def test_a_digest_registers_no_consumer_read_state(home):
+    """`hermes_status` is a read tool: its inbox digest must not freeze a consumer floor.
+
+    Only a real `inbox_poll` decides read state (this is why that tool is annotated `C-i`).
+    Before the annotations audit the digest shared `_floor()` with `poll()` and inserted a
+    `consumers` row on the first call — a write behind a `readOnlyHint=true` tool (#105 review).
+    """
+    b = make(home)
+    from hermcp.adapters.inbox_store import get_inbox
+    box = get_inbox(b.app.settings)
+    ok, _ = b("admin", "hermes_status")
+    assert ok
+    with closing(sqlite3.connect(box.path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM consumers").fetchone()[0] == 0
+    box.digest(consumer="c")
+    box.digest(consumer="c")
+    with closing(sqlite3.connect(box.path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM consumers").fetchone()[0] == 0
+    # a poll does register the consumer: that is the difference the hint has to carry
+    box.poll(consumer="c")
+    with closing(sqlite3.connect(box.path)) as db:
+        assert [r[0] for r in db.execute("SELECT consumer FROM consumers")] == ["c"]
+
+
 def test_status_digest_counts_unread_by_kind_and_failed_runs(home):
     b = make(home)
     from hermcp.adapters.inbox_store import get_inbox

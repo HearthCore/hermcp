@@ -973,24 +973,30 @@ class Inbox:
             [*SYSTEM_ORIGINS, *profiles]
 
     # -- per-consumer read state ----------------------------------------------------------
-    def _floor(self, db: sqlite3.Connection, consumer: str) -> int:
+    def _floor(self, db: sqlite3.Connection, consumer: str, *, persist: bool = True) -> int:
         """Events with id <= floor are 'older backlog' for this consumer: counted, not delivered by poll.
 
         A consumer is seen for the first time -> its floor is just before the oldest event inside the join
-        window (HERMCP_INBOX_JOIN_WINDOW_MIN, 0 = only what arrives from now on)."""
+        window (HERMCP_INBOX_JOIN_WINDOW_MIN, 0 = only what arrives from now on).
+
+        `persist=False` is for the counts-only `digest`: it computes the same floor without registering
+        the consumer or refreshing `last_seen`. Read state belongs to the call that decides it — a real
+        poll — so `hermes_status` stays a read tool that changes nothing the caller chose."""
         now = _now()
         stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         r = db.execute("SELECT floor_id FROM consumers WHERE consumer=?", (consumer,)).fetchone()
         if r:
-            db.execute("UPDATE consumers SET last_seen=? WHERE consumer=?", (stamp, consumer))
+            if persist:
+                db.execute("UPDATE consumers SET last_seen=? WHERE consumer=?", (stamp, consumer))
             return r[0]
         cutoff = datetime.fromtimestamp(now.timestamp() - self.join_window_min * 60, timezone.utc) \
             .strftime("%Y-%m-%dT%H:%M:%SZ")
         first = db.execute("SELECT MIN(id) FROM events WHERE ts>=?", (cutoff,)).fetchone()[0] \
             if self.join_window_min > 0 else None       # ts has 1 s resolution: window 0 must not catch "now"
         floor = first - 1 if first is not None else db.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
-        db.execute("INSERT INTO consumers(consumer,floor_id,first_seen,last_seen) VALUES(?,?,?,?)",
-                   (consumer, floor, stamp, stamp))
+        if persist:
+            db.execute("INSERT INTO consumers(consumer,floor_id,first_seen,last_seen) VALUES(?,?,?,?)",
+                       (consumer, floor, stamp, stamp))
         return floor
 
     _UNREAD = ("events.acked=0 AND NOT EXISTS (SELECT 1 FROM reads r WHERE r.consumer=? AND r.event_id=events.id)")
@@ -1082,7 +1088,7 @@ class Inbox:
         win = self._window_sql(windowed)
         wp = (self._since(hours),) if windowed else ()
         with self._session() as db:
-            floor = self._floor(db, consumer)
+            floor = self._floor(db, consumer, persist=False)
             kinds = {r[0]: r[1] for r in db.execute(
                 f"SELECT kind, COUNT(*) FROM events WHERE {self._UNREAD} AND id>? AND {att} AND {win}"
                 + sc + " GROUP BY kind ORDER BY 2 DESC",
