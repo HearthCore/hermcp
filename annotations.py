@@ -43,10 +43,11 @@ no approval, and the `inbox_push` / `dangerous` scopes still gate them):
     inbox_poll         access=read, freezes this consumer's floor   -> C-i
     session_card_set   access=read, registers/updates a card        -> C-i
 
-Housekeeping is not a write. A read tool may lazily settle rows whose validity is a time
-predicate (a watch past its TTL, a done watch past its retention): the row is gone on the next
-call whoever looks, so the call decides nothing. A write is state whose content depends on
-*this* call — a consumer's floor and `last_seen`, a read mark, a card, a pushed event, a
+readOnlyHint=true is literal: no read path issues a write at all. The single housekeeping rule
+inside the store — a watch past its TTL, a done watch past its retention — lives in
+`Inbox.settle_watches()` and is called only from paths that already write (`Inbox.poll()`) and from
+the background run watcher; `active_watches()` is a plain SELECT. A write is state whose content
+depends on *this* call — a consumer's floor and `last_seen`, a read mark, a card, a pushed event, a
 dispatched tool call. `Inbox.digest()` therefore registers no consumer (only `poll` does), which
 is why `inbox_poll` is C-i while the counts-only `hermes_status` stays R.
 

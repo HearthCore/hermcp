@@ -193,7 +193,8 @@ def test_watch_limit_per_key_and_expiry(home):
     assert "watch_limit" in repr(getattr(exc.value, "code", exc.value)) or "already being watched" in str(exc.value)
     r.watch("run_y", key="k2")                                       # other key unaffected
     r.clock[0] = time.time() + 2 * 3600                              # all watches past their TTL
-    assert r.box.active_watches(r.clock[0]) == []                    # expire silently
+    r.tick()                                                         # the loop settles them first ...
+    assert r.box.active_watches() == []                              # ... so nothing is left open (expire silently)
     assert r.events() == []
 
 

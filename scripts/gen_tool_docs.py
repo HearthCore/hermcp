@@ -160,9 +160,11 @@ def render_annotations(out: Path) -> Path:
         A_(f"| `{code}` | {'yes' if ro else 'no'} | {'yes' if dest else 'no'} | "
            f"{'yes' if idem else 'no'} | {'yes' if ow else 'no'} | {meaning[code]} |")
     A_("")
-    A_("**readOnlyHint=true means the call decides no state.** Housekeeping is not a write: a read "
-       "tool may lazily settle rows whose validity is a time predicate (a watch past its TTL, a done "
-       "watch past its retention) — the row is gone on the next call whoever looks. A write is state "
+    A_("**readOnlyHint=true means the call decides no state — and no read path issues a write.** "
+       "The one piece of housekeeping that used to ride along on a read (a watch past its TTL, a done "
+       "watch past its retention) lives in `Inbox.settle_watches()` and is called only from paths that "
+       "already write (`Inbox.poll()`) and from the background run watcher; `active_watches()` is a "
+       "plain SELECT, so every read tool answers without changing a row. A write is state "
        "whose content depends on *this* call: a consumer's inbox floor and `last_seen`, a read mark, "
        "a card, a pushed event, a dispatched tool call. That is why `inbox_poll` is `C-i` (the first "
        "poll registers the consumer and freezes its floor, so later polls never deliver what came "

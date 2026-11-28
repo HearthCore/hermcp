@@ -70,7 +70,8 @@ class RunWatcher:
         if now < self._gw_next:
             return 0
         box, emitted = get_inbox(self.settings), 0
-        for w in box.active_watches(now):
+        box.settle_watches(now)          # watch TTL housekeeping: only writers and this loop, never a read
+        for w in box.active_watches():
             rid = w["run_id"]
             if self._next.get(rid, 0.0) > now:
                 continue

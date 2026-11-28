@@ -779,13 +779,25 @@ class Inbox:
                        (run_id, profile, session_id, key_id, key_name, now, now + self.watch_ttl_s,
                         client or None, client_session or None))
 
-    def active_watches(self, now: float | None = None) -> list[dict[str, Any]]:
-        """Open watches; watches past their TTL are closed silently (no terminal evidence, no event)."""
+    def settle_watches(self, now: float | None = None) -> int:
+        """Watch housekeeping: close watches past their TTL, drop done ones past their retention.
+
+        The ONLY writer of that rule. It runs from paths that already write (`Inbox.poll()`) and from
+        the background run watcher, never from a read: `active_watches()` is a plain SELECT, so a tool
+        whose hint says `readOnlyHint=true` issues no statement that changes a row. Idempotent and
+        time-determined -- the same `now` settles the same rows whoever calls. Returns the number of
+        rows it changed (expired + deleted).
+        """
         now = now or time.time()
         with self._session() as db:
-            db.execute("UPDATE watches SET done=1, done_at=?, last_status='expired' WHERE done=0 AND expires_at<=?",
-                       (now, now))
-            db.execute("DELETE FROM watches WHERE done=1 AND done_at<?", (now - 7 * 86400,))
+            expired = db.execute("UPDATE watches SET done=1, done_at=?, last_status='expired' "
+                                 "WHERE done=0 AND expires_at<=?", (now, now)).rowcount
+            dropped = db.execute("DELETE FROM watches WHERE done=1 AND done_at<?", (now - 7 * 86400,)).rowcount
+        return expired + dropped
+
+    def active_watches(self) -> list[dict[str, Any]]:
+        """Open watches, oldest first -- a pure read. Overdue rows are settled by `settle_watches()`."""
+        with self._session() as db:
             return [dict(r) for r in db.execute("SELECT * FROM watches WHERE done=0 ORDER BY started_at")]
 
     def update_watch(self, run_id: str, *, last_status: str | None = None, session_id: str | None = None,
@@ -822,8 +834,13 @@ class Inbox:
                                                 "ORDER BY started_at", (profile, session_id))]
 
     def running(self, *, key_id: str | None = None, now: float | None = None) -> list[dict[str, Any]]:
-        """Open watches (optionally of one key) with their live activity; read-only apart from TTL expiry."""
-        rows = self.active_watches(now)
+        """Open watches (optionally of one key) -- a pure read.
+
+        `now` stays in the signature for the callers that pass it (the tools and the clients view); the
+        TTL housekeeping it used to trigger lives in `settle_watches()`, which runs only from writers and
+        the run watcher.
+        """
+        rows = self.active_watches()
         return [r for r in rows if key_id is None or r["key_id"] == key_id]
 
     # -- client sessions: the ledger of valid handles ---------------------------------------
@@ -1025,6 +1042,10 @@ class Inbox:
              consumer: str = "", include_older: bool = False, attention_only: bool = False,
              approval_key: str | None = None, run_id: str | None = None,
              session_key: str | None = None) -> dict[str, Any]:
+        # poll is a write path (it registers the consumer and freezes the floor), so the watch
+        # housekeeping rides here instead of on a read: an overdue watch is settled before this poll
+        # reads anything, exactly as when `active_watches()` still did it.
+        self.settle_watches()
         sc, sa = self._scope_sql(profiles)
         # The attention view hands out news, not a growing archive: a failure older than the window is
         # history (a count in `older_unread`). An explicit `include_older` is a history request and

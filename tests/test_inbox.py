@@ -3,6 +3,7 @@ import gc
 import json
 import os
 import sqlite3
+import time
 import warnings
 from contextlib import closing
 from pathlib import Path
@@ -547,3 +548,80 @@ def test_inbox_connections_leave_no_resource_warning(home, opened):
     leaked = [str(w.message) for w in caught
               if issubclass(w.category, ResourceWarning) and any(a in str(w.message) for a in mine)]
     assert leaked == []
+
+
+# ---- readOnlyHint=true is literal: a read tool writes nothing ---------------------------------
+READ_HINT_TOOLS = ("runs_active", "clients_overview", "hermes_status", "orchestration_overview")
+
+
+def _mcp_call(client, token, name, **args):
+    r = client.post("/mcp", headers={"Authorization": f"Bearer {token}"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}})
+    return r.json()["result"]
+
+
+def _seed_watches(box):
+    """Three watch rows: one open watch past its TTL, one done 8 days ago, one healthy open watch."""
+    now = time.time()
+    for run_id in ("run_overdue", "run_old", "run_open"):
+        box.add_watch(run_id=run_id, profile="default", session_id=None, key_id="k1", key_name="n1")
+    with closing(sqlite3.connect(box.path)) as db:
+        db.execute("UPDATE watches SET expires_at=? WHERE run_id='run_overdue'", (now - 60,))
+        db.execute("UPDATE watches SET done=1, done_at=?, last_status='completed' WHERE run_id='run_old'",
+                   (now - 8 * 86400,))
+        db.commit()
+    return now
+
+
+def _watches(box):
+    """The whole table with rowids: the snapshot a read must hand back unchanged."""
+    with closing(sqlite3.connect(box.path)) as db:
+        return db.execute("SELECT rowid, * FROM watches ORDER BY rowid").fetchall()
+
+
+def test_read_tools_leave_the_watches_table_byte_identical(happ):
+    """The four advertised `readOnlyHint=true` tools that read the watches table must not write it.
+
+    Each one reaches `running()` -> `active_watches()`, which used to run the TTL housekeeping
+    (`UPDATE watches ... last_status='expired'`, `DELETE FROM watches WHERE done_at < now-7d`) on the
+    read. The sweep lives in `settle_watches()` now, so a call with a read key leaves every row as it
+    found it -- the overdue open watch and the 8-day-old done row included, which is why the snapshot
+    covers the whole table instead of the visible rows.
+    """
+    from hermcp.adapters.inbox_store import get_inbox
+    box = get_inbox(happ.settings)
+    _seed_watches(box)
+    before = _watches(box)
+    assert [r[1] for r in before] == ["run_overdue", "run_old", "run_open"]
+    c = TestClient(happ.app)
+    token = happ.keystore.create("reader", Scopes(access="read"))[1]
+    for name in READ_HINT_TOOLS:
+        result = _mcp_call(c, token, name)
+        assert not result["isError"], (name, result)
+        assert _watches(box) == before, f"{name} changed the watches table"
+    box.running(key_id=None)                    # the store seam all four go through
+    assert _watches(box) == before, "running() settled a watch row"
+    with closing(sqlite3.connect(box.path)) as db:
+        assert db.execute("SELECT done FROM watches WHERE run_id='run_overdue'").fetchone()[0] == 0
+
+
+def test_poll_settles_overdue_watches_and_drops_old_done_rows(happ):
+    """The sweep moved from the read path to the write paths without changing what it does.
+
+    `poll()` is a write already, so it settles first: an overdue watch is marked done with
+    `last_status='expired'`, a row done more than 7 days ago is deleted, and a healthy open watch is
+    left alone.
+    """
+    from hermcp.adapters.inbox_store import get_inbox
+    box = get_inbox(happ.settings)
+    now = _seed_watches(box)
+    box.poll(consumer="c")
+    with closing(sqlite3.connect(box.path)) as db:
+        db.row_factory = sqlite3.Row
+        rows = {r["run_id"]: dict(r) for r in db.execute("SELECT * FROM watches")}
+    assert rows["run_overdue"]["done"] == 1 and rows["run_overdue"]["last_status"] == "expired"
+    assert rows["run_overdue"]["done_at"] >= now - 5
+    assert "run_old" not in rows                # done 8 days ago: past the 7-day retention
+    assert rows["run_open"]["done"] == 0 and rows["run_open"]["last_status"] is None
+    assert [r["run_id"] for r in box.active_watches()] == ["run_open"]
