@@ -198,6 +198,22 @@ def test_watch_limit_per_key_and_expiry(home):
     assert r.events() == []
 
 
+def test_overdue_watch_is_settled_inside_the_gateway_backoff(home):
+    """The TTL sweep runs before the gateway gate: a 500 backoff must not keep an overdue run open."""
+    r = Rig(home, HERMCP_INBOX_WATCH_TTL_HOURS="0.0005")             # 1.8 s TTL
+    r.watch("run_b")
+    r.src.resp[("default", "run_b")] = (500, None)
+    r.clock[0] = time.time()                                        # watch rows carry real times
+    r.tick(1.0)                                                     # 500 -> backoff of 2 * 2**1 s
+    assert r.w._gw_next == r.clock[0] + 4.0 and r.box.get_watch("run_b")["done"] == 0
+    calls = len(r.src.calls)
+    r.tick(2.5)                                                     # still inside the backoff, run_b overdue
+    assert r.clock[0] < r.w._gw_next
+    w = r.box.get_watch("run_b")
+    assert (w["done"], w["last_status"]) == (1, "expired")           # settled without the gateway
+    assert len(r.src.calls) == calls and r.box.active_watches() == []
+
+
 def test_migration_on_old_database(tmp_path):
     db = tmp_path / "inbox.db"
     c = sqlite3.connect(db)

@@ -67,10 +67,14 @@ class RunWatcher:
     # -- one pass (synchronous; the loop runs it in a thread) ----------------------------
     def tick(self) -> int:
         now = self.clock()
+        box = get_inbox(self.settings)
+        # Watch TTL housekeeping before the gateway gate: it is local, idempotent and time-determined, so
+        # it never needs the gateway. Behind the backoff gate an overdue watch would keep `done=0` and be
+        # listed as an open run for up to MAX_BACKOFF (60 s) instead of one watcher interval.
+        box.settle_watches(now)
         if now < self._gw_next:
             return 0
-        box, emitted = get_inbox(self.settings), 0
-        box.settle_watches(now)          # watch TTL housekeeping: only writers and this loop, never a read
+        emitted = 0
         for w in box.active_watches():
             rid = w["run_id"]
             if self._next.get(rid, 0.0) > now:
