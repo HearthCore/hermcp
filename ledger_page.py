@@ -16,6 +16,11 @@ Endpoints (only mounted when the setting is on)
                              ledger, pending approvals, failed runs
 ``GET /ledger/jobs``       the cron job configuration (optional side view)
 
+Every read behind those answers is charged to the **asking** key's per-key budget (the same
+window ``tools/call`` uses, same ``read`` class): a page load costs exactly what it reads, about
+ten calls, and a key that loops on the page cannot spend its minute through it. See
+:class:`BudgetedReads`.
+
 Auth: the page accepts ``?key=hmcp_...`` once and trades it for an HttpOnly
 cookie, so the key never sits in browser history; the JSON endpoints accept the
 same cookie or a normal ``Authorization: Bearer`` header. A key without read
@@ -48,6 +53,7 @@ from urllib.parse import quote
 from .adapters import clients_view
 from .adapters.inbox_store import get_inbox
 from .client_ip import parse_ip
+from .ratelimit import RateLimited, RateLimiter
 from .registry import Principal
 from .scopes import Scopes
 from .settings import LEDGER_LIST_MAX as LIST_LIMIT_MAX, LEDGER_LIST_MIN as LIST_LIMIT_MIN
@@ -81,6 +87,53 @@ class LedgerError(RuntimeError):
 
 class LedgerViewKeyError(RuntimeError):
     """The configured view key cannot be used. The page says so — it never falls back to a wider view."""
+
+
+class BudgetedReads:
+    """The registry the page's builders read through: every read is charged to the asking key.
+
+    Why (follow-up to #109, review finding F1): the builders below call the registry's **read**
+    tools through :func:`call`, and used to pass no limiter at all — one page load made about ten
+    reads for free, so a key that looped on ``/ledger`` could spend any number of calls per minute
+    without its window noticing. The page is read-only, but read-only is not free.
+
+    Handing the builders this thin wrapper instead of the registry keeps the change at the one seam
+    that already exists — ``invoke`` — so a page read is charged by the same code, in the same class
+    (``read``), as the same tool called through ``tools/call``: 120 calls/min per key overall, 60
+    reads/min, and one page load costs exactly what it reads (about ten calls) instead of nothing.
+    A payload served from the page cache costs nothing, because nothing runs.
+
+    The charge goes to the **asking** key, never to the principal the page queries with: with
+    ``HERMCP_LEDGER_VIEW_KEY`` the two differ, and billing the view key would let one caller drain
+    the very window the page depends on.
+
+    ``refused`` remembers the first budget refusal instead of raising: every builder wraps its reads
+    in ``except Exception`` so one broken section cannot hide the rest, and a page that rendered nine
+    sections plus an error line would hide *why* the tenth is missing. The endpoint reads the flag
+    after the build and answers with the budget notice instead of the payload
+    (``HermcpApp._ledger_limited``).
+    """
+
+    def __init__(self, registry, limiter: Optional[RateLimiter], caller: Principal) -> None:
+        self._registry, self._limiter, self._caller = registry, limiter, caller
+        self.refused: Optional[RateLimited] = None
+
+    def invoke(self, name: str, args: Optional[Dict[str, Any]], principal: Principal, settings,
+               audit, via: str = "", limiter: Optional[RateLimiter] = None) -> Dict[str, Any]:
+        payer = principal
+        if principal.id != self._caller.id:   # view key: the view decides what is shown, the caller pays
+            payer = Principal(self._caller.id, self._caller.name, principal.scopes,
+                              client=principal.client, native_session=principal.native_session)
+        out = self._registry.invoke(name, args, payer, settings, audit, via=via,
+                                    limiter=limiter or self._limiter)
+        error = out.get("error") if isinstance(out, dict) and not out.get("ok") else None
+        if isinstance(error, dict) and error.get("code") == "rate_limited" and self.refused is None:
+            self.refused = RateLimited(str(error.get("message") or "budget reached"),
+                                       int(error.get("retry_after") or 1))
+        return out
+
+    def __getattr__(self, name: str):        # everything else (tools, toolsets, …) passes through
+        return getattr(self._registry, name)
 
 
 # ---------------------------------------------------------------------------
