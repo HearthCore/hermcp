@@ -98,6 +98,10 @@ class Settings:
     inbox_watch_interval: float = 2.0  # seconds between polls of the Hermes api_server
     inbox_watch_max_per_key: int = 50  # active watched runs per key
     session_max_runs: int = 8          # open runs per registered client session (0 = no limit)
+    rate_per_min: int = 120            # tool calls per key per minute, all tools (0 = off)
+    rate_read_per_min: int = 60        # read-class calls per key per minute (0 = off; never above rate_per_min)
+    rate_write_per_min: int = 20       # write-class calls per key per minute (0 = off; never above rate_per_min)
+    rate_admin_per_min: int = 5        # admin-class calls per key per minute (0 = off; never above rate_per_min)
     auth_session_max_age: float = 1800.0   # provider auth: drop a finished PTY session after this idle time
     auth_session_hard_cap: float = 3600.0  # provider auth: close a session after this, running or not
     auth_session_max: int = 8              # provider auth: concurrent sessions; the oldest is closed first
@@ -173,6 +177,15 @@ LEDGER_CACHE_LIMIT_MAX = 10000
 AUTH_SESSION_MAX_AGE = 1800.0
 AUTH_SESSION_HARD_CAP = 3600.0
 AUTH_SESSION_MAX = 8
+# Per-key call budget (HearthCore/hermcp#108). The numbers are measured, not picked: our own 7-day
+# audit log peaks at 12 calls per wall-clock minute and 14 per rolling 60 s on one key (read 9/11,
+# write 3/3, admin 0), so 120/min overall and read 60 / write 20 / admin 5 leave every client we have
+# measured ~5x to ~8x headroom. `0` turns a layer off. The class ceilings are clamped to the overall
+# one (`_class_rate`), so a mistyped env var cannot make a class looser than the key limit.
+RATE_PER_MIN = 120
+RATE_READ_PER_MIN = 60
+RATE_WRITE_PER_MIN = 20
+RATE_ADMIN_PER_MIN = 5
 
 
 def _ledger_limit(raw: str | None, default: int, name: str) -> int:
@@ -232,6 +245,41 @@ def _positive(raw: str | None, default, name: str, cast=float):
     if value < 1:
         log.warning("%s: %s is below 1; using the default %s", name, value, default)
         return default
+    return value
+
+
+def _rate_limit(raw: str | None, default: int, name: str) -> int:
+    """A call budget per minute: `0` (layer off) or a positive int, else the default — and say so.
+
+    A typo or a negative number must never silently mean "no limit" (that is the gap the budget
+    exists to close) and must not take `serve` down either: the default stays and the log names the
+    value. Unlike `_positive`, `0` is a legal value here — it is the documented way to switch a
+    layer off.
+    """
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        log.warning("%s: %r is not a number; using the default %d", name, raw, default)
+        return default
+    if value < 0:
+        log.warning("%s: %d is negative; using the default %d", name, value, default)
+        return default
+    return value
+
+
+def _class_rate(raw: str | None, default: int, name: str, overall: int) -> int:
+    """A class budget per minute, never looser than the overall ceiling (#108).
+
+    A class limit above the key limit would be a hole rather than a setting: the same call is already
+    refused by the overall window. Clamping keeps the documented order (`class <= overall`) true for
+    every configuration, and the log says when a value was cut.
+    """
+    value = _rate_limit(raw, default, name)
+    if overall and value > overall:
+        log.warning("%s: %d is above HERMCP_RATE_PER_MIN (%d); clamping to it", name, value, overall)
+        return overall
     return value
 
 
@@ -321,6 +369,7 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
             merged[new_name] = merged[old_name]
     g = merged.get
     default_limit = _ledger_limit(g("HERMCP_LEDGER_LIST_LIMIT"), 10, "HERMCP_LEDGER_LIST_LIMIT")
+    rate_per_min = _rate_limit(g("HERMCP_RATE_PER_MIN"), RATE_PER_MIN, "HERMCP_RATE_PER_MIN")
     s = Settings(
         host=g("HERMCP_HOST", "127.0.0.1"),
         port=int(g("HERMCP_PORT", "9230")),
@@ -340,6 +389,13 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
         inbox_watch_interval=max(0.5, float(g("HERMCP_INBOX_WATCH_INTERVAL", "2"))),
         inbox_watch_max_per_key=int(g("HERMCP_INBOX_WATCH_MAX_PER_KEY", "50")),
         session_max_runs=int(g("HERMCP_SESSION_MAX_RUNS", "8")),
+        rate_per_min=rate_per_min,
+        rate_read_per_min=_class_rate(g("HERMCP_RATE_READ_PER_MIN"), RATE_READ_PER_MIN,
+                                      "HERMCP_RATE_READ_PER_MIN", rate_per_min),
+        rate_write_per_min=_class_rate(g("HERMCP_RATE_WRITE_PER_MIN"), RATE_WRITE_PER_MIN,
+                                       "HERMCP_RATE_WRITE_PER_MIN", rate_per_min),
+        rate_admin_per_min=_class_rate(g("HERMCP_RATE_ADMIN_PER_MIN"), RATE_ADMIN_PER_MIN,
+                                       "HERMCP_RATE_ADMIN_PER_MIN", rate_per_min),
         auth_session_max_age=_positive(g("HERMCP_AUTH_SESSION_MAX_AGE"), AUTH_SESSION_MAX_AGE,
                                        "HERMCP_AUTH_SESSION_MAX_AGE"),
         auth_session_hard_cap=_positive(g("HERMCP_AUTH_SESSION_HARD_CAP"), AUTH_SESSION_HARD_CAP,

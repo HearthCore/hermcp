@@ -312,6 +312,23 @@ WantedBy=multi-user.target
 - hermcp already rate-limits failed auth per IP (in-memory token bucket,
   `auth_fail_limit`/`auth_fail_window` in `settings.py`; the counted address is the
   resolved client, i.e. the real one behind a configured `HERMCP_TRUSTED_PROXIES`).
+- Every tool call is also charged to a **per-key budget** ([#108](https://github.com/HearthCore/hermcp/issues/108)):
+  a sliding 60 s window holding 120 calls/min per key overall, with class sub-ceilings of
+  read 60 / write 20 / admin 5 per minute. The counting point is `registry.invoke`, so
+  `tools/call`, `POST /inbox` and `hermes_call` share one budget per key; a meta tool is not
+  charged for itself, and a call refused by the scope gate or by an argument check costs nothing.
+  Configure with `HERMCP_RATE_PER_MIN`, `HERMCP_RATE_READ_PER_MIN`, `HERMCP_RATE_WRITE_PER_MIN` and
+  `HERMCP_RATE_ADMIN_PER_MIN` (`0` switches a layer off; a class value above the overall ceiling is
+  clamped to it). The numbers come from a week of measured traffic — 12 calls in the busiest
+  wall-clock minute and 14 in the busiest rolling window on any one key — so the defaults sit far
+  above what a normal client does; a key that reaches them is the runaway or leaked key this exists
+  for.
+- A refused `tools/call` keeps the MCP convention: HTTP `200` with an `isError` result and
+  `{"ok": false, "error": {"code": "rate_limited", "message": …, "retry_after": <s>}}` — the shape
+  `inbox_push` already returns. `POST /inbox` answers `429` with a `Retry-After` header instead. The
+  `retry_after` hint is capped at 5 s: three error results in a row make the Hermes MCP client pause
+  the whole server for 60 s, so a long hint costs the client more than the wait it announces. A
+  refused call is audited with `status = rate_limited`.
 - Pangolin's Traefik can add a `ratelimit` middleware if you want a proxy-level
   cap, but that is not required for correctness.
 

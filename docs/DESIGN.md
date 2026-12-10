@@ -273,4 +273,7 @@ Background research lives in `docs/`, verified against the Hermes sources:
 - Approvals: run-scoped only (recommended now) or later an in-gateway plugin for
   cross-session approvals?
 - Should the public `/mcp` route get an extra Pangolin-level rate limit and/or IP
-  allowlist (Anthropic egress `160.79.104.0/21`)?
+  allowlist (Anthropic egress `160.79.104.0/21`)? The process-level per-key call budget
+  is decided and implemented (`ratelimit.py`, issue
+  [#108](https://github.com/HearthCore/hermcp/issues/108)); a proxy-level cap would sit in
+  front of it, not replace it.
