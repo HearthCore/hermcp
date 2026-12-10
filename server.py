@@ -416,15 +416,43 @@ class HermcpApp:
         """The registry a ledger build reads through: every read charged to ``caller``'s key (#108)."""
         return LB.BudgetedReads(self.registry, self.ratelimit, caller)
 
-    def _ledger_limited(self, exc: "RateLimited") -> JSONResponse:
+    def _ledger_answer(self, key: tuple, caller: Principal, build):
+        """``(payload, age, error)`` for one ledger build, built under ``caller``'s read budget.
+
+        The refusal is raised from *inside* the builder, so it escapes ``_ledger_cached`` before the
+        cache store is reached: a refused page leaves no half-built payload behind. Checking after the
+        build would cache one with a fresh TTL, and the next request inside that window — or, with
+        ``HERMCP_LEDGER_VIEW_KEY``, another key sharing the view's cache key — would be answered with
+        ``200`` and a page that looks merely empty (review of #110, finding F1). The refusal itself is
+        not billed: ``RateLimiter.check`` raises before it counts.
+        """
+        reads = self._ledger_reads(caller)
+
+        def run():
+            payload = build(reads)
+            if reads.refused is not None:
+                raise reads.refused
+            return payload
+
+        try:
+            payload, age = self._ledger_cached(key, run)
+        except RateLimited as exc:
+            return None, 0.0, self._ledger_limited(exc, caller)
+        return payload, age, None
+
+    def _ledger_limited(self, exc: "RateLimited", caller: Principal) -> JSONResponse:
         """The budget notice: 429 + ``Retry-After``, the shape ``POST /inbox`` already answers with.
 
         A page load is many reads and the first refusal decides the whole answer. The alternative —
         a payload with a rate-limit line in some of its sections — would look like a page that is
         merely incomplete, so the payload is dropped and the client gets one clear notice (the page
-        renders it and retries on its next poll; a refused read is never billed).
+        renders it and retries on its next poll; a refused read is never billed). ``retry_after`` is
+        the honest wait, not the 5 s cap that protects the MCP client's error breaker: the browser
+        draws the number and has no such breaker.
         """
-        log.warning("ledger: read budget reached: %s", exc.message)
+        spent = self.ratelimit.spent(caller.id)
+        log.warning("ledger: read budget reached for key %s after %s calls this minute: %s",
+                    caller.name, spent, exc.message)
         return JSONResponse({"errors": {}, "error": "rate_limited", "message": exc.message,
                              "retry_after": exc.retry_after},
                             status_code=429, headers={"Retry-After": str(exc.retry_after)})
@@ -441,13 +469,12 @@ class HermcpApp:
         profile = req.query_params.get("profile")
         job = req.query_params.get("job")
         base = client_ip.request_base(self.client_info(req), str(req.base_url).rstrip("/"))
-        reads = self._ledger_reads(caller)
-        payload, age = self._ledger_cached(
-            ("peek", principal.id, kind, ident, profile, job, base),
-            lambda: LD.build_peek(reads, principal, self.settings, LB.hermes_config(), kind, ident,
-                                  profile, job, base))
-        if reads.refused is not None:
-            return self._ledger_limited(reads.refused)
+        payload, age, error = self._ledger_answer(
+            ("peek", principal.id, kind, ident, profile, job, base), caller,
+            lambda reads: LD.build_peek(reads, principal, self.settings, LB.hermes_config(), kind, ident,
+                                        profile, job, base))
+        if error is not None:
+            return error
         return JSONResponse({**payload, "cache_age_s": age})
 
     async def ledger_list(self, req: Request) -> Response:
@@ -465,12 +492,11 @@ class HermcpApp:
         base = client_ip.request_base(self.client_info(req), str(req.base_url).rstrip("/"))
         build = {"sessions": LD.list_sessions, "runs": LD.list_runs,
                  "approvals": LD.list_approvals, "cron": LD.list_cron}[kind]
-        reads = self._ledger_reads(caller)
-        payload, age = self._ledger_cached(
-            ("list", principal.id, kind, tuple(sorted(query.items())), base),
-            lambda: build(reads, principal, self.settings, LB.hermes_config(), query, base))
-        if reads.refused is not None:
-            return self._ledger_limited(reads.refused)
+        payload, age, error = self._ledger_answer(
+            ("list", principal.id, kind, tuple(sorted(query.items())), base), caller,
+            lambda reads: build(reads, principal, self.settings, LB.hermes_config(), query, base))
+        if error is not None:
+            return error
         return JSONResponse({**payload, "cache_age_s": age})
 
     async def ledger_session(self, req: Request) -> Response:
@@ -483,13 +509,12 @@ class HermcpApp:
         sid = str(req.path_params.get("session_id") or "")
         profile = req.query_params.get("profile")
         base = client_ip.request_base(self.client_info(req), str(req.base_url).rstrip("/"))
-        reads = self._ledger_reads(caller)
-        payload, age = self._ledger_cached(
-            ("session", principal.id, sid, profile, base),
-            lambda: LD.build_session(reads, principal, self.settings, LB.hermes_config(), sid,
-                                     profile, base))
-        if reads.refused is not None:
-            return self._ledger_limited(reads.refused)
+        payload, age, error = self._ledger_answer(
+            ("session", principal.id, sid, profile, base), caller,
+            lambda reads: LD.build_session(reads, principal, self.settings, LB.hermes_config(), sid,
+                                           profile, base))
+        if error is not None:
+            return error
         return JSONResponse({**payload, "cache_age_s": age}, status_code=200 if payload.get("ok") else 404)
 
     async def ledger_gateway(self, req: Request) -> Response:
@@ -500,12 +525,11 @@ class HermcpApp:
         if error is not None:
             return error
         base = client_ip.request_base(self.client_info(req), str(req.base_url).rstrip("/"))
-        reads = self._ledger_reads(caller)
-        payload, age = self._ledger_cached(
-            ("gateway", principal.id, base),
-            lambda: LD.build_gateway(reads, principal, self.settings, LB.hermes_config(), base))
-        if reads.refused is not None:
-            return self._ledger_limited(reads.refused)
+        payload, age, error = self._ledger_answer(
+            ("gateway", principal.id, base), caller,
+            lambda reads: LD.build_gateway(reads, principal, self.settings, LB.hermes_config(), base))
+        if error is not None:
+            return error
         return JSONResponse({**payload, "cache_age_s": age})
 
     async def ledger_legacy_redirect(self, req: Request) -> Response:
@@ -517,49 +541,32 @@ class HermcpApp:
         return RedirectResponse(target, status_code=308)
 
     async def ledger_overview(self, req: Request) -> Response:
-        denied = self._ledger_denied(req)
-        if denied is not None:
-            return denied
-        caller, _ = self._ledger_principal(req)
-        if caller is None:
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        try:
-            principal = self._ledger_view(caller)
-        except LB.LedgerViewKeyError as exc:
-            log.warning("ledger: view key unusable: %s", exc)
-            return JSONResponse({"error": "view_key_unusable", "reason": str(exc)}, status_code=503)
+        caller, principal, error = self._ledger_json_principal(req)
+        if error is not None:
+            return error
         base = client_ip.request_base(self.client_info(req), str(req.base_url).rstrip("/"))
         window = int(self.settings.ledger_window_hours or 24)
         # ?more=cron,sessions,runs — the lists the client opened ("Mehr anzeigen"). Only known names
         # are accepted; the server then returns that list up to its fetch bound instead of the window.
         expand = tuple(name for name in str(req.query_params.get("more") or "").split(",")
                        if name in LB.LIST_NAMES)
-        reads = self._ledger_reads(caller)
-        payload, age = self._ledger_cached(
-            ("overview", principal.id, base, window, expand),
-            lambda: LB.build_overview(reads, principal, self.settings,
-                                      LB.hermes_config(), base, window, expand))
-        if reads.refused is not None:
-            return self._ledger_limited(reads.refused)
+        payload, age, error = self._ledger_answer(
+            ("overview", principal.id, base, window, expand), caller,
+            lambda reads: LB.build_overview(reads, principal, self.settings,
+                                            LB.hermes_config(), base, window, expand))
+        if error is not None:
+            return error
         return JSONResponse({**payload, "cache_age_s": age})
 
     async def ledger_jobs(self, req: Request) -> Response:
-        denied = self._ledger_denied(req)
-        if denied is not None:
-            return denied
-        caller, _ = self._ledger_principal(req)
-        if caller is None:
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        try:
-            principal = self._ledger_view(caller)
-        except LB.LedgerViewKeyError as exc:
-            log.warning("ledger: view key unusable: %s", exc)
-            return JSONResponse({"error": "view_key_unusable", "reason": str(exc)}, status_code=503)
-        reads = self._ledger_reads(caller)
-        payload, age = self._ledger_cached(
-            ("jobs", principal.id), lambda: LB.build_jobs(reads, principal, self.settings))
-        if reads.refused is not None:
-            return self._ledger_limited(reads.refused)
+        caller, principal, error = self._ledger_json_principal(req)
+        if error is not None:
+            return error
+        payload, age, error = self._ledger_answer(
+            ("jobs", principal.id), caller,
+            lambda reads: LB.build_jobs(reads, principal, self.settings))
+        if error is not None:
+            return error
         return JSONResponse({**payload, "cache_age_s": age})
 
     async def mcp(self, req: Request) -> Response:

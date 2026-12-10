@@ -338,9 +338,18 @@ WantedBy=multi-user.target
   nothing, and the HTML shell costs nothing either (it reads no tool). Over the ceiling the page
   answers `429` with `{"error": "rate_limited", "message": …, "retry_after": <s>}` + `Retry-After` and
   draws one notice instead of a half-filled page; the next poll retries, and a refused read is never
-  billed. At the defaults (60 reads/min) a single open page polls at ~40 reads/min, so one tab lives
-  inside the window and a second one alongside it does not — raise `HERMCP_RATE_READ_PER_MIN` or
-  `HERMCP_LEDGER_POLL_SECONDS` if the page is meant to run on several screens.
+  billed. A refused page is **not** written to the page cache: every request inside the window gets the
+  same `429` again, never a `200` with the half-built sections of an earlier attempt — and with
+  `HERMCP_LEDGER_VIEW_KEY` set that matters for more than one client, because the cache key is the
+  view principal and a payload left there would be served to the next key that asks.
+  `retry_after` in that notice is the honest wait until the window frees a slot (up to the full 60 s),
+  not the 5 s cap that protects the MCP client's three-error breaker — a browser has no such breaker,
+  and the notice names the number it draws. At the defaults (60 reads/min) a single open page polls at
+  ~40 reads/min, so one tab lives inside the window and a second one alongside it does not — raise
+  `HERMCP_RATE_READ_PER_MIN` or `HERMCP_LEDGER_POLL_SECONDS` if the page is meant to run on several
+  screens. With `HERMCP_LEDGER_AUTH=none` there is no key: every visitor spends the page principal's
+  one window (`ledger-page`), so a busy visitor can throttle another (the pre-existing page model, now
+  metered) — use a key (`HERMCP_LEDGER_AUTH=key`) where that matters.
 - Pangolin's Traefik can add a `ratelimit` middleware if you want a proxy-level
   cap, but that is not required for correctness.
 

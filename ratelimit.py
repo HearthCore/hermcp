@@ -12,7 +12,9 @@ Two properties shape the answer more than the numbers do:
   logs every outcome), so the log keeps telling the truth about what was turned away;
 - ``retry_after`` stays short (``RETRY_AFTER_CAP_S``). Three error results in a row make the Hermes
   MCP client pause the entire server for 60 s, so a "retry in 47 s" would cost the client a full
-  outage instead of a pause.
+  outage instead of a pause. That cap exists for that client only: a caller without the breaker (the
+  Ledger page, whose notice a browser draws and whose poll simply retries) passes ``cap=None`` to
+  ``check`` and gets the honest wait until the window frees a slot.
 
 In memory, like ``FailLimiter``: a restart forgets the counters. Acceptable for a throttle, not for
 an auth control.
@@ -86,12 +88,16 @@ class RateLimiter:
         with self._lock:
             return len(self._trim((key_id, ""), now))
 
-    def check(self, key_id: str, access: str = "", tool: str = "") -> None:
+    def check(self, key_id: str, access: str = "", tool: str = "",
+              cap: "int | None" = RETRY_AFTER_CAP_S) -> None:
         """Count one call for ``key_id``, or raise :class:`RateLimited` before it runs.
 
         Called after the scope gate, so a call the key may not make spends nothing. Counting happens
         only when *every* applicable budget still has room: a call refused by its class does not fill
         the overall window either, and a refused call never counts at all.
+
+        ``cap`` shortens the announced ``retry_after``; ``None`` sends the honest wait (see the
+        module docstring). The refusal itself is the same either way.
         """
         if not self.enabled:
             return
@@ -106,7 +112,7 @@ class RateLimiter:
                     continue
                 q = self._trim((key_id, bucket), now)
                 if len(q) >= limit:
-                    wait = self._retry_after(q[0], now)
+                    wait = self._retry_after(q[0], now, cap)
                     where = f" {access}" if bucket else ""
                     raise RateLimited(f"{tool or 'call'}{where} limit reached ({limit}/min per key); "
                                       f"retry in {wait}s", wait)
@@ -126,7 +132,7 @@ class RateLimiter:
             return collections.deque()
         return q
 
-    def _retry_after(self, oldest: float, now: float) -> int:
-        """Seconds until the oldest hit leaves the window, capped at ``RETRY_AFTER_CAP_S``."""
+    def _retry_after(self, oldest: float, now: float, cap: "int | None" = RETRY_AFTER_CAP_S) -> int:
+        """Seconds until the oldest hit leaves the window, shortened to ``cap`` when one is given."""
         wait = math.ceil(self.window - (now - oldest))
-        return max(1, min(RETRY_AFTER_CAP_S, wait))
+        return max(1, wait if cap is None else min(cap, wait))

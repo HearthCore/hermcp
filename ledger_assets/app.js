@@ -341,6 +341,20 @@ function fetchNotice(e){
   return {kind: "failed", title: "Abruf fehlgeschlagen: ", text: String(e), sub: ""};
 }
 
+// One failed fetch, rendered: the budget notice where that is what happened, the plain message
+// otherwise. `holder` is emptied first — a stale half-page is worse than none. It is a helper like
+// `fetchNotice` (not a rendering function), so the node suite can hold its DOM shape down without a
+// browser; `document` is only touched when it is called.
+function showFetchError(holder, e){
+  holder.textContent = "";
+  var n = fetchNotice(e);
+  var box = el("div", "notice bad");
+  box.appendChild(el("strong", null, n.title));
+  box.appendChild(document.createTextNode(n.text));
+  if(n.sub) box.appendChild(el("div", "sub", n.sub));
+  holder.appendChild(box);
+}
+
 var HELPERS = {
   DISMISS_KEY: DISMISS_KEY, idOf: idOf, store: store, loadDismissed: loadDismissed,
   saveDismissed: saveDismissed, pruneDismissed: pruneDismissed, splitFailures: splitFailures,
@@ -351,7 +365,7 @@ var HELPERS = {
   sortToggle: sortToggle,
   clock: clock, dayClock: dayClock, ago: ago, dur: dur, tone: tone, symbolFor: symbolFor,
   askLink: askLink, askButtons: askButtons, askUrl: askUrl, copyLinkButton: copyLinkButton,
-  truncate: truncate, countLabel: countLabel, fetchNotice: fetchNotice
+  truncate: truncate, countLabel: countLabel, fetchNotice: fetchNotice, showFetchError: showFetchError
 };
 if(typeof globalThis !== "undefined") globalThis.__LEDGER_HELPERS__ = HELPERS;
 if(typeof document === "undefined") return;          // node: helpers only, no rendering
@@ -1688,18 +1702,6 @@ function getJSON(url){
       }
       return r.json();
     });
-}
-
-// One failed fetch, rendered: the budget notice where that is what happened, the plain message
-// otherwise. `holder` is emptied first — a stale half-page is worse than none.
-function showFetchError(holder, e){
-  holder.textContent = "";
-  var n = fetchNotice(e);
-  var box = el("div", "notice bad");
-  box.appendChild(el("strong", null, n.title));
-  box.appendChild(document.createTextNode(n.text));
-  if(n.sub) box.appendChild(el("div", "sub", n.sub));
-  holder.appendChild(box);
 }
 
 function loadOverview(){

@@ -10,6 +10,10 @@ window noticing. These tests hold down the five properties of the fix:
   browser script renders it as the budget notice (``tests/test_ledger_js.mjs`` holds the wording);
 - ``/ledger`` and ``/mcp`` draw from the *same* window for the same key;
 - with ``HERMCP_LEDGER_VIEW_KEY`` set, the caller pays — never the view key.
+
+And two that the review of #110 added (finding F1): a refused page never reaches the page cache (so a
+repeat inside the TTL is refused again, and another key never inherits it), and the notice names the
+honest wait instead of the 5 s cap that protects the MCP client.
 """
 from __future__ import annotations
 
@@ -116,11 +120,28 @@ def test_over_the_budget_the_page_answers_one_clear_notice(home):
     body = r.json()
     assert body["error"] == "rate_limited"
     assert "limit reached" in body["message"]
-    assert 1 <= body["retry_after"] <= RETRY_AFTER_CAP_S
+    assert body["retry_after"] == 60                        # the honest wait: the whole window is gone
+    assert body["retry_after"] > RETRY_AFTER_CAP_S          # … not the 5 s cap that protects the MCP client
     assert int(r.headers["Retry-After"]) == body["retry_after"]
     # Nothing of the half-built payload leaks out: an incomplete page would look like a complete one.
     assert "sections" not in body and "gateway" not in body and "errors" in body
     assert body["errors"] == {}
+
+
+def test_the_notice_names_the_wait_until_the_window_really_frees_a_slot(home):
+    """The page draws "next attempt in N s"; with the honest wait that number is true."""
+    app, c, rec, token, clock = make(home, HERMCP_RATE_READ_PER_MIN="10",   # room for one page, not two
+                                     HERMCP_LEDGER_CACHE_TTL="0")
+    assert overview(c, token).status_code == 200          # one load fits into the minute
+    refused = overview(c, token)                          # the second one does not
+    assert refused.status_code == 429
+    wait = refused.json()["retry_after"]
+    assert wait > RETRY_AFTER_CAP_S                       # the honest wait, not the MCP client's 5 s cap
+    clock.tick(wait - 1)
+    late = overview(c, token)
+    assert late.status_code == 429 and late.json()["retry_after"] == 1   # one second early: still refused
+    clock.tick(2)
+    assert overview(c, token).status_code == 200                          # and now it goes through
 
 
 def test_a_refused_page_spends_no_further_budget(home):
@@ -131,6 +152,44 @@ def test_a_refused_page_spends_no_further_budget(home):
     assert app.ratelimit.spent(rec.id) == 3
     assert overview(c, token).status_code == 429           # still refused, still not billed
     assert app.ratelimit.spent(rec.id) == 3
+
+
+def test_a_refused_page_is_never_cached_and_served_as_200(home):
+    """Review of #110, F1: a refused build must not reach the page cache.
+
+    With the 8 s page cache at its default and the cache store *after* the build, the half-built
+    payload of a refused page was stored with a fresh TTL: the next request inside the window was a
+    cache hit (nothing ran, so nothing was refused) and answered 200 with a page that looked merely
+    empty — ``0 sessions / 0 runs`` plus an error line. Every repeat inside the window must stay 429.
+    """
+    app, c, rec, token, _clock = make(home, HERMCP_RATE_PER_MIN="3", HERMCP_RATE_READ_PER_MIN="0")
+    for attempt in range(3):
+        r = overview(c, token)
+        assert r.status_code == 429, f"attempt {attempt + 1} was not refused"
+        assert "sections" not in r.json()                  # no partial payload, not even from a cache
+        assert app.ratelimit.spent(rec.id) == 3            # and no attempt was billed
+
+
+def test_another_key_does_not_inherit_a_refused_page(home):
+    """Review of #110, F1: under ``HERMCP_LEDGER_VIEW_KEY`` the cache key is the *view* principal.
+
+    So a refused payload cached by key A used to be handed to key B — a different key with a fresh
+    budget — as a free 200. key B must rebuild under its own budget instead.
+    """
+    app, c, rec, token, _clock = make(home, HERMCP_RATE_PER_MIN="20", HERMCP_RATE_READ_PER_MIN="11")
+    view, _ = app.keystore.create("viewer", Scopes(access="read", profiles=["*"]))
+    app.settings.ledger_view_key = view.id
+    other, other_token = app.keystore.create("other", Scopes(access="read", profiles=["*"]))
+
+    for _ in range(4):                                     # key A spends part of its read window …
+        _r, res, _body = tools_call(c, token, "status_version")
+        assert not res["isError"]
+    assert overview(c, token).status_code == 429           # … so its page run out of reads mid-build
+
+    r = overview(c, other_token)
+    assert r.status_code == 200 and "sections" in r.json()  # key B gets its OWN page …
+    assert app.ratelimit.spent(other.id) > 0               # … paid for by key B, not inherited
+    assert app.ratelimit.spent(view.id) == 0               # the view key still pays for nothing
 
 
 def test_the_page_and_mcp_share_one_window(home):
