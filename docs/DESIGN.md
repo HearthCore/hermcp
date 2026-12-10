@@ -277,4 +277,6 @@ Background research lives in `docs/`, verified against the Hermes sources:
   is decided and implemented (`ratelimit.py`, issue
   [#108](https://github.com/HearthCore/hermcp/issues/108)); a proxy-level cap would sit in
   front of it, not replace it. The Ledger page's own reads are charged in that same window,
-  to the key that asked for the page — a read-only page is still a reader.
+  to the key that asked for the page — a read-only page is still a reader. A page the
+  budget refused is answered as a whole (`429` + notice) and never cached, so no later
+  request can be served the half-built payload as if it were a page.

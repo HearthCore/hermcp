@@ -12,13 +12,32 @@ import path from "node:path";
 
 const SOURCE = readFileSync(path.join(import.meta.dirname, "..", "ledger_assets", "app.js"), "utf8");
 
-function load({ localStorage } = {}) {
+function load({ localStorage, document: doc } = {}) {
   const win = {};
   if (localStorage !== undefined) Object.defineProperty(win, "localStorage", { get: () => localStorage });
   const sandbox = { window: win, console };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(SOURCE.replace("__POLL__", "15"), sandbox);
+  // The script returns before any rendering when `document` is missing. Adding it afterwards keeps
+  // that path (helpers only) and still gives the helpers a DOM to draw into when a test calls them.
+  if (doc !== undefined) sandbox.document = doc;
   return sandbox.__LEDGER_HELPERS__;
+}
+
+// The smallest DOM `showFetchError` needs: createElement/createTextNode, appendChild, and a
+// textContent that — like the real one — replaces the children when written.
+function fakeDom() {
+  const node = (tag) => {
+    const n = { tag, className: "", children: [] };
+    let text = "";
+    Object.defineProperty(n, "textContent", {
+      get: () => text,
+      set: (value) => { text = String(value); n.children.length = 0; },
+    });
+    n.appendChild = (child) => { n.children.push(child); return child; };
+    return n;
+  };
+  return { createElement: (tag) => node(tag), createTextNode: (text) => ({ textContent: String(text) }) };
 }
 
 // values come from a vm realm: normalize before a deep comparison
@@ -404,4 +423,42 @@ test("any other failure keeps the plain message", () => {
   assert.equal(plain.title, "Abruf fehlgeschlagen: ");
   assert.equal(plain.text, "Error: 500 Internal Server Error");
   assert.equal(plain.sub, "");
+});
+
+// The DOM side of the notice: the failure replaces whatever was on screen (a half-page that stays
+// visible is exactly the "looks complete" state the notice exists to prevent) and draws the budget
+// wording with its wait, or the plain one without a sub line.
+test("a refused load replaces the stale page with the budget notice", () => {
+  const dom = fakeDom();
+  const H = load({ document: dom });
+  const holder = dom.createElement("main");
+  holder.appendChild(dom.createElement("div"));                 // a page from the previous poll
+  holder.appendChild(dom.createElement("div"));
+  assert.equal(holder.children.length, 2);
+
+  H.showFetchError(holder, { status: 429, rateLimited: true, retryAfter: 42 });
+
+  assert.equal(holder.textContent, "");                          // the stale page is gone
+  assert.equal(holder.children.length, 1);
+  const box = holder.children[0];
+  assert.equal(box.tag, "div");
+  assert.equal(box.className, "notice bad");
+  assert.equal(box.children[0].tag, "strong");
+  assert.equal(box.children[0].textContent, "Budget erschöpft: ");
+  assert.match(box.children[1].textContent, /nächster Versuch in 42 s/);
+  assert.equal(box.children[2].tag, "div");
+  assert.equal(box.children[2].className, "sub");
+  assert.match(box.children[2].textContent, /Minutenbudget/);
+});
+
+test("a plain failure draws the same box without the budget sub line", () => {
+  const dom = fakeDom();
+  const H = load({ document: dom });
+  const holder = dom.createElement("main");
+  H.showFetchError(holder, Object.assign(new Error("500 Internal Server Error"), { status: 500 }));
+  const box = holder.children[0];
+  assert.equal(box.className, "notice bad");
+  assert.equal(box.children[0].textContent, "Abruf fehlgeschlagen: ");
+  assert.equal(box.children[1].textContent, "Error: 500 Internal Server Error");
+  assert.equal(box.children.length, 2);                          // no `sub`
 });

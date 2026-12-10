@@ -89,6 +89,22 @@ class LedgerViewKeyError(RuntimeError):
     """The configured view key cannot be used. The page says so — it never falls back to a wider view."""
 
 
+class _UncappedBudget:
+    """``limiter.check`` as the page needs it: the same windows, the honest wait instead of the cap.
+
+    ``RETRY_AFTER_CAP_S`` exists because three error results in a row make the Hermes MCP client
+    pause the whole server; a browser has no such breaker and draws "next attempt in N s", so the
+    capped 5 s would be a lie (review of #110). Only the page's own reads see this view: an
+    ``hermes_call`` dispatched from a builder hands the real limiter on and keeps the cap.
+    """
+
+    def __init__(self, limiter: RateLimiter) -> None:
+        self._limiter = limiter
+
+    def check(self, key_id: str, access: str = "", tool: str = "") -> None:
+        self._limiter.check(key_id, access, tool, cap=None)
+
+
 class BudgetedReads:
     """The registry the page's builders read through: every read is charged to the asking key.
 
@@ -109,13 +125,16 @@ class BudgetedReads:
 
     ``refused`` remembers the first budget refusal instead of raising: every builder wraps its reads
     in ``except Exception`` so one broken section cannot hide the rest, and a page that rendered nine
-    sections plus an error line would hide *why* the tenth is missing. The endpoint reads the flag
-    after the build and answers with the budget notice instead of the payload
-    (``HermcpApp._ledger_limited``).
+    sections plus an error line would hide *why* the tenth is missing. The endpoint raises it again
+    *before* the payload can be cached and answers with the budget notice instead
+    (``HermcpApp._ledger_answer``): a refused page leaves nothing behind that the next request — or,
+    under ``HERMCP_LEDGER_VIEW_KEY``, another key — could be served with HTTP 200.
     """
 
     def __init__(self, registry, limiter: Optional[RateLimiter], caller: Principal) -> None:
         self._registry, self._limiter, self._caller = registry, limiter, caller
+        # The page's own reads keep the honest wait; its budget windows are the key's own.
+        self._page_budget = _UncappedBudget(limiter) if limiter is not None else None
         self.refused: Optional[RateLimited] = None
 
     def invoke(self, name: str, args: Optional[Dict[str, Any]], principal: Principal, settings,
@@ -125,7 +144,7 @@ class BudgetedReads:
             payer = Principal(self._caller.id, self._caller.name, principal.scopes,
                               client=principal.client, native_session=principal.native_session)
         out = self._registry.invoke(name, args, payer, settings, audit, via=via,
-                                    limiter=limiter or self._limiter)
+                                    limiter=limiter or self._page_budget)
         error = out.get("error") if isinstance(out, dict) and not out.get("ok") else None
         if isinstance(error, dict) and error.get("code") == "rate_limited" and self.refused is None:
             self.refused = RateLimited(str(error.get("message") or "budget reached"),
