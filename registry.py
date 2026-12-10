@@ -10,6 +10,7 @@ from typing import Any, Callable
 from . import annotations as _annotations
 from .audit import AuditLog
 from .client_id import clean_handle
+from .ratelimit import RateLimited, RateLimiter
 from .scopes import Scopes
 from .settings import Settings, ignored_profiles
 from . import validation
@@ -49,6 +50,7 @@ class CallContext:
     profile: str = "default"
     dry_run: bool = False
     audit: "AuditLog | None" = None
+    limiter: "RateLimiter | None" = None   # the app's per-key call budget; `hermes_call` hands it on
 
     @property
     def bound(self) -> str | None:
@@ -153,8 +155,16 @@ class Registry:
 
     # -- invocation ---------------------------------------------------------------------
     def invoke(self, name: str, args: dict[str, Any] | None, principal: Principal,
-               settings: Settings, audit: AuditLog | None, via: str = "") -> dict[str, Any]:
-        """Run one tool. Always returns a dict: {"ok": True, "result": …} or {"ok": False, "error": {…}}."""
+               settings: Settings, audit: AuditLog | None, via: str = "",
+               limiter: RateLimiter | None = None) -> dict[str, Any]:
+        """Run one tool. Always returns a dict: {"ok": True, "result": …} or {"ok": False, "error": {…}}.
+
+        `limiter` is the process's per-key call budget (#108). It is counted here, after the scope
+        gate and before the handler, because this method is the one door every door goes through:
+        `tools/call`, `POST /inbox` and `hermes_call`. Meta tools are not counted — `hermes_call`
+        dispatches into this method again with the same limiter, so the call it makes is billed once,
+        with the class of the tool that actually runs.
+        """
         args = dict(args or {})
         t0 = time.monotonic()
         started = time.time()
@@ -190,8 +200,16 @@ class Registry:
                     raise ToolError("forbidden", (f"this key is bound to profile {bound!r}; requested profile {profile!r}. "
                                                   "No data returned.") if bound else
                                     f"profile {profile!r} not in key scope (allowed: {', '.join(principal.scopes.profiles)})")
+            if not tool.meta and limiter is not None:
+                # Budget check last, after every static and argument check: an unknown, forbidden or
+                # malformed call spends nothing, and a refused call does not count either (the limiter
+                # only appends when every applicable window has room).
+                try:
+                    limiter.check(principal.id, tool.access, tool.name)
+                except RateLimited as exc:
+                    raise ToolError("rate_limited", exc.message, retry_after=exc.retry_after) from None
             ctx = CallContext(principal=principal, settings=settings, registry=self, tool=tool,
-                              profile=profile or "default", dry_run=dry, audit=audit)
+                              profile=profile or "default", dry_run=dry, audit=audit, limiter=limiter)
             call_args = {**args, **({"profile": profile} if profile else {})}
             result = redact_result(tool.toolset, tool.name, tool.handler(ctx, **args), call_args, tool.access)   # output only, never data
             out_meta = None
@@ -324,7 +342,8 @@ def install_meta_tools(reg: Registry) -> None:
     def call(ctx: CallContext, name: str, args: dict | None = None):
         if name in ("hermes_call",):
             raise ToolError("invalid_arguments", "hermes_call cannot call itself")
-        res = ctx.registry.invoke(name, args or {}, ctx.principal, ctx.settings, ctx.audit, via="hermes_call")
+        res = ctx.registry.invoke(name, args or {}, ctx.principal, ctx.settings, ctx.audit, via="hermes_call",
+                                  limiter=ctx.limiter)
         if not res["ok"]:
             err = dict(res["error"])       # keep the detail fields (pending_request_id, offered, retry_after, ...)
             raise ToolError(err.pop("code"), err.pop("message"), **err)

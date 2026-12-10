@@ -133,9 +133,15 @@ def happ(home):
     from hermcp.app import create_app
     from hermcp.settings import load_settings
     # The plugin's .env and the shell's settings are already blanked (isolated_settings_env);
-    # these two are the values this app needs.
+    # these are the values this app needs. The per-key call budget (#108) is switched off: these
+    # tests place many calls through one key to see what a *tool* does, not how often it may run
+    # (the cron admin tools alone make seven admin calls in one minute), and the budget is a
+    # deployment policy with its own file — `tests/test_rate_limit.py` builds its own apps and sets
+    # the ceilings it needs.
     return create_app(load_settings({"HERMES_HOME": str(home), "HERMCP_ALLOWED_HOSTS": "testserver,127.0.0.1",
-                                     "HERMCP_DEBUG_CAPTURE": ""}))
+                                     "HERMCP_DEBUG_CAPTURE": "",
+                                     "HERMCP_RATE_PER_MIN": "0", "HERMCP_RATE_READ_PER_MIN": "0",
+                                     "HERMCP_RATE_WRITE_PER_MIN": "0", "HERMCP_RATE_ADMIN_PER_MIN": "0"}))
 
 
 @pytest.fixture()

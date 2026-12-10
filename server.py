@@ -30,6 +30,7 @@ from .keys import KeyStore
 from .client_id import derive_client
 from .client_profiles import native_from_headers
 from .registry import Principal, Registry, render
+from .ratelimit import RateLimiter
 from .scopes import Scopes
 from .settings import Settings
 
@@ -139,6 +140,11 @@ class HermcpApp:
         self.settings, self.keystore, self.registry, self.audit = settings, keystore, registry, audit
         self.extra_auth = extra_auth
         self.limiter = FailLimiter(settings.auth_fail_limit, settings.auth_fail_window)
+        # Per-key call budget (#108): 120 calls/min overall, read 60 / write 20 / admin 5 when the
+        # settings are left at their defaults. Counted inside `registry.invoke`, so `tools/call`,
+        # `POST /inbox` and `hermes_call` share one budget per key.
+        self.ratelimit = RateLimiter(settings.rate_per_min, settings.rate_read_per_min,
+                                     settings.rate_write_per_min, settings.rate_admin_per_min)
         self.capture = Capture(settings.data / CAPTURE_FILE, enabled=settings.debug_capture,
                                max_records=settings.debug_capture_max, hours=settings.debug_capture_hours)
         if settings.debug_capture:
@@ -576,7 +582,7 @@ class HermcpApp:
             return JSONResponse({"ok": False, "error": {"code": "invalid_arguments",
                                                         "message": "body must be a JSON object"}}, status_code=400)
         res = await asyncio.to_thread(self.registry.invoke, "inbox_push", args, principal, self.settings,
-                                      self.audit, "http")
+                                      self.audit, "http", limiter=self.ratelimit)
         if res["ok"]:
             return JSONResponse(res, status_code=201)
         err = res["error"]
@@ -622,7 +628,8 @@ class HermcpApp:
             raise ValueError("tools/call needs string `name` and object `arguments`")
         try:
             res = await asyncio.wait_for(
-                asyncio.to_thread(self.registry.invoke, name, args, principal, self.settings, self.audit),
+                asyncio.to_thread(self.registry.invoke, name, args, principal, self.settings, self.audit,
+                                  limiter=self.ratelimit),
                 timeout=self.settings.call_timeout)
         except asyncio.TimeoutError:
             res = {"ok": False, "error": {"code": "timeout", "message": f"{name} exceeded "
