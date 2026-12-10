@@ -378,3 +378,30 @@ test("a full roundtrip keeps the view identical", () => {
   assert.equal(back.jobs, true);
   assert.equal(H.buildSearch(back), H.buildSearch(view));
 });
+
+// A budget refusal is its own notice: it names the wait and says the page stays empty on purpose,
+// instead of masquerading as a broken request ("429 Too Many Requests").
+test("a 429 reads as the budget notice, not as a broken fetch", () => {
+  const H = load();
+  const refusal = H.fetchNotice({ status: 429, rateLimited: true, retryAfter: 4, message: "read limit reached" });
+  assert.equal(refusal.kind, "rate_limited");
+  assert.match(refusal.text, /nächster Versuch in 4 s/);
+  assert.match(refusal.sub, /nichts angezeigt/);
+  assert.doesNotMatch(refusal.text, /429/);
+});
+
+test("a 429 without a retry_after still names the minute", () => {
+  const H = load();
+  const refusal = H.fetchNotice({ status: 429, retryAfter: 0 });
+  assert.equal(refusal.kind, "rate_limited");
+  assert.match(refusal.text, /nächsten Minute/);
+});
+
+test("any other failure keeps the plain message", () => {
+  const H = load();
+  const plain = H.fetchNotice(Object.assign(new Error("500 Internal Server Error"), { status: 500 }));
+  assert.equal(plain.kind, "failed");
+  assert.equal(plain.title, "Abruf fehlgeschlagen: ");
+  assert.equal(plain.text, "Error: 500 Internal Server Error");
+  assert.equal(plain.sub, "");
+});

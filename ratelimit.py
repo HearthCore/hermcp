@@ -72,6 +72,20 @@ class RateLimiter:
         """The effective ceilings per minute, for diagnostics and tests."""
         return {"all": self.overall, **self.classes}
 
+    def spent(self, key_id: str) -> int:
+        """How many calls ``key_id`` has spent inside the current window (all classes together).
+
+        Counts the overall bucket, the one every billed call fills — so the answer is what the key's
+        minute has cost so far, which is what a client and a page both need to see. With the overall
+        layer off (``0``) there is no such bucket and the answer is ``0``: a class bucket alone would
+        not say how much of the minute is gone.
+        """
+        if not self.overall:
+            return 0
+        now = self.clock()
+        with self._lock:
+            return len(self._trim((key_id, ""), now))
+
     def check(self, key_id: str, access: str = "", tool: str = "") -> None:
         """Count one call for ``key_id``, or raise :class:`RateLimited` before it runs.
 

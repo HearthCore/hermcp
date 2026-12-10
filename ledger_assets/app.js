@@ -320,6 +320,27 @@ function sortToggle(filters, key){
   return {sort: key, dir: key === "last_active" ? "desc" : "asc"};
 }
 
+// What a failed fetch should say. A budget refusal (HTTP 429 from the Ledger's JSON endpoints) is
+// not a broken page: the read budget of this key is spent for the minute. It gets its own wording
+// and names the wait, because the alternative — the sections that already loaded staying on screen —
+// would look like a page that is merely incomplete.
+function fetchNotice(e){
+  var retry = Number((e && e.retryAfter) || 0);
+  if((e && e.rateLimited) || (e && e.status === 429)){
+    return {
+      kind: "rate_limited",
+      title: "Budget erschöpft: ",
+      text: retry ? "die Leseabrufe dieses Schlüssels für diese Minute sind verbraucht — nächster Versuch in " +
+                    retry + " s."
+                  : "die Leseabrufe dieses Schlüssels für diese Minute sind verbraucht — nächster Versuch " +
+                    "in der nächsten Minute.",
+      sub: "Es wird nichts angezeigt, statt einen halben Stand als vollständigen auszugeben. " +
+           "Die Abrufe der Seite zählen auf dasselbe Minutenbudget wie die Werkzeuge dieses Schlüssels."
+    };
+  }
+  return {kind: "failed", title: "Abruf fehlgeschlagen: ", text: String(e), sub: ""};
+}
+
 var HELPERS = {
   DISMISS_KEY: DISMISS_KEY, idOf: idOf, store: store, loadDismissed: loadDismissed,
   saveDismissed: saveDismissed, pruneDismissed: pruneDismissed, splitFailures: splitFailures,
@@ -330,7 +351,7 @@ var HELPERS = {
   sortToggle: sortToggle,
   clock: clock, dayClock: dayClock, ago: ago, dur: dur, tone: tone, symbolFor: symbolFor,
   askLink: askLink, askButtons: askButtons, askUrl: askUrl, copyLinkButton: copyLinkButton,
-  truncate: truncate, countLabel: countLabel
+  truncate: truncate, countLabel: countLabel, fetchNotice: fetchNotice
 };
 if(typeof globalThis !== "undefined") globalThis.__LEDGER_HELPERS__ = HELPERS;
 if(typeof document === "undefined") return;          // node: helpers only, no rendering
@@ -1303,9 +1324,7 @@ function listPage(title, subtitle, kind, columns, widths, drawRow, opts){
       holder.appendChild(p.panel);
       if(d.capped) holder.appendChild(el("div", "legend", "Die Abfrage ist an ihrer Obergrenze angekommen — enger filtern (Profil, Zeitraum, Freitext) zeigt ältere Einträge."));
     }).catch(function(e){
-      holder.textContent = "";
-      var box = el("div", "notice bad", "Abruf fehlgeschlagen: " + String(e));
-      holder.appendChild(box);
+      showFetchError(holder, e);
     });
   }
   pageReloader = function(){
@@ -1498,7 +1517,7 @@ function renderGateway(){
     holder.appendChild(p4.panel);
   }).catch(function(e){
     holder.textContent = "";
-    holder.appendChild(el("div", "notice bad", "Abruf fehlgeschlagen: " + String(e)));
+    showFetchError(holder, e);
   });
 }
 
@@ -1635,7 +1654,7 @@ function renderSession(){
     holder.appendChild(grid);
   }).catch(function(e){
     holder.textContent = "";
-    holder.appendChild(el("div", "notice bad", "Abruf fehlgeschlagen: " + String(e)));
+    showFetchError(holder, e);
   });
 }
 
@@ -1652,12 +1671,35 @@ function getJSON(url){
   return fetch(url, {credentials: "same-origin", headers: {"Accept": "application/json"}})
     .then(function(r){
       if(!r.ok){
-        var err = new Error(r.status + " " + r.statusText);
-        err.status = r.status;
-        throw err;
+        // The body decides the message: a budget refusal carries the server's own sentence and the
+        // wait, and every caller can tell it apart from a broken request via `rateLimited`.
+        return r.text().then(function(text){
+          var body = null;
+          try { body = JSON.parse(text); } catch(_){ body = null; }
+          var err = new Error((body && (body.message || body.error || body.reason)) ||
+                              (r.status + " " + r.statusText));
+          err.status = r.status;
+          if(r.status === 429){
+            err.rateLimited = true;
+            err.retryAfter = Number((body && body.retry_after) || r.headers.get("Retry-After") || 0);
+          }
+          throw err;
+        });
       }
       return r.json();
     });
+}
+
+// One failed fetch, rendered: the budget notice where that is what happened, the plain message
+// otherwise. `holder` is emptied first — a stale half-page is worse than none.
+function showFetchError(holder, e){
+  holder.textContent = "";
+  var n = fetchNotice(e);
+  var box = el("div", "notice bad");
+  box.appendChild(el("strong", null, n.title));
+  box.appendChild(document.createTextNode(n.text));
+  if(n.sub) box.appendChild(el("div", "sub", n.sub));
+  holder.appendChild(box);
 }
 
 function loadOverview(){
@@ -1665,7 +1707,8 @@ function loadOverview(){
   var p = getJSON("/ledger/overview" + (names.length ? "?more=" + encodeURIComponent(names.join(",")) : ""));
   if(jobsOpen){
     p = Promise.all([p, getJSON("/ledger/jobs").catch(function(e){
-      return {jobs: [], count: 0, errors: {"jobs": String(e)}};
+      // The side view fails alone; on a budget refusal its line says the same thing as the notice.
+      return {jobs: [], count: 0, errors: {"jobs": fetchNotice(e).text}};
     })]).then(function(r){ jobs = r[1]; return r[0]; });
   }
   return p;
@@ -1676,11 +1719,7 @@ function load(){
     lastOverview = d;
     render(d);
   }).catch(function(e){
-    root.textContent = "";
-    var b = el("div", "notice bad");
-    b.appendChild(el("strong", null, "Abruf fehlgeschlagen: "));
-    b.appendChild(document.createTextNode(String(e)));
-    root.appendChild(b);
+    showFetchError(root, e);
   });
 }
 

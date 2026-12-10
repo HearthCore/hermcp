@@ -329,6 +329,18 @@ WantedBy=multi-user.target
   `retry_after` hint is capped at 5 s: three error results in a row make the Hermes MCP client pause
   the whole server for 60 s, so a long hint costs the client more than the wait it announces. A
   refused call is audited with `status = rate_limited`.
+- The **Ledger page counts against the same budget** (follow-up to
+  [#109](https://github.com/HearthCore/hermcp/pull/109)):
+  the reads behind `/ledger/overview`, `/ledger/jobs`, `/ledger/api/*` are charged where every other
+  read is charged, so one page load costs what it actually reads — about ten `read` calls — and the
+  charge lands on the key that asked (`?key=`, the cookie or the `Authorization` header), not on a
+  `HERMCP_LEDGER_VIEW_KEY`. A payload served from the 8 s page cache (`HERMCP_LEDGER_CACHE_TTL`) costs
+  nothing, and the HTML shell costs nothing either (it reads no tool). Over the ceiling the page
+  answers `429` with `{"error": "rate_limited", "message": …, "retry_after": <s>}` + `Retry-After` and
+  draws one notice instead of a half-filled page; the next poll retries, and a refused read is never
+  billed. At the defaults (60 reads/min) a single open page polls at ~40 reads/min, so one tab lives
+  inside the window and a second one alongside it does not — raise `HERMCP_RATE_READ_PER_MIN` or
+  `HERMCP_LEDGER_POLL_SECONDS` if the page is meant to run on several screens.
 - Pangolin's Traefik can add a `ratelimit` middleware if you want a proxy-level
   cap, but that is not required for correctness.
 

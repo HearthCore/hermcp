@@ -276,4 +276,5 @@ Background research lives in `docs/`, verified against the Hermes sources:
   allowlist (Anthropic egress `160.79.104.0/21`)? The process-level per-key call budget
   is decided and implemented (`ratelimit.py`, issue
   [#108](https://github.com/HearthCore/hermcp/issues/108)); a proxy-level cap would sit in
-  front of it, not replace it.
+  front of it, not replace it. The Ledger page's own reads are charged in that same window,
+  to the key that asked for the page — a read-only page is still a reader.
