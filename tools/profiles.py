@@ -7,6 +7,7 @@ from ..adapters.served import reachable, served_info
 from ..registry import AdapterError, ToolError
 from ._cli import add_opts, run_write
 from . import reg
+from .status import DEBUG_PROP
 
 NAME = {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$", "description": "Profile name"}
 
@@ -48,27 +49,34 @@ NOTE = ("reachable=true: served by the running gateway/API server, usable with c
                        "configuration on disk (its saved sessions stay readable with sessions_*); \"unknown\" = the "
                        "gateway state could not be read. `reachable_profiles` is the ready-made list of usable names. "
                        "With detail=true (default) every profile also carries `details`: model, provider, "
-                       "fallback_chain, toolsets, platform_toolsets, served / parked, live adapters (and stale "
-                       "entries), enabled and disabled MCP servers, and skill counts computed in a fresh process "
+                       "fallback_chain, toolsets, platform_toolsets, served / parked, live adapters, enabled and "
+                       "disabled MCP servers, and skill counts computed in a fresh process "
                        "(`effective_by_platform` is what a session on that platform really sees). "
+                       "Leftovers of dead gateway processes are hidden by default (`stale_platforms_hidden` counts "
+                       "them; debug=true adds per-profile `adapters_stale`). "
                        "skills=false skips the skill counts (faster)."),
-          properties={"detail": {"type": "boolean", "default": True}, "skills": {"type": "boolean", "default": True}})
-def profiles_list(ctx, detail=True, skills=True):
+          properties={"detail": {"type": "boolean", "default": True}, "skills": {"type": "boolean", "default": True},
+                      "debug": DEBUG_PROP})
+def profiles_list(ctx, detail=True, skills=True, debug=False):
     info = served_info()
     names = [n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)]
     rank = {True: 0, "unknown": 1, False: 2}
     rows = sorted((_summary(n, info) for n in names), key=lambda r: (rank[r["reachable"]], r["name"] != "default", r["name"]))
+    from .status import _gateway_state, scope_gateway
+    gw = scope_gateway(_gateway_state(profile_home("default")), ctx, debug)
     if detail:
-        from .status import _gateway_state
-        det = OV.profile_details([r["name"] for r in rows], _gateway_state(profile_home("default")), with_skills=skills)
+        det = OV.profile_details([r["name"] for r in rows], gw, with_skills=skills, debug=debug)
         for r in rows:
             r["details"] = det[r["name"]]
-    return {"count": len(rows), "profiles": rows,
-            "reachable_profiles": [r["name"] for r in rows if r["reachable"] is True],
-            "inactive_profiles": [r["name"] for r in rows if r["reachable"] is False],
-            "served_source": {"status": info["status"], "reason": info["reason"], "gateway_pid": info["gateway_pid"],
-                              "file": "gateway_state.json (served_profiles)"},
-            "note": NOTE}
+    out = {"count": len(rows), "profiles": rows,
+           "reachable_profiles": [r["name"] for r in rows if r["reachable"] is True],
+           "inactive_profiles": [r["name"] for r in rows if r["reachable"] is False],
+           "served_source": {"status": info["status"], "reason": info["reason"], "gateway_pid": info["gateway_pid"],
+                             "file": "gateway_state.json (served_profiles)"},
+           "note": NOTE}
+    if "stale_platforms_hidden" in gw:
+        out["stale_platforms_hidden"] = gw["stale_platforms_hidden"]
+    return out
 
 
 @reg.tool("profiles_show", toolset="profiles", description="Details of one profile: description, model, reachable flag and whether it has a state database.",

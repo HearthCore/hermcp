@@ -186,6 +186,10 @@ def check_global_tools(rep: Report, rig: Rig) -> None:
     def health():
         gs = json.loads(Path(rig.settings.data.parent.parent / "gateway_state.json").read_text())
         h = rig.call("hermes_health", detail=False)
+        hidden = h["gateway"].get("stale_platforms_hidden", 0)
+        dbg = rig.call("hermes_health", detail=False, debug=True)
+        stale_n = len(dbg["gateway"].get("stale_platforms") or {})
+        rep.eq("stale platforms hidden count", hidden, stale_n)
         rep.eq("hermes_health gateway pid vs file", h["gateway"]["pid"], gs["pid"])
         rep.eq("hermes_health meta.gateway_pid", h["_meta"]["gateway_pid"], gs["pid"])
         ver = _hermes_cli("default", ["--version"]).splitlines()[0]
@@ -197,7 +201,7 @@ def check_global_tools(rep: Report, rig: Rig) -> None:
                 break
         else:
             rep.add("gateway platform fields", PASS, f"{len(h['gateway']['platforms'])} live + "
-                                                   f"{len(h['gateway']['stale_platforms'])} stale entries flagged")
+                                                   f"{stale_n} stale entries flagged ({hidden} hidden by default)")
         if h["_meta"].get("hermcp_older_than_hermes_build"):
             rep.add("hermcp process vs Hermes build", INFO, "hermcp started BEFORE the Hermes build on disk: restart hermcp "
                                                           "(in-process answers may come from old code)")

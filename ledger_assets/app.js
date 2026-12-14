@@ -1011,6 +1011,7 @@ function renderAttention(d){
     gwrap.appendChild(gchip(t, x.name + " · " + (x.state || "?"), x.error || x.updated_at || ""));
   });
   (gw.stale_platforms || []).forEach(function(x){ gwrap.appendChild(gchip("muted", x.name + " · verwaist", x.reason || "")); });
+  if (gw.stale_platforms_hidden) gwrap.appendChild(gchip("muted", gw.stale_platforms_hidden + " verwaiste Einträge ausgeblendet"));
   gBody.appendChild(gwrap);
   gBody.appendChild(el("div", "legend", gw.code_version ? "Code v" + gw.code_version : ""));
   top.appendChild(g.panel);
@@ -1471,6 +1472,9 @@ function renderGateway(){
         p1.body.appendChild(row);
       });
     } else p1.body.appendChild(el("div", "empty", "Keine Plattformmeldungen."));
+    if (gw.stale_platforms_hidden) {
+      p1.body.appendChild(el("div", "empty", gw.stale_platforms_hidden + " verwaiste Einträge ausgeblendet"));
+    }
     top.appendChild(p1.panel);
 
     var p2 = panel("02", "versionen", "hermes_health", {});

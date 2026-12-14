@@ -35,13 +35,15 @@ names the tool to open. Information is layered: `hermes_status` → lists (`inbo
 `approvals_pending`) → detail by id (`chat_run_status`, `sessions_messages`); `orchestration_overview` is the whole
 setup and `hermes_health detail=true` the per-profile configuration (off by default since 0.1.x: it is large).
 
-`status_gateway` / `hermes_health` only report platforms the *running* gateway process owns: an entry
-in `gateway_state.json` counts as current only if its `writer_pid` equals the file's gateway `pid`, the
-process is alive and `writer_start_time` matches. Everything else (dead writers, errored entries without
-`writer_pid`) is listed under `stale_platforms` (`stale`, `stale_reason`, `updated_at`) and ignored for
-`attention` and `health` (`ok`/`degraded`). Platforms disabled in config (`gateway.platforms.<n>.enabled:
-false` or `<n>`, `<n>-platform`, `platforms/<n>` in `plugins.disabled`) are flagged `config_disabled`,
-never as a problem. The file is read-only for hermcp.
+`status_gateway` / `hermes_health` / `orchestration_overview` / `profiles_list` only report platforms the *running*
+gateway process owns: an entry in `gateway_state.json` counts as current only if its `writer_pid` equals the file's
+gateway `pid`, the process is alive and `writer_start_time` matches. Everything else (dead writers, errored entries
+without `writer_pid`) is ignored for `attention` and `health` (`ok`/`degraded`) and **hidden by default**: those
+leftovers are neither listed nor counted as `adapters_stale`. The views carry one count instead
+(`stale_platforms_hidden`), and `debug=true` lists the raw entries again under `stale_platforms` (`stale`,
+`stale_reason`, `updated_at`) and per profile under `adapters_stale`. Platforms disabled in config
+(`gateway.platforms.<n>.enabled: false` or `<n>`, `<n>-platform`, `platforms/<n>` in `plugins.disabled`) are
+flagged `config_disabled`, never as a problem. The file is read-only for hermcp.
 
 `profiles_list` separates profiles by what the running gateway actually serves (`served_profiles` in
 `gateway_state.json`, read-only, trusted only while the gateway pid is alive). Each profile has
