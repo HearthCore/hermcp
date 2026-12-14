@@ -27,8 +27,9 @@ def _pid_alive(pid) -> bool:
 
 @reg.tool("hermes_health", toolset="status", core=True,
           description=("One-call overview: hermcp and Hermes version, the gateway process with `health` (ok or degraded, "
-                       "based only on platforms the running gateway reports; entries left behind by dead processes are "
-                       "listed under `stale_platforms` and never count; `attention` names platforms that need action), "
+                       "based only on platforms the running gateway reports; entries left behind by dead processes never "
+                       "count and are hidden by default, `stale_platforms_hidden` counts them, debug=true lists them "
+                       "under `stale_platforms`; `attention` names platforms that need action), "
                        "and which profiles are served. Only profiles in `reachable_profiles` work with the chat tools; "
                        "`inactive_profiles` exist only as configuration, `unknown_profiles` could not be determined. "
                        "`profile_details` (detail=true; off by default, it is large) gives per profile the model, fallback chain, toolsets, "
@@ -53,7 +54,7 @@ def hermes_health(ctx, detail=False, skills=True, debug=False):
             "profiles_note": "profiles lists all on disk, active first; only reachable_profiles are served by the "
                              "running gateway (inactive ones are settings only; unknown = not determinable).",
             "time": time.time(),
-            **({"profile_details": OV.profile_details(sp["ordered"], gw, with_skills=skills)} if detail else {})}
+            **({"profile_details": OV.profile_details(sp["ordered"], gw, with_skills=skills, debug=debug)} if detail else {})}
 
 
 def hide_ignored(gw: dict, debug: bool = False) -> dict:
@@ -79,12 +80,28 @@ def hide_ignored(gw: dict, debug: bool = False) -> dict:
     return out
 
 
+def hide_stale(gw: dict, debug: bool = False) -> dict:
+    """Entries left behind by dead gateway processes stay out of the default views: `stale_platforms` is
+    dropped and `stale_platforms_hidden` counts what was left out. debug=True keeps `stale_platforms` in
+    full (with `stale_reason`). `health` and `attention` never counted those entries either way."""
+    if not isinstance(gw, dict):
+        return gw
+    stale = gw.get("stale_platforms") if isinstance(gw.get("stale_platforms"), dict) else {}
+    if debug or not stale:
+        return gw
+    out = dict(gw)
+    out.pop("stale_platforms", None)
+    out["stale_platforms_hidden"] = len(stale)
+    return out
+
+
 def scope_gateway(gw: dict, ctx, debug: bool = False) -> dict:
     """Profile-restricted keys see only the adapters / served entries of their own profile(s).
-    Profiles on the host ignore list are left out of served/parked unless debug=True."""
+    Profiles on the host ignore list are left out of served/parked unless debug=True; stale platform
+    entries of dead gateway processes are hidden unless debug=True (restricted keys only count their own)."""
     gw = hide_ignored(gw, debug)
     if not ctx.restricted or not isinstance(gw, dict):
-        return gw
+        return hide_stale(gw, debug)
     allowed = set(ctx.principal.scopes.profiles)
 
     def mine(key: str) -> bool:
@@ -100,7 +117,7 @@ def scope_gateway(gw: dict, ctx, debug: bool = False) -> dict:
     if isinstance(gw.get("parked_profiles"), dict):
         out["parked_profiles"] = {p: v for p, v in gw["parked_profiles"].items() if p in allowed}
     out["scoped_to"] = sorted(allowed)
-    return out
+    return hide_stale(out, debug)
 
 
 _PROBLEM_STATES = {"retrying", "failed", "fatal", "error", "startup_failed"}
@@ -183,11 +200,12 @@ def status_version(ctx):
 
 @reg.tool("status_gateway", toolset="status", profile_aware=True,
           description=("Gateway process state and per-platform connection state of a profile, read from the gateway's "
-                       "state file (read-only). `platforms` are the current reports of the running process; "
-                       "`stale_platforms` are leftovers of dead processes and are ignored for health; platforms disabled "
+                       "state file (read-only). `platforms` are the current reports of the running process; leftovers "
+                       "of dead processes are ignored for health and hidden by default (`stale_platforms_hidden` counts "
+                       "them; debug=true lists them under `stale_platforms`); platforms disabled "
                        "in config are flagged, not reported as errors. `health` is ok or degraded; `attention` lists "
-                       "platforms that need action. debug=true shows the raw served/parked lists including profiles on "
-                       "the host ignore list."),
+                       "platforms that need action. debug=true also shows the raw served/parked lists including "
+                       "profiles on the host ignore list."),
           properties={"debug": DEBUG_PROP})
 def status_gateway(ctx, debug=False):
     return scope_gateway(_gateway_state(profile_home(ctx.profile)), ctx, debug)

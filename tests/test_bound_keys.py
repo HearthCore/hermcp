@@ -346,6 +346,26 @@ def test_status_views_hide_other_profiles(rig):
     assert set(full["profiles"]) >= {"p1", "p2"} and "hermes_home" in full
 
 
+def test_stale_hidden_count_is_scoped_to_the_bound_profile(rig):
+    _gw(rig.home, platforms={
+        "telegram": {"state": "connected", "writer_pid": os.getpid(), "writer_start_time": 1, "updated_at": "u"},
+        "p1:telegram": {"state": "connected", "writer_pid": os.getpid(), "writer_start_time": 1, "updated_at": "u"},
+        "p2:telegram": {"state": "connected", "writer_pid": os.getpid(), "writer_start_time": 1, "updated_at": "u"},
+        "p1:ghost": {"state": "retrying", "writer_pid": 7, "writer_start_time": 1},
+        "p2:ghost": {"state": "retrying", "writer_pid": 7, "writer_start_time": 1}})
+    h = rig.ok("w1", "hermes_health", skills=False)
+    assert "stale_platforms" not in h["gateway"] and h["gateway"]["stale_platforms_hidden"] == 1
+    assert "p2:ghost" not in json.dumps(h)
+    hd = rig.ok("w1", "hermes_health", skills=False, debug=True)
+    assert set(hd["gateway"]["stale_platforms"]) == {"p1:ghost"}
+    o = rig.ok("w1", "orchestration_overview", skills=False)
+    assert o["gateway"]["stale_platforms_hidden"] == 1 and "adapters_stale" not in o["profiles"]["p1"]
+    p = rig.ok("w1", "profiles_list", skills=False)
+    assert p["stale_platforms_hidden"] == 1 and "stale_entries" not in p["profiles"][0]["details"]["adapters"]
+    pd = rig.ok("w1", "profiles_list", skills=False, debug=True)
+    assert pd["profiles"][0]["details"]["adapters"]["stale_entries"] == ["ghost"]
+
+
 def test_chat_is_limited_to_own_profile_and_own_runs(rig, monkeypatch):
     from hermcp.adapters.inbox_store import get_inbox
     from hermcp.tools import chat

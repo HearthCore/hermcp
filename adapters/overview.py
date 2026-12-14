@@ -52,8 +52,10 @@ def mcp_sets(cfg: dict) -> dict[str, list[str]]:
     return {"enabled": on, "disabled": off}
 
 
-def adapters_of(profile: str, gw_platforms: dict[str, Any], stale: dict[str, Any]) -> dict[str, Any]:
-    """Live adapters of one profile from gateway_state.json: unprefixed keys belong to default, `p:name` to p."""
+def adapters_of(profile: str, gw_platforms: dict[str, Any], stale: dict[str, Any], *,
+                include_stale: bool = True) -> dict[str, Any]:
+    """Live adapters of one profile from gateway_state.json: unprefixed keys belong to default, `p:name` to p.
+    Leftovers of dead gateway processes (`stale_entries`) are only included when include_stale=True."""
     mine, stale_mine = [], []
     for key, v in gw_platforms.items():
         owner, _, plat = key.rpartition(":")
@@ -64,7 +66,10 @@ def adapters_of(profile: str, gw_platforms: dict[str, Any], stale: dict[str, Any
         owner, _, plat = key.rpartition(":")
         if (owner or "default") == profile:
             stale_mine.append(plat or key)
-    return {"connected": sum(1 for a in mine if a["state"] == "connected"), "live": mine, "stale_entries": stale_mine}
+    out = {"connected": sum(1 for a in mine if a["state"] == "connected"), "live": mine}
+    if include_stale:
+        out["stale_entries"] = stale_mine
+    return out
 
 
 def skill_counts(profile: str) -> dict[str, Any]:
@@ -77,8 +82,10 @@ def skill_counts(profile: str) -> dict[str, Any]:
             "platform_disabled_counts": d["platform_disabled_counts"]}
 
 
-def profile_details(names: list[str], gw: dict[str, Any], *, with_skills: bool = True) -> dict[str, dict[str, Any]]:
-    """name -> compact details (model, fallbacks, toolsets, mcp, adapters, served/parked, skills)."""
+def profile_details(names: list[str], gw: dict[str, Any], *, with_skills: bool = True,
+                    debug: bool = False) -> dict[str, dict[str, Any]]:
+    """name -> compact details (model, fallbacks, toolsets, mcp, adapters, served/parked, skills).
+    Stale adapter leftovers of dead gateway processes only appear with debug=True."""
     info = served_info()
     served = set(info["served"]) if info["status"] == "known" else None
     parked = gw.get("parked_profiles") if isinstance(gw.get("parked_profiles"), dict) else {}
@@ -98,7 +105,8 @@ def profile_details(names: list[str], gw: dict[str, Any], *, with_skills: bool =
             "toolsets": cfg.get("toolsets"),
             "platform_toolsets": {k: v for k, v in pt.items()},
             "served": None if served is None else n in served, "parked": n in parked,
-            "adapters": adapters_of(n, gw.get("platforms") or {}, gw.get("stale_platforms") or {}),
+            "adapters": adapters_of(n, gw.get("platforms") or {}, gw.get("stale_platforms") or {},
+                                    include_stale=debug),
             "mcp": mcp_sets(cfg),
             "skills": skills.get(n) if with_skills else None,
             "config_source": str(profile_home(n) / "config.yaml"),
