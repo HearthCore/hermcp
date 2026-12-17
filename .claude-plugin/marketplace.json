@@ -1,0 +1,13 @@
+{
+  "name": "hermcp",
+  "owner": { "name": "HearthCore" },
+  "metadata": { "description": "Claude-Code-Plugins zu hermcp" },
+  "plugins": [
+    {
+      "name": "hermcp",
+      "source": "./claude-plugin",
+      "description": "SessionStart-Hook: kurzer hermcp-Status (read-only) als Session-Kontext.",
+      "version": "0.1.0"
+    }
+  ]
+}

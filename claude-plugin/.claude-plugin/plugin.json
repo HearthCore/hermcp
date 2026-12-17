@@ -1,0 +1,8 @@
+{
+  "name": "hermcp",
+  "version": "0.1.0",
+  "description": "Beim Session-Start einen kurzen, read-only hermcp-Status als Kontext einspielen.",
+  "author": { "name": "HearthCore" },
+  "repository": "https://github.com/HearthCore/hermcp",
+  "license": "MIT"
+}
