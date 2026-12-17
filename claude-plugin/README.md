@@ -1,4 +1,4 @@
-# hermcp-status (Claude-Code-Plugin)
+# hermcp (Claude-Code-Plugin)
 
 SessionStart-Hook: beim Start einer Claude-Code-Session holt er einmal
 `hermes_status` vom hermcp und legt eine kompakte Zusammenfassung als Kontext ab
@@ -9,7 +9,7 @@ Nur lesend, keine Secrets im Plugin.
 
 ```text
 /plugin marketplace add HearthCore/hermcp
-/plugin install hermcp-status@hermcp
+/plugin install hermcp@hermcp
 ```
 
 Danach `/reload-plugins` oder eine neue Session starten.

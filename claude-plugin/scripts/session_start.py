@@ -128,7 +128,7 @@ def main() -> int:
                 "params": {
                     "protocolVersion": PROTOCOL,
                     "capabilities": {},
-                    "clientInfo": {"name": "hermcp-status", "version": "0.1.0"},
+                    "clientInfo": {"name": "hermcp", "version": "0.1.0"},
                 },
             },
             None,
