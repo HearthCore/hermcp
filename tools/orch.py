@@ -70,7 +70,9 @@ def approvals_overview(ctx, names, info):
                        "models, served / parked, live adapters, MCP servers, toolsets, effective skill counts per "
                        "platform), kanban config (orchestrator_profile, default_assignee, dispatch_profiles) and boards, cron summary (active / paused / jobs whose last run "
                        "failed), plugin summary, MCP servers of the default profile, gateway platforms with "
-                       "updated_at, writer_pid and a stale flag, pending approvals (needs the approvals scope) and "
+                       "updated_at and writer_pid (leftovers of dead gateway processes are hidden and counted in "
+                       "`stale_platforms_hidden`; debug=true lists them with stale=true and adds per-profile "
+                       "`adapters_stale`), pending approvals (needs the approvals scope) and "
                        "runs that are still going. A section that cannot be read is reported in `section_errors` "
                        "and never hides the others. skills=false skips the skill counts (faster). Which client session "
                        "started which run is not here: clients_overview."),
@@ -87,7 +89,7 @@ def orchestration_overview(ctx, skills=True, plugins_exact=False, debug=False):
     with ThreadPoolExecutor(max_workers=3) as ex:
         f_plug = meta.submit(ex, (lambda: {"hidden": "plugin inventory is global; use plugins_list (own profile)"}) if ctx.restricted else (_plugins_summary if plugins_exact else _plugins_config_summary))
         f_kan = meta.submit(ex, (lambda: {"hidden": "kanban config and boards are global; use kanban_list (own tasks)"}) if ctx.restricted else _kanban_summary)
-        f_prof = meta.submit(ex, OV.profile_details, names, gw, with_skills=skills)
+        f_prof = meta.submit(ex, OV.profile_details, names, gw, with_skills=skills, debug=debug)
         for key, fut in (("plugins", f_plug), ("kanban", f_kan), ("profiles", f_prof)):
             try:
                 out[key] = fut.result()
@@ -98,14 +100,17 @@ def orchestration_overview(ctx, skills=True, plugins_exact=False, debug=False):
         rows = {}
         for n, d in out["profiles"].items():
             sk = d.get("skills") or {}
-            rows[n] = {"model": d["model"], "provider": d["provider"],
-                       "fallback": [f"{e.get('provider')}/{e.get('model')}" for e in d["fallback_chain"]],
-                       "served": d["served"], "parked": d["parked"],
-                       "adapters_connected": d["adapters"]["connected"], "adapters_stale": d["adapters"]["stale_entries"],
-                       "toolsets": d["toolsets"], "platform_toolsets": sorted(d["platform_toolsets"]),
-                       "mcp_enabled": d["mcp"]["enabled"], "mcp_disabled_count": len(d["mcp"]["disabled"]),
-                       "skills_total": sk.get("total"), "skills_effective": sk.get("effective_by_platform"),
-                       **({"skills_error": sk["error"]} if sk.get("error") else {})}
+            row = {"model": d["model"], "provider": d["provider"],
+                   "fallback": [f"{e.get('provider')}/{e.get('model')}" for e in d["fallback_chain"]],
+                   "served": d["served"], "parked": d["parked"],
+                   "adapters_connected": d["adapters"]["connected"],
+                   "toolsets": d["toolsets"], "platform_toolsets": sorted(d["platform_toolsets"]),
+                   "mcp_enabled": d["mcp"]["enabled"], "mcp_disabled_count": len(d["mcp"]["disabled"]),
+                   "skills_total": sk.get("total"), "skills_effective": sk.get("effective_by_platform"),
+                   **({"skills_error": sk["error"]} if sk.get("error") else {})}
+            if debug:
+                row["adapters_stale"] = d["adapters"].get("stale_entries", [])
+            rows[n] = row
         out["profiles"] = rows
     try:
         crons = {"default": OV.cron_summary("default")}
@@ -126,7 +131,7 @@ def orchestration_overview(ctx, skills=True, plugins_exact=False, debug=False):
                       "health": gw.get("health"), "active_agents": gw.get("active_agents"),
                       "code_version": gw.get("code_version"), "attention": gw.get("attention"),
                       "served_profiles": gw.get("served_profiles"), "parked_profiles": gw.get("parked_profiles"),
-                      **{k: gw[k] for k in ("hidden_profiles", "ignored_profiles") if k in gw},
+                      **{k: gw[k] for k in ("hidden_profiles", "ignored_profiles", "stale_platforms_hidden") if k in gw},
                       "served_source": {"status": info["status"], "reason": info["reason"]},
                       "platforms": {**{k: {"state": v["state"], "updated_at": v["updated_at"],
                                            "writer_pid": v["writer_pid"], "stale": False,

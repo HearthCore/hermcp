@@ -564,6 +564,7 @@ def _gateway(registry, principal, settings, errors: Dict[str, str]) -> Dict[str,
                 {"name": clean(name, 40), "reason": clean(redacted((i or {}).get("stale_reason")), 120)}
                 for name, i in (st.get("stale_platforms") or {}).items() if isinstance(i, dict)
             ],
+            "stale_platforms_hidden": st.get("stale_platforms_hidden"),
         }
     except Exception as exc:  # noqa: BLE001
         errors["gateway"] = str(exc)
