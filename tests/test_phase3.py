@@ -75,9 +75,10 @@ def test_metadata_documents(oapp):
     c = TestClient(oapp.app, base_url=ORIGIN)
     am = c.get("/.well-known/oauth-authorization-server").json()
     assert am["issuer"] == ORIGIN and am["token_endpoint"] == f"{ORIGIN}/token"
-    assert am["token_endpoint_auth_methods_supported"] == ["client_secret_post"]   # never client_secret_basic
+    assert am["token_endpoint_auth_methods_supported"] == ["client_secret_basic", "client_secret_post"]
     assert am["code_challenge_methods_supported"] == ["S256"]
-    assert "registration_endpoint" not in am and "revocation_endpoint" not in am
+    assert am["revocation_endpoint"] == f"{ORIGIN}/revoke"      # RFC 7009, always served
+    assert "registration_endpoint" not in am                    # RFC 7591 only with HERMCP_OAUTH_DCR=1
     for path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
         pr = c.get(path).json()
         assert pr["resource"] == f"{ORIGIN}/mcp" and pr["authorization_servers"] == [ORIGIN]
@@ -146,11 +147,11 @@ def test_token_endpoint_rejections(oapp):
     code, verifier = get_code(c, oapp, key)
     assert exchange(c, oapp, code, verifier, secret="wrong-secret").status_code == 401
     assert exchange(c, oapp, code, "x" * 50).status_code == 400            # wrong PKCE verifier
-    basic = base64.b64encode(f"{oapp.cid}:{oapp.secret}".encode()).decode()
-    r = c.post("/token", headers={"Authorization": f"Basic {basic}"},
+    bad = base64.b64encode(f"{oapp.cid}:wrong-secret".encode()).decode()
+    r = c.post("/token", headers={"Authorization": f"Basic {bad}"},
                data={"grant_type": "authorization_code", "code": code, "redirect_uri": CALLBACK,
                      "client_id": oapp.cid, "code_verifier": verifier})
-    assert r.status_code == 401                                             # client_secret_basic refused
+    assert r.status_code == 401                                             # wrong client_secret_basic secret
     assert exchange(c, oapp, code, verifier).status_code == 200            # failed tries did not burn the code
 
 
