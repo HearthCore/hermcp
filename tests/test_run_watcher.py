@@ -428,3 +428,73 @@ def test_watcher_runs_in_service_lifespan_with_real_http(home, gateway):
             time.sleep(0.25)
     assert r["events"][0]["kind"] == "run_failed" and "nope" in r["events"][0]["summary"]
     assert r["untrusted"] is True and r["events"][0]["requester"] == "claude"
+
+
+# ---- authority-mode approvals: pending_controls + execution_generation (t_b6cb4766) ----------------
+def authority_pending(rid="441f1784ff6f4280ad3fb87374acca5d", gen=7, choices=("once", "deny")):
+    """What Hermes' session-authority run projection returns while an approval waits: no `approval`
+    object, the prompt in `pending_controls` (prompt_id == the approval request id) and the generation."""
+    return (200, {"run_id": "run_1", "status": "waiting_for_approval", "execution_generation": gen,
+                  "pending_controls": [{"kind": "approval", "prompt_id": rid, "execution_generation": gen,
+                                        "command": "rm x", "description": "d", "choices": list(choices)}]})
+
+
+def test_pending_approval_reads_both_hermes_shapes():
+    from hermcp.tools.chat import pending_approval
+    p = pending_approval({"status": "waiting_for_approval", "execution_generation": 7,
+                          "pending_controls": [{"kind": "clarify", "prompt_id": "c1"},
+                                               {"kind": "approval", "prompt_id": "rq", "choices": ["once"]}]})
+    assert p == {"request_id": "rq", "choices": ["once"], "execution_generation": 7}   # clarify is skipped
+    legacy = pending_approval({"status": "waiting_for_approval", "approval": {"request_id": "L", "choices": ["deny"]}})
+    assert legacy == {"request_id": "L", "choices": ["deny"], "execution_generation": None}
+    assert pending_approval({"status": "running", "pending_controls": [{"kind": "approval", "prompt_id": "x"}]}) is None
+    assert pending_approval({"status": "waiting_for_approval", "execution_generation": True,
+                             "pending_controls": [{"kind": "approval", "prompt_id": "x"}]})["execution_generation"] is None
+    assert pending_approval({"status": "waiting_for_approval", "pending_controls": []}) is None
+
+
+def test_chat_run_approval_answers_an_authority_run_with_generation(home, gateway):
+    srv, gw = gateway
+    app, tok, call = make_app(home)
+    app.settings.hermes_api_url = f"http://127.0.0.1:{srv.server_port}"
+    t = tok("claude", Scopes(access="write", toolsets=["chat"], approvals=True))
+    gw.routes[("GET", "/v1/runs/run_1")] = authority_pending()
+    gw.routes[("POST", "/v1/runs/run_1/approval")] = (200, {"run_id": "run_1", "status": "resolved"})
+    ok, r = call(t, "chat_run_approval", run_id="run_1", choice="once", request_id="441f1784ff6f4280ad3fb87374acca5d")
+    assert ok and r["applied"], r
+    assert gw.seen[-1][3] == {"choice": "once", "request_id": "441f1784ff6f4280ad3fb87374acca5d", "execution_generation": 7}
+
+
+def test_chat_run_approval_refuses_wrong_or_stale_authority_requests(home, gateway):
+    srv, gw = gateway
+    app, tok, call = make_app(home)
+    app.settings.hermes_api_url = f"http://127.0.0.1:{srv.server_port}"
+    t = tok("claude", Scopes(access="write", toolsets=["chat"], approvals=True))
+    gw.routes[("GET", "/v1/runs/run_1")] = authority_pending("rq1")
+    ok, e = call(t, "chat_run_approval", run_id="run_1", choice="once", request_id="forged")
+    assert not ok and e["code"] == "approval_not_pending" and e["pending_request_id"] == "rq1"
+    adm = tok("adm", Scopes(access="admin", toolsets=["*"], approvals=True, approvals_always=True))
+    ok, e = call(adm, "chat_run_approval", run_id="run_1", choice="always", request_id="rq1")   # not offered
+    assert not ok and e["code"] == "choice_not_available" and e["offered"] == ["once", "deny"]
+    assert not [s for s in gw.seen if s[0] == "POST"]                       # nothing reached the gateway
+    # the gateway settled it between the read and the POST: 200 + already_resolved must not count as applied
+    gw.routes[("POST", "/v1/runs/run_1/approval")] = (200, {"run_id": "run_1", "status": "already_resolved"})
+    ok, e = call(t, "chat_run_approval", run_id="run_1", choice="once", request_id="rq1")
+    assert not ok and e["code"] == "approval_not_pending"
+    # answered already: the status no longer waits
+    gw.routes[("GET", "/v1/runs/run_1")] = (200, {"run_id": "run_1", "status": "running", "pending_controls": []})
+    ok, e = call(t, "chat_run_approval", run_id="run_1", choice="once", request_id="rq1")
+    assert not ok and e["code"] == "approval_not_pending" and e["run_status"] == "running"
+
+
+def test_chat_run_status_exposes_the_authority_approval(home, gateway):
+    srv, gw = gateway
+    app, tok, call = make_app(home)
+    app.settings.hermes_api_url = f"http://127.0.0.1:{srv.server_port}"
+    served(home, ["default"])
+    t = tok("claude", Scopes(access="read", toolsets=["chat"]))
+    gw.routes[("GET", "/v1/runs/run_1")] = authority_pending("rq9", gen=3, choices=("once", "session", "deny"))
+    get_inbox(app.settings).add_watch(run_id="run_1", profile="default", session_id=None, key_id="k", key_name="claude")
+    ok, r = call(t, "chat_run_status", run_id="run_1")
+    assert ok and r["approval"] == {"request_id": "rq9", "choices": ["once", "session", "deny"]}
+    assert r["pending_controls"][0]["prompt_id"] == "rq9" and r["execution_generation"] == 3
