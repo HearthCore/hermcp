@@ -85,33 +85,52 @@ def _settle(ctx, *, session_key=None, run_id=None, approval_id=None, choice, not
                                   choice=choice, note=note)
 
 
-def run_approvals(settings, profile: str) -> list[dict]:
+def _run_entry(profile: str, run_id: str, request_id: str, row: dict | None, pend: dict | None) -> dict:
+    """One run approval. `row` is the inbox row when the watcher already opened one, `pend` the live prompt."""
+    if row is not None:
+        return {"run_id": run_id, "request_id": request_id, "profile": profile,
+                "action": row.get("action"), "rationale": row.get("rationale"), "requester": row.get("requester"),
+                "since": row.get("ts"), "approval_key": row.get("approval_key"),
+                "source": "run_watch", "answer_with": "chat_run_approval"}
+    return {"run_id": run_id, "request_id": request_id, "profile": profile,
+            "action": (pend or {}).get("command"), "rationale": (pend or {}).get("description"),
+            "requester": None, "since": None, "approval_key": None,
+            "source": "run_live", "answer_with": "chat_run_approval"}
+
+
+def run_approvals(settings, profile: str, exclude_request_ids=()) -> list[dict]:
     """Run-scoped approvals of this profile's chat runs that still wait, live-checked against the run.
 
-    The inbox row (run watcher) says which run waits on which request; the run itself decides whether it
-    still waits on that request (`pending_controls` on authority runs, `approval` on legacy runs). Only
-    rows the run confirms are listed, so approvals_pending and the overview count the same set. When the
-    gateway cannot be asked, the row is kept and marked `verified: false` instead of being dropped.
+    Candidates are the runs of this profile's open watches (so a waiting run is listed at once, not only
+    after the watcher's next tick) plus runs that have an open inbox row. The run itself decides whether it
+    still waits on a request (`pending_controls` on authority runs, `approval` on legacy runs); only what
+    the run confirms is listed. `exclude_request_ids` drops requests the bridge already lists, so one
+    prompt is counted once. When the gateway cannot be asked, the open inbox rows are kept and marked
+    `verified: false` instead of being dropped; watch-only runs have no request id to show then.
     """
+    box = get_inbox(settings)
+    rows: dict[str, list[dict]] = {}
+    for row in box.open_approvals([profile]):
+        if row.get("origin") == "watcher" and row.get("run_id") and row.get("approval_id"):
+            rows.setdefault(row["run_id"], []).append(row)
+    watched = [w["run_id"] for w in box.active_watches() if w.get("profile") == profile]
+    excluded = set(exclude_request_ids)
     out = []
-    for row in get_inbox(settings).open_approvals([profile]):
-        if row.get("origin") != "watcher" or not row.get("run_id") or not row.get("approval_id"):
+    for run_id in sorted(set(rows) | set(watched)):
+        code, st = hapi.request_status(settings, "GET", f"/v1/runs/{run_id}", profile=profile, timeout=5)
+        if code is None:                                   # gateway unreachable: keep the rows, unverified
+            for row in rows.get(run_id, []):
+                if row["approval_id"] not in excluded:
+                    out.append({**_run_entry(profile, run_id, row["approval_id"], row, None), "verified": False})
             continue
-        entry = {"run_id": row["run_id"], "request_id": row["approval_id"], "profile": profile,
-                 "action": row.get("action"), "rationale": row.get("rationale"),
-                 "requester": row.get("requester"), "since": row.get("ts"), "approval_key": row.get("approval_key"),
-                 "source": "run_watch", "answer_with": "chat_run_approval"}
-        code, st = hapi.request_status(settings, "GET", f"/v1/runs/{row['run_id']}", profile=profile, timeout=5)
-        if code is None:
-            entry["verified"] = False
-        elif code == 200 and isinstance(st, dict):
-            pend = pending_approval(st)
-            if pend is None or pend["request_id"] != row["approval_id"]:
-                continue                       # the run no longer waits for this request: not pending any more
-            entry.update(verified=True, choices=pend["choices"])
-        else:
-            continue                           # 404 / auth / error: the run cannot confirm it, do not count it
-        out.append(entry)
+        if code != 200 or not isinstance(st, dict):        # 404 / auth / error: the run cannot confirm it
+            continue
+        pend = pending_approval(st)
+        if pend is None or pend["request_id"] in excluded:  # not waiting any more, or the bridge lists it
+            continue
+        row = next((r for r in rows.get(run_id, []) if r["approval_id"] == pend["request_id"]), None)
+        out.append({**_run_entry(profile, run_id, pend["request_id"], row, pend),
+                    "verified": True, "choices": pend["choices"]})
     return out
 
 
@@ -127,18 +146,26 @@ def run_approvals(settings, profile: str) -> list[dict]:
                        "approvals_bridge_status)."))
 def approvals_pending(ctx):
     tgt = _target(ctx)
-    resp = _ask(ctx, {"op": "list"}, tgt)
-    pending = resp["pending"]
-    hidden = 0
-    if tgt.shared:      # one socket, every profile's approvals: keep only this profile's sessions
+    bridge_error = None
+    pending, hidden = [], 0
+    try:
+        pending = _ask(ctx, {"op": "list"}, tgt)["pending"]
+    except AdapterError as exc:          # bridge down: run approvals do not need it, so still list them
+        bridge_error = exc
+    if bridge_error is None and tgt.shared:  # one socket, every profile's approvals: keep only this profile's
         mine = bridge.entries_for_profile(pending, ctx.profile)
         hidden = len(pending) - len(mine)
         pending = mine
-    runs = run_approvals(ctx.settings, ctx.profile)
+    # a prompt the bridge lists is answered through approvals_answer: count it once, not again as a run approval
+    runs = run_approvals(ctx.settings, ctx.profile, exclude_request_ids={e.get("request_id") for e in pending})
+    if bridge_error is not None and not runs:
+        raise bridge_error
     out = {"profile": ctx.profile, "count": len(pending) + len(runs), "pending": pending, "run_pending": runs,
            "mode": tgt.mode, "socket": str(tgt.socket)}
     if tgt.shared:
         out["hidden_other_profiles"] = hidden
+    if bridge_error is not None:
+        out["bridge_error"] = str(bridge_error)
     return out
 
 

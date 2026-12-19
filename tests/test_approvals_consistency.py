@@ -1,0 +1,123 @@
+"""One approval set for approvals_pending, the overview and the run watch (t_b6cb4766, QA round 2).
+
+A waiting authority run (pending_controls) and a gateway approval (bridge queue) are both listed by
+approvals_pending; a prompt both sources report is counted once; a waiting run is listed before the
+watcher's next tick; a dead bridge does not hide run approvals; a bridge approval is answered once.
+Fake gateway state and a fake AF_UNIX bridge only, no real gateway or ~/.hermes.
+"""
+import pytest
+
+from hermcp.adapters.inbox_store import get_inbox
+from hermcp.settings import load_settings
+from hermcp.tools import approvals as appr
+
+from test_approvals_multiplex import FakeBridge, caller, mhome, owner  # noqa: F401  (fixtures + helpers)
+
+P1_KEY = "agent:p1:telegram:dm:333"
+RUN = "run_t1"
+
+
+def _waiting(rid: str) -> dict:
+    return {"status": "waiting_for_approval", "execution_generation": 3,
+            "pending_controls": [{"kind": "approval", "prompt_id": rid, "choices": ["once", "deny"],
+                                  "command": "rm -rf /tmp/x", "description": "cleanup"}]}
+
+
+@pytest.fixture()
+def gw(monkeypatch):
+    """Per-run GET /v1/runs/<id> answers; a missing run id answers 404."""
+    state: dict = {}
+
+    def fake(settings, method, path, **kw):
+        return state.get(path.rsplit("/", 1)[-1], (404, {}))
+
+    monkeypatch.setattr(appr.hapi, "request_status", fake)
+    return state
+
+
+def _watch(home, run=RUN, profile="p1"):
+    settings = load_settings({"HERMES_HOME": str(home), "HERMCP_ALLOWED_HOSTS": "testserver"})
+    get_inbox(settings).add_watch(run_id=run, profile=profile, session_id=None, key_id="k1", key_name="p1-key")
+    return settings
+
+
+def _open_row(home, rid: str, run=RUN, profile="p1"):
+    settings = load_settings({"HERMES_HOME": str(home), "HERMCP_ALLOWED_HOSTS": "testserver"})
+    get_inbox(settings).open_approval(approval_key=f"run:{run}:{rid}", summary="waiting", profile=profile,
+                                      origin="watcher", run_id=run, approval_id=rid, action="rm x",
+                                      surface="run")
+
+
+def test_waiting_run_is_listed_before_the_watcher_tick(mhome, gw):
+    """Watch open, run waits, no inbox row yet (no tick): approvals_pending already counts it."""
+    FakeBridge(owner(mhome, "p1"), pending=[])
+    _watch(mhome)
+    gw[RUN] = (200, _waiting("rq-live"))
+    r = caller(mhome)("p1", "approvals_pending")
+    assert r["ok"], r
+    out = r["result"]
+    assert out["count"] == 1 and out["pending"] == []
+    (run,) = out["run_pending"]
+    assert run["request_id"] == "rq-live" and run["verified"] is True and run["run_id"] == RUN
+    assert run["choices"] == ["once", "deny"] and run["source"] == "run_live"
+    assert run["answer_with"] == "chat_run_approval"
+
+
+def test_one_prompt_listed_by_bridge_and_run_is_counted_once(mhome, gw):
+    FakeBridge(owner(mhome, "p1"), pending=[{"session_key": P1_KEY, "request_id": "rq1",
+                                              "command": "rm x", "allowed_choices": ["once", "deny"]}])
+    _watch(mhome)
+    _open_row(mhome, "rq1")
+    gw[RUN] = (200, _waiting("rq1"))
+    out = caller(mhome)("p1", "approvals_pending")["result"]
+    assert out["count"] == 1
+    assert [p["request_id"] for p in out["pending"]] == ["rq1"]
+    assert out["run_pending"] == []                       # the bridge entry answers it, not chat_run_approval
+
+
+def test_dead_bridge_keeps_the_run_approval(mhome, gw):
+    """No bridge socket: the run approval is still listed, with the bridge reason next to it."""
+    _watch(mhome)
+    gw[RUN] = (200, _waiting("rq2"))
+    out = caller(mhome)("p1", "approvals_pending")["result"]
+    assert out["count"] == 1 and out["pending"] == []
+    assert [r["request_id"] for r in out["run_pending"]] == ["rq2"]
+    assert "not reachable" in out["bridge_error"]
+
+
+def test_dead_bridge_without_run_approvals_still_fails(mhome, gw):
+    r = caller(mhome)("p1", "approvals_pending")
+    assert r["ok"] is False and r["error"]["code"] == "adapter_error"
+
+
+def test_bridge_approval_answers_once_then_is_not_pending(mhome, gw):
+    """Gateway approval (bridge path): answered with approvals_answer; the second answer is refused."""
+    fb = FakeBridge(owner(mhome, "p1"), pending=[{"session_key": P1_KEY, "request_id": "rq-b",
+                                                   "command": "ls", "allowed_choices": ["once", "deny"]}])
+    call = caller(mhome)
+    assert call("p1", "approvals_pending")["result"]["count"] == 1
+    r = call("p1", "approvals_answer", session_key=P1_KEY, request_id="rq-b", choice="once")
+    assert r["ok"] and r["result"]["applied"] is True
+    answered = [req for req in fb.seen if req.get("op") == "answer"]
+    assert answered and answered[0]["request_id"] == "rq-b" and answered[0]["choice"] == "once"
+    fb.answer = {"ok": False, "error": "approval_not_pending"}          # the gateway no longer holds it
+    r2 = call("p1", "approvals_answer", session_key=P1_KEY, request_id="rq-b", choice="once")
+    assert r2["ok"] is False and r2["error"]["code"] == "approval_not_pending"
+    assert len([req for req in fb.seen if req.get("op") == "answer"]) == 2
+
+
+def test_run_that_no_longer_waits_is_not_counted(mhome, gw):
+    _watch(mhome)
+    _open_row(mhome, "rq3")
+    gw[RUN] = (200, {"status": "completed", "pending_controls": []})
+    FakeBridge(owner(mhome, "p1"), pending=[])
+    out = caller(mhome)("p1", "approvals_pending")["result"]
+    assert out["count"] == 0 and out["run_pending"] == []
+
+
+def test_run_approvals_exclude_is_the_only_dedupe_input(mhome, gw):
+    """run_approvals itself keeps the prompt unless the caller passes it in exclude_request_ids."""
+    settings = _watch(mhome)
+    gw[RUN] = (200, _waiting("rq4"))
+    assert [r["request_id"] for r in appr.run_approvals(settings, "p1")] == ["rq4"]
+    assert appr.run_approvals(settings, "p1", exclude_request_ids={"rq4"}) == []
