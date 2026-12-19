@@ -106,11 +106,13 @@ Mandatory fields are `issuer`, `authorization_endpoint`, `token_endpoint`. Serve
 ```
 
 Critical detail (reference impl `server.py:build_http_app`): the SDK's default metadata
-advertises `["client_secret_post", "client_secret_basic"]`, but hermcp accepts only
-`client_secret_post` (plus `none` for registered public clients when DCR is on). Basic is never
-advertised, otherwise a compliant client that picks `client_secret_basic` will fail login.
-With `HERMCP_OAUTH_DCR=1` the document also carries `registration_endpoint`; it always carries
-`revocation_endpoint`. `scopes_supported` is `["hermes"]`; see §4.
+advertises `["client_secret_post", "client_secret_basic"]`. hermcp accepts both for confidential
+clients (`client_secret_basic`: HTTP Basic with form-urlencoded id and secret, RFC 6749 §2.3.1;
+`client_secret_post`: id and secret in the body), and `none` only for registered public clients
+when DCR is on. Only one method per request: a Basic header together with a body `client_secret`
+is refused. `/token` and `/revoke` share this rule. With `HERMCP_OAUTH_DCR=1` the document also
+carries `registration_endpoint`; it always carries `revocation_endpoint`. `scopes_supported` is
+`["hermes"]`; see §4.
 
 ### 2.2 `/.well-known/oauth-protected-resource[/mcp]` (RFC 9728)
 

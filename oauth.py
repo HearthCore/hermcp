@@ -19,6 +19,7 @@ Design (docs/oauth.md):
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import html
@@ -30,6 +31,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote_plus
 
 from urllib.parse import urlsplit
 
@@ -124,9 +126,9 @@ def _save_dcr(data_dir: Path, clients: dict[str, dict[str, Any]]) -> None:
 
 
 class _Authenticator(ClientAuthenticator):
-    """/token and /revoke client auth. The static client and dynamically registered confidential
-    clients authenticate with ``client_secret_post`` (salted hash); dynamically registered public
-    clients (``none``) authenticate with their client_id alone and rely on PKCE. Basic is refused."""
+    """/token and /revoke client auth, through ``HermcpOAuthProvider.client_from_request``:
+    ``client_secret_basic`` (RFC 6749 §2.3.1) or ``client_secret_post``; a registered public client
+    (``none``) sends its client_id alone and relies on PKCE."""
 
     def __init__(self, provider: "HermcpOAuthProvider"):
         super().__init__(provider)
@@ -134,9 +136,7 @@ class _Authenticator(ClientAuthenticator):
 
     async def authenticate_request(self, request: Request) -> OAuthClientInformationFull:
         form = await request.form()
-        cid, secret = form.get("client_id"), form.get("client_secret")
-        info = self.p.check_client_auth(cid, secret if isinstance(secret, str) else None) \
-            if isinstance(cid, str) else None
+        info = self.p.client_from_request(request.headers.get("authorization"), form)
         if info is None:
             raise AuthenticationError("invalid client credentials")
         return info
@@ -210,6 +210,35 @@ class HermcpOAuthProvider:
         if not secret or not hmac.compare_digest(_secret_digest(d["salt"], secret), d["secret_hash"]):
             return None
         return self._dcr_info(d)
+
+    def client_from_request(self, authorization: str | None, form) -> OAuthClientInformationFull | None:
+        """Client authentication for /token and /revoke. None = refuse.
+
+        ``client_secret_basic``: the Authorization header carries ``base64(form-urlencode(id):
+        form-urlencode(secret))``; the body must not carry a client_secret (RFC 6749 §2.3: one method
+        per request), a client_id in the body must match. ``client_secret_post``: id and secret in the
+        body. Public clients send their id only, in the body."""
+        cid_form = form.get("client_id")
+        secret_form = form.get("client_secret")
+        if authorization and authorization.lower().startswith("basic "):
+            if secret_form is not None:
+                return None
+            try:
+                decoded = base64.b64decode(authorization[6:].strip(), validate=True).decode("utf-8")
+            except ValueError:
+                return None
+            raw_id, sep, raw_secret = decoded.partition(":")
+            if not sep:
+                return None
+            cid, secret = unquote_plus(raw_id), unquote_plus(raw_secret)
+            if cid_form is not None and cid_form != cid:
+                return None
+            if not cid or not secret:
+                return None
+            return self.check_client_auth(cid, secret)
+        if not isinstance(cid_form, str):
+            return None
+        return self.check_client_auth(cid_form, secret_form if isinstance(secret_form, str) else None)
 
     def _redirect_allowed(self, uri: str) -> bool:
         if uri in self.s.oauth_redirect_uris:
@@ -465,8 +494,10 @@ button{{padding:.6rem 1.2rem}}.err{{color:#b00020}}</style></head><body>
 
 # -- metadata + wiring -----------------------------------------------------------------------
 def _client_auth_methods(s: Settings) -> list[str]:
-    # client_secret_post everywhere (NOT client_secret_basic); "none" only for registered public clients
-    return ["client_secret_post", "none"] if s.oauth_dcr else ["client_secret_post"]
+    # client_secret_basic and client_secret_post for confidential clients; "none" only for registered
+    # public clients (DCR on)
+    methods = ["client_secret_basic", "client_secret_post"]
+    return methods + ["none"] if s.oauth_dcr else methods
 
 
 def authorization_server_metadata(s: Settings) -> dict[str, Any]:
@@ -542,9 +573,7 @@ def build_oauth(s: Settings, keystore: KeyStore, limiter=None):
         # (client_id-only) clients never send. Unknown tokens and other clients' tokens get 200.
         headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
         form = await req.form()
-        cid, secret = form.get("client_id"), form.get("client_secret")
-        info = p.check_client_auth(cid, secret if isinstance(secret, str) else None) \
-            if isinstance(cid, str) else None
+        info = p.client_from_request(req.headers.get("authorization"), form)
         if info is None:
             return JSONResponse({"error": "invalid_client", "error_description": "invalid client credentials"},
                                 status_code=401, headers=headers)

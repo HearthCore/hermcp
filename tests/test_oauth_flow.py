@@ -96,7 +96,7 @@ def test_metadata_matches_routes(env):
     assert asm["registration_endpoint"] == f"{ORIGIN}/register"
     assert asm["code_challenge_methods_supported"] == ["S256"]
     assert asm["authorization_response_iss_parameter_supported"] is True
-    assert "client_secret_basic" not in asm["token_endpoint_auth_methods_supported"]
+    assert asm["token_endpoint_auth_methods_supported"] == ["client_secret_basic", "client_secret_post", "none"]
     prm = c.get("/.well-known/oauth-protected-resource/mcp").json()
     assert prm["resource"] == RESOURCE and prm["authorization_servers"] == [ORIGIN]
     # every advertised endpoint is served (not 404)
@@ -327,3 +327,64 @@ def test_chatgpt_callback_is_a_known_redirect(env):
     code, verifier, _ = _consent(c, app, cid,
                                  redirect_uri="https://chatgpt.com/connector_platform_oauth_redirect")
     assert code
+
+
+# -- client_secret_basic (RFC 6749 §2.3.1) --------------------------------------------------------
+def _basic(cid, secret):
+    from urllib.parse import quote_plus
+    raw = f"{quote_plus(cid)}:{quote_plus(secret)}".encode()
+    return {"Authorization": "Basic " + base64.b64encode(raw).decode()}
+
+
+def _exchange(c, code, verifier, cid, headers=None, **extra):
+    form = {"grant_type": "authorization_code", "code": code, "code_verifier": verifier,
+            "redirect_uri": CLAUDE_CB, "resource": RESOURCE, **extra}
+    form["client_id"] = cid        # the SDK's token request model requires it, also with Basic
+    return c.post("/token", data=form, headers=headers or {})
+
+
+def test_basic_auth_with_static_client(env):
+    c, app, cid, secret = env
+    code, verifier, _ = _consent(c, app, cid)
+    r = _exchange(c, code, verifier, cid, headers=_basic(cid, secret))
+    assert r.status_code == 200, r.text
+
+
+def test_basic_auth_with_confidential_dcr_client_and_url_encoded_secret(env):
+    c, app, *_ = env
+    doc = _register(c, token_endpoint_auth_method="client_secret_post")
+    # force a secret with characters that need form-urlencoding
+    from hermcp import oauth
+    clients = oauth._load_dcr(app.settings.data)
+    salt = secrets.token_hex(16)
+    weird = "a+b/c=d:e x"
+    clients[doc["client_id"]].update(salt=salt, secret_hash=oauth._secret_digest(salt, weird))
+    oauth._save_dcr(app.settings.data, clients)
+    code, verifier, _ = _consent(c, app, doc["client_id"])
+    r = _exchange(c, code, verifier, doc["client_id"], headers=_basic(doc["client_id"], weird))
+    assert r.status_code == 200, r.text
+
+
+def test_basic_auth_rejects_wrong_secret_and_mixed_methods(env):
+    c, app, cid, secret = env
+    code, verifier, _ = _consent(c, app, cid)
+    assert _exchange(c, code, verifier, cid, headers=_basic(cid, "nope")).status_code == 401
+    mixed = _exchange(c, code, verifier, cid, headers=_basic(cid, secret), client_secret=secret)
+    assert mixed.status_code == 401
+    assert _exchange(c, code, verifier, cid, headers=_basic(cid, secret)).status_code == 200
+
+
+def test_basic_auth_malformed_header_refused(env):
+    c, app, cid, _ = env
+    code, verifier, _ = _consent(c, app, cid)
+    for bad in ("Basic !!!", "Basic " + base64.b64encode(b"no-colon").decode()):
+        r = _exchange(c, code, verifier, cid, headers={"Authorization": bad})
+        assert r.status_code == 401
+
+
+def test_revoke_accepts_basic_auth(env):
+    c, app, cid, secret = env
+    tok = _auth_code_grant(c, app, cid, secret=secret)[0].json()
+    r = c.post("/revoke", data={"token": tok["access_token"]}, headers=_basic(cid, secret))
+    assert r.status_code == 200
+    assert _mcp_status(c, tok["access_token"]) == 401
