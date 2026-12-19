@@ -11,7 +11,7 @@ from hermcp.adapters.inbox_store import get_inbox
 from hermcp.settings import load_settings
 from hermcp.tools import approvals as appr
 
-from test_approvals_multiplex import FakeBridge, caller, mhome, owner  # noqa: F401  (fixtures + helpers)
+from test_approvals_multiplex import FakeBridge, caller, gateway_state, mhome, owner  # noqa: F401  (fixtures + helpers)
 
 P1_KEY = "agent:p1:telegram:dm:333"
 RUN = "run_t1"
@@ -91,19 +91,38 @@ def test_dead_bridge_without_run_approvals_still_fails(mhome, gw):
 
 
 def test_bridge_approval_answers_once_then_is_not_pending(mhome, gw):
-    """Gateway approval (bridge path): answered with approvals_answer; the second answer is refused."""
-    fb = FakeBridge(owner(mhome, "p1"), pending=[{"session_key": P1_KEY, "request_id": "rq-b",
-                                                   "command": "ls", "allowed_choices": ["once", "deny"]}])
+    """A waiting authority run whose prompt sits in the bridge queue: listed once, answered once via approvals_answer."""
+    _watch(mhome)
+    gw[RUN] = (200, _waiting("rq-b2"))                  # the run really waits on rq-b2 (pending_controls)
+    fb = FakeBridge(owner(mhome, "p1"), pending=[{"session_key": P1_KEY, "request_id": "rq-b2",
+                                                   "command": "rm -rf /tmp/x", "allowed_choices": ["once", "deny"]}])
     call = caller(mhome)
-    assert call("p1", "approvals_pending")["result"]["count"] == 1
-    r = call("p1", "approvals_answer", session_key=P1_KEY, request_id="rq-b", choice="once")
+    out = call("p1", "approvals_pending")["result"]
+    assert out["count"] == 1
+    assert [p["request_id"] for p in out["pending"]] == ["rq-b2"]
+    assert out["run_pending"] == []                     # the bridge entry answers it, not chat_run_approval
+    r = call("p1", "approvals_answer", session_key=P1_KEY, request_id="rq-b2", choice="once")
     assert r["ok"] and r["result"]["applied"] is True
     answered = [req for req in fb.seen if req.get("op") == "answer"]
-    assert answered and answered[0]["request_id"] == "rq-b" and answered[0]["choice"] == "once"
+    assert answered and answered[0]["request_id"] == "rq-b2" and answered[0]["choice"] == "once"
     fb.answer = {"ok": False, "error": "approval_not_pending"}          # the gateway no longer holds it
-    r2 = call("p1", "approvals_answer", session_key=P1_KEY, request_id="rq-b", choice="once")
+    r2 = call("p1", "approvals_answer", session_key=P1_KEY, request_id="rq-b2", choice="once")
     assert r2["ok"] is False and r2["error"]["code"] == "approval_not_pending"
     assert len([req for req in fb.seen if req.get("op") == "answer"]) == 2
+
+
+def test_overview_counts_the_waiting_run_like_approvals_pending(mhome, gw):
+    """orchestration_overview must report the same count as approvals_pending for a waiting run."""
+    gateway_state(mhome, ["p1"])                        # the overview counts only profiles the gateway serves
+    FakeBridge(owner(mhome, "p1"), pending=[])
+    _watch(mhome)
+    gw[RUN] = (200, _waiting("rq-ov"))
+    call = caller(mhome)
+    pending = call("p1", "approvals_pending")["result"]
+    assert pending["count"] == 1
+    ov = call("adm", "orchestration_overview", skills=False)
+    assert ov["ok"], ov
+    assert ov["result"]["approvals_pending"]["p1"] == pending["count"]
 
 
 def test_run_that_no_longer_waits_is_not_counted(mhome, gw):
