@@ -8,6 +8,7 @@ import uuid
 
 from ..adapters import approval_ledger, hapi, session_queue
 from ..adapters.inbox_store import get_inbox
+from ..adapters.run_approval import pending_approval
 from ..adapters.served import reachable, require_served
 from ..registry import AdapterError, ToolError
 from . import reg
@@ -454,37 +455,6 @@ def _interrupt_after_start(ctx, session_id, new_run_id, replayed) -> dict:
                 "behind the running one; stop that run with chat_run_cancel if needed"}
     except Exception as exc:  # noqa: BLE001
         return {"applied": False, "reason": type(exc).__name__}
-
-
-def pending_approval(st: dict) -> dict | None:
-    """The approval a run waits for, normalized to {request_id, choices, execution_generation}.
-
-    Hermes reports it in two shapes. The authority projection (session-authority runs, the default
-    since the session store moved to authority) carries `pending_controls` whose approval entries use
-    `prompt_id` as the request id and carry `choices`; the run answers with `execution_generation`
-    as well. The legacy run store carries `approval` with `request_id`. Both are read here so every
-    caller (chat_send, chat_run_status, chat_run_approval) agrees on what is pending. Returns None
-    unless the run is actually waiting_for_approval.
-    """
-    if not isinstance(st, dict) or st.get("status") != "waiting_for_approval":
-        return None
-    gen = st.get("execution_generation")
-    gen = gen if isinstance(gen, int) and not isinstance(gen, bool) else None
-    controls = st.get("pending_controls")
-    if isinstance(controls, list):
-        for p in controls:
-            if isinstance(p, dict) and p.get("kind") == "approval" and isinstance(p.get("prompt_id"), str) and p["prompt_id"]:
-                choices = p.get("choices")
-                return {"request_id": p["prompt_id"],
-                        "choices": list(choices) if isinstance(choices, list) else None,
-                        "execution_generation": gen}
-    legacy = st.get("approval")
-    if isinstance(legacy, dict) and isinstance(legacy.get("request_id"), str) and legacy["request_id"]:
-        choices = legacy.get("choices")
-        return {"request_id": legacy["request_id"],
-                "choices": list(choices) if isinstance(choices, list) else None,
-                "execution_generation": None}
-    return None
 
 
 def _observe(ctx, out: dict, wait: int, started: float) -> None:

@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable
 
 from . import hapi
+from .run_approval import pending_approval
 from .inbox_store import clean_text, get_inbox, run_approval_key
 
 log = logging.getLogger("hermcp.watcher")
@@ -118,8 +119,15 @@ class RunWatcher:
         sid = st.get("session_id") if isinstance(st.get("session_id"), str) else None
         box.update_watch(w["run_id"], last_status=status, session_id=sid)
         self._note_activity(box, w["run_id"], status, st)
+        if status != "waiting_for_approval":
+            # The run moved on, so the approval it showed was decided natively or timed out. It must stop
+            # counting as waiting in the inbox and in approvals_pending (same count as chat_run_status).
+            self._close_approvals(box, w, "expired", "the run is no longer waiting for this approval")
         if status == "waiting_for_approval":
-            ap = st.get("approval") if isinstance(st.get("approval"), dict) else {}
+            # Both Hermes shapes: session-authority runs carry the prompt in pending_controls (prompt_id is
+            # the request id), legacy runs in `approval`. Reading only the legacy one left authority
+            # approvals out of the inbox while chat_run_status showed them.
+            ap = pending_approval(st) or {}
             action, why = str(ap.get("command") or ""), str(ap.get("description") or "")
             rid = ap.get("request_id") if isinstance(ap.get("request_id"), str) else None
             # One approval row, not an event: it stays visible until the run ends or the approval settles.

@@ -39,6 +39,7 @@ def approvals_overview(ctx, names, info):
         from ..adapters.served import reachable
         from ..bridge import call as bridge_call, entries_for_profile, resolve as bridge_resolve, socket_path
         from ..settings import hermes_home
+        from .approvals import run_approvals
         for n in names:
             if reachable(n, info) is not True:
                 continue
@@ -54,7 +55,8 @@ def approvals_overview(ctx, names, info):
                 entries = resp.get("pending", [])
                 if target.shared:      # one socket, every profile's approvals: count only this profile's
                     entries = entries_for_profile(entries, n)
-                pending[n] = len(entries)
+                # Same set approvals_pending counts: bridge entries plus the run approvals the run still confirms.
+                pending[n] = len(entries) + len(run_approvals(ctx.settings, n))
             except Exception as exc:  # noqa: BLE001
                 pending[n] = f"unavailable: {type(exc).__name__}"
         meta.note_source("socket")

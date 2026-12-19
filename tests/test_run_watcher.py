@@ -72,7 +72,9 @@ def test_lifecycle_approval_then_finish(rig):
     rig.tick()
     rig.src.resp[("default", "run_a")] = st("waiting_for_approval", approval={**ap, "request_id": "rq2"})
     assert rig.tick() == 0                                          # a NEW request is a new row
-    assert len(rig.box.open_approvals()) == 2
+    # rq1 was decided (the run went on without it), so only the new request still waits
+    assert [r["approval_id"] for r in rig.box.open_approvals()] == ["rq2"]
+    assert rig.box.get_approval("run:run_a:rq1")["approval_state"] == "expired"
     rig.src.resp[("default", "run_a")] = st("completed", output="SECRET OUTPUT " * 100)
     assert rig.tick() == 1                                          # the terminal event
     assert rig.tick() == 0 and rig.box.get_watch("run_a")["done"] == 1     # finished watches are not polled again
@@ -444,9 +446,11 @@ def test_pending_approval_reads_both_hermes_shapes():
     p = pending_approval({"status": "waiting_for_approval", "execution_generation": 7,
                           "pending_controls": [{"kind": "clarify", "prompt_id": "c1"},
                                                {"kind": "approval", "prompt_id": "rq", "choices": ["once"]}]})
-    assert p == {"request_id": "rq", "choices": ["once"], "execution_generation": 7}   # clarify is skipped
+    assert p == {"request_id": "rq", "choices": ["once"], "execution_generation": 7,
+                 "command": None, "description": None}   # clarify is skipped
     legacy = pending_approval({"status": "waiting_for_approval", "approval": {"request_id": "L", "choices": ["deny"]}})
-    assert legacy == {"request_id": "L", "choices": ["deny"], "execution_generation": None}
+    assert legacy == {"request_id": "L", "choices": ["deny"], "execution_generation": None,
+                      "command": None, "description": None}
     assert pending_approval({"status": "running", "pending_controls": [{"kind": "approval", "prompt_id": "x"}]}) is None
     assert pending_approval({"status": "waiting_for_approval", "execution_generation": True,
                              "pending_controls": [{"kind": "approval", "prompt_id": "x"}]})["execution_generation"] is None
@@ -498,3 +502,64 @@ def test_chat_run_status_exposes_the_authority_approval(home, gateway):
     ok, r = call(t, "chat_run_status", run_id="run_1")
     assert ok and r["approval"] == {"request_id": "rq9", "choices": ["once", "session", "deny"]}
     assert r["pending_controls"][0]["prompt_id"] == "rq9" and r["execution_generation"] == 3
+
+
+def test_authority_approval_opens_an_inbox_row_and_closes_when_the_run_moves_on(rig):
+    """Gateway-Approvals: an authority run's prompt (pending_controls) is an inbox row, like a legacy one."""
+    rig.watch()
+    rig.src.resp[("default", "run_a")] = (200, {"run_id": "run_a", "status": "waiting_for_approval",
+                                                "execution_generation": 7,
+                                                "pending_controls": [{"kind": "approval", "prompt_id": "rq7",
+                                                                      "command": "rm x", "description": "d",
+                                                                      "choices": ["once", "deny"]}]})
+    rig.tick()
+    open_ = rig.box.open_approvals()
+    assert [(r["approval_id"], r["run_id"], r["action"], r["approval_state"]) for r in open_] == \
+        [("rq7", "run_a", "rm x", "waiting")]
+    # the run answered natively (or timed out) and no longer waits: the row must stop counting as waiting
+    rig.src.resp[("default", "run_a")] = (200, {"run_id": "run_a", "status": "running", "pending_controls": []})
+    rig.tick()
+    assert rig.box.open_approvals() == []
+    assert rig.box.get_approval("run:run_a:rq7")["approval_state"] == "expired"
+
+
+def test_chat_run_approval_refuses_an_approval_of_a_finished_run(home, gateway):
+    """Ablauf: the run finished while the prompt waited -> approval_not_pending, and nothing is POSTed."""
+    srv, gw = gateway
+    app, tok, call = make_app(home)
+    app.settings.hermes_api_url = f"http://127.0.0.1:{srv.server_port}"
+    t = tok("claude", Scopes(access="write", toolsets=["chat"], approvals=True))
+    gw.routes[("GET", "/v1/runs/run_1")] = (200, {"run_id": "run_1", "status": "completed", "output": "done",
+                                                  "pending_controls": []})
+    ok, e = call(t, "chat_run_approval", run_id="run_1", choice="once", request_id="441f1784ff6f4280ad3fb87374acca5d")
+    assert not ok and e["code"] == "approval_not_pending" and e["run_status"] == "completed"
+    assert not [s for s in gw.seen if s[0] == "POST"]
+
+
+def test_run_approvals_lists_only_what_the_run_still_confirms(home, monkeypatch):
+    """approvals_pending and the overview share run_approvals(): inbox rows the run no longer confirms are
+    not counted; an unreachable gateway keeps the row, marked unverified, instead of hiding it."""
+    from hermcp.settings import load_settings
+    from hermcp.tools import approvals as appr
+    settings = load_settings({"HERMES_HOME": str(home), "HERMCP_ALLOWED_HOSTS": "testserver"})
+    box = get_inbox(settings)
+    for rid in ("rq1", "rq2", "rq3"):
+        run = f"run_{rid}"
+        box.add_watch(run_id=run, profile="default", session_id=None, key_id="k", key_name="claude")
+        box.open_approval(approval_key=f"run:{run}:{rid}", summary="waiting", profile="default", origin="watcher",
+                          run_id=run, approval_id=rid, action="rm x", surface="run")
+    answers = {
+        "run_rq1": (200, {"status": "waiting_for_approval", "execution_generation": 2,
+                          "pending_controls": [{"kind": "approval", "prompt_id": "rq1", "choices": ["once"]}]}),
+        "run_rq2": (200, {"status": "completed", "pending_controls": []}),
+    }
+
+    def fake(settings_, method, path, **kw):
+        return answers.get(path.rsplit("/", 1)[-1], (None, None))      # rq3: gateway unreachable
+
+    monkeypatch.setattr(appr.hapi, "request_status", fake)
+    rows = appr.run_approvals(settings, "default")
+    assert sorted((r["request_id"], r.get("verified")) for r in rows) == [("rq1", True), ("rq3", False)]
+    assert next(r for r in rows if r["request_id"] == "rq1")["choices"] == ["once"]
+    assert all(r["answer_with"] == "chat_run_approval" and r["run_id"] for r in rows)
+    assert appr.run_approvals(settings, "other") == []                # other profile: nothing of this one
