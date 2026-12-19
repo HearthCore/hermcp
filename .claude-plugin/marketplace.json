@@ -1,0 +1,17 @@
+{
+  "name": "hermcp",
+  "owner": {
+    "name": "HearthCore"
+  },
+  "metadata": {
+    "description": "Claude Code marketplace for hermcp, the remote MCP plugin for Hermes Agent."
+  },
+  "plugins": [
+    {
+      "name": "hermcp",
+      "source": "./claude-plugin",
+      "description": "Beim Session-Start einen kurzen, read-only hermcp-Status als Kontext einspielen.",
+      "version": "0.1.0"
+    }
+  ]
+}
