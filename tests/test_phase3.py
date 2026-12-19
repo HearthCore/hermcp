@@ -164,7 +164,9 @@ def test_authorize_rejections(oapp):
     r = authorize(c, oapp, challenge, code_challenge_method="plain")
     assert "/authorize/consent" not in r.headers.get("location", "")
     r = authorize(c, oapp, challenge, resource="https://other.example/mcp")
-    assert "invalid_target" in r.headers.get("location", "")
+    assert r.status_code == 302 and "/authorize/consent" not in r.headers.get("location", "")
+    error = parse_qs(urlparse(r.headers["location"]).query)
+    assert error == {"error": ["invalid_target"], "error_description": ["unknown resource"], "state": ["st4te"]}
 
 
 def test_consent_bad_key_and_expiry(oapp):
