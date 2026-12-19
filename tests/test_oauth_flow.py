@@ -317,3 +317,13 @@ def test_tokens_are_hashed_at_rest(env):
     raw = app.settings.data.joinpath("oauth-tokens.json").read_text()
     assert tok["access_token"] not in raw and tok["refresh_token"] not in raw
     assert json.loads(raw)
+
+
+def test_chatgpt_callback_is_a_known_redirect(env):
+    """The static client accepts the ChatGPT/Codex connector callback by default (issue #115 follow-up)."""
+    from hermcp.settings import DEFAULT_REDIRECTS
+    assert "https://chatgpt.com/connector_platform_oauth_redirect" in DEFAULT_REDIRECTS
+    c, app, cid, _ = env
+    code, verifier, _ = _consent(c, app, cid,
+                                 redirect_uri="https://chatgpt.com/connector_platform_oauth_redirect")
+    assert code

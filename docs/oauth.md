@@ -69,10 +69,14 @@ Not every client parses it, so the well-known paths are still served directly.
 
 - `token_endpoint_auth_method` `none` (public client, PKCE S256 only) or `client_secret_post`
   (confidential; the secret is returned once, only a salted hash is stored).
-- `redirect_uris`: every URI must be in `HERMCP_OAUTH_REDIRECT_URIS` (exact match, the Claude
-  callbacks by default) or be a loopback `http` URI (`127.0.0.1`, `localhost`, `::1`, any port and
+- `redirect_uris`: every URI must be in `HERMCP_OAUTH_REDIRECT_URIS` (exact match; the defaults are
+  the Claude callbacks and the ChatGPT/Codex connector callback `https://chatgpt.com/connector_platform_oauth_redirect`) or be a loopback `http` URI (`127.0.0.1`, `localhost`, `::1`, any port and
   path, RFC 8252). Anything else → `invalid_redirect_uri`. Add a client's own callback to
   `HERMCP_OAUTH_REDIRECT_URIS` before it registers.
+
+  Setting `HERMCP_OAUTH_REDIRECT_URIS` replaces the defaults entirely, so list every callback
+  you need, comma-separated. It is read at start: after a change, restart hermcp. The client id
+  and secret stay the same, so connectors keep working without being rebuilt.
 - `scope` must be `hermes`, `response_types` must be `["code"]`, `grant_types` may only be
   `authorization_code` and `refresh_token`. Bodies over 16 KiB get `413`.
 - Registration grants no access by itself. Every connection still ends at the consent page, where
