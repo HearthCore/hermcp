@@ -6,8 +6,11 @@ SDK's; this module supplies the provider (storage, the paste-key consent page) a
 
 Design (docs/oauth.md):
 - one static confidential client (client_id + client_secret, shown once, stored salted-hashed),
-  ``client_secret_post`` only, DCR and revocation endpoints off;
-- exact redirect_uri allowlist (Claude callbacks), PKCE S256 mandatory;
+  ``client_secret_post``; optional dynamic client registration (RFC 7591, ``HERMCP_OAUTH_DCR=1``)
+  whose clients are either public (``none``, PKCE only) or confidential (``client_secret_post``);
+- redirect_uri: exact match against the configured allowlist (Claude callbacks by default); a
+  dynamically registered client may also use loopback ``http`` callbacks (RFC 8252);
+- PKCE S256 mandatory; token revocation (RFC 7009) at ``/revoke``;
 - /authorize shows a page where the user pastes an ``hmcp_`` key; the issued tokens are bound to
   that key and inherit its CURRENT scopes on every request (revoke/rotate/expire the key and the
   tokens die with it);
@@ -28,10 +31,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import urlsplit
+
 from mcp.server.auth.handlers.authorize import AuthorizationHandler
 from mcp.server.auth.handlers.token import TokenHandler
 from mcp.server.auth.middleware.client_auth import AuthenticationError, ClientAuthenticator
-from mcp.server.auth.provider import (AuthorizationCode, AuthorizationParams, AuthorizeError,
+from mcp.server.auth.provider import (AccessToken, AuthorizationCode, AuthorizationParams, AuthorizeError,
                                       RefreshToken, TokenError, construct_redirect_uri)
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pydantic import AnyUrl
@@ -51,12 +56,20 @@ REFRESH_TTL = 30 * 24 * 3600
 PENDING_TTL = 600
 MAX_CONSENT_TRIES = 5
 CLIENT_FILE = "oauth-client.json"
+DCR_FILE = "oauth-dcr-clients.json"
 TOKEN_FILE = "oauth-tokens.json"
 DEFAULT_CLIENT_ID = "hermcp-claude"
+MAX_DCR_CLIENTS = 100          # unauthenticated registration: bounded store, never unbounded growth
+MAX_REGISTER_BODY = 16 * 1024
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 def _h(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _secret_digest(salt: str, secret: str) -> str:
+    return hmac.new(bytes.fromhex(salt), secret.encode(), hashlib.sha256).hexdigest()
 
 
 def _atomic_write(path: Path, data: dict[str, Any]) -> None:
@@ -97,8 +110,23 @@ def load_client(data_dir: Path) -> dict[str, Any] | None:
         return None
 
 
+def _load_dcr(data_dir: Path) -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads((Path(data_dir) / DCR_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    clients = raw.get("clients") if isinstance(raw, dict) else None
+    return clients if isinstance(clients, dict) else {}
+
+
+def _save_dcr(data_dir: Path, clients: dict[str, dict[str, Any]]) -> None:
+    _atomic_write(Path(data_dir) / DCR_FILE, {"clients": clients})
+
+
 class _Authenticator(ClientAuthenticator):
-    """/token client auth against the salted hash; client_secret_post only (Basic is rejected)."""
+    """/token and /revoke client auth. The static client and dynamically registered confidential
+    clients authenticate with ``client_secret_post`` (salted hash); dynamically registered public
+    clients (``none``) authenticate with their client_id alone and rely on PKCE. Basic is refused."""
 
     def __init__(self, provider: "HermcpOAuthProvider"):
         super().__init__(provider)
@@ -107,14 +135,11 @@ class _Authenticator(ClientAuthenticator):
     async def authenticate_request(self, request: Request) -> OAuthClientInformationFull:
         form = await request.form()
         cid, secret = form.get("client_id"), form.get("client_secret")
-        rec = self.p.client_rec()
-        ok = bool(rec) and isinstance(cid, str) and isinstance(secret, str) and secret
-        if ok:
-            digest = hmac.new(bytes.fromhex(rec["salt"]), secret.encode(), hashlib.sha256).hexdigest()
-            ok = hmac.compare_digest(digest, rec["secret_hash"]) and hmac.compare_digest(cid, rec["client_id"])
-        if not ok:
+        info = self.p.check_client_auth(cid, secret if isinstance(secret, str) else None) \
+            if isinstance(cid, str) else None
+        if info is None:
             raise AuthenticationError("invalid client credentials")
-        return self.p.client_info(rec)
+        return info
 
 
 # -- provider -----------------------------------------------------------------------------
@@ -150,14 +175,96 @@ class HermcpOAuthProvider:
             grant_types=["authorization_code", "refresh_token"], response_types=["code"],
             scope=SCOPE, client_name="hermcp connector")
 
-    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        rec = self.client_rec()
-        if not rec or not hmac.compare_digest(client_id, rec["client_id"]):
-            return None
-        return self.client_info(rec)
+    @staticmethod
+    def _dcr_info(rec: dict[str, Any]) -> OAuthClientInformationFull:
+        return OAuthClientInformationFull(
+            client_id=rec["client_id"], client_secret=None,
+            redirect_uris=[AnyUrl(u) for u in rec["redirect_uris"]],
+            token_endpoint_auth_method=rec["auth_method"],
+            grant_types=["authorization_code", "refresh_token"], response_types=["code"],
+            scope=SCOPE, client_name=rec.get("client_name") or "MCP client")
 
-    async def register_client(self, client_info) -> None:   # DCR is off
-        raise NotImplementedError("dynamic client registration is disabled")
+    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        if not isinstance(client_id, str):
+            return None
+        rec = self.client_rec()
+        if rec and hmac.compare_digest(client_id, rec["client_id"]):
+            return self.client_info(rec)
+        with self._lock:
+            d = _load_dcr(self.dir).get(client_id)
+        return self._dcr_info(d) if d else None
+
+    def check_client_auth(self, client_id: str, secret: str | None) -> OAuthClientInformationFull | None:
+        """Client authentication for /token and /revoke. None = refuse."""
+        rec = self.client_rec()
+        if rec and hmac.compare_digest(client_id, rec["client_id"]):
+            if not secret or not hmac.compare_digest(_secret_digest(rec["salt"], secret), rec["secret_hash"]):
+                return None
+            return self.client_info(rec)
+        with self._lock:
+            d = _load_dcr(self.dir).get(client_id)
+        if d is None:
+            return None
+        if d["auth_method"] == "none":          # public client: no secret may be sent
+            return None if secret else self._dcr_info(d)
+        if not secret or not hmac.compare_digest(_secret_digest(d["salt"], secret), d["secret_hash"]):
+            return None
+        return self._dcr_info(d)
+
+    def _redirect_allowed(self, uri: str) -> bool:
+        if uri in self.s.oauth_redirect_uris:
+            return True
+        u = urlsplit(uri)     # RFC 8252 loopback callbacks: any port and path, plain http only
+        return u.scheme == "http" and u.hostname in LOOPBACK_HOSTS and not u.fragment and not u.username
+
+    def register_dcr(self, body: Any) -> tuple[int, dict[str, Any]]:
+        """RFC 7591 registration. Returns (status, JSON document)."""
+        def err(code: str, desc: str, status: int = 400) -> tuple[int, dict[str, Any]]:
+            return status, {"error": code, "error_description": desc}
+
+        if not isinstance(body, dict):
+            return err("invalid_client_metadata", "the request body must be a JSON object")
+        uris = body.get("redirect_uris")
+        if not isinstance(uris, list) or not uris or not all(isinstance(u, str) for u in uris):
+            return err("invalid_redirect_uri", "redirect_uris must be a non-empty list of strings")
+        if not all(self._redirect_allowed(u) for u in uris):
+            return err("invalid_redirect_uri", "redirect_uri not allowed: the owner adds it to "
+                       "HERMCP_OAUTH_REDIRECT_URIS (loopback http is always allowed)")
+        method = body.get("token_endpoint_auth_method", "none")
+        if method not in ("none", "client_secret_post"):
+            return err("invalid_client_metadata", "token_endpoint_auth_method must be none or client_secret_post")
+        grants = body.get("grant_types", ["authorization_code"])
+        if not isinstance(grants, list) or not set(grants) <= {"authorization_code", "refresh_token"}:
+            return err("invalid_client_metadata", "grant_types must be authorization_code and/or refresh_token")
+        if body.get("response_types", ["code"]) != ["code"]:
+            return err("invalid_client_metadata", 'response_types must be ["code"]')
+        scope = body.get("scope")
+        if scope is not None and (not isinstance(scope, str) or not set(scope.split()) <= {SCOPE}):
+            return err("invalid_client_metadata", f"scope must be {SCOPE}")
+        name = body.get("client_name")
+        name = name.strip()[:100] if isinstance(name, str) and name.strip() else "MCP client"
+
+        with self._lock:
+            clients = _load_dcr(self.dir)
+            if len(clients) >= MAX_DCR_CLIENTS:
+                return err("temporarily_unavailable", "client registration limit reached", 503)
+            cid, now = secrets.token_urlsafe(24), time.time()
+            rec: dict[str, Any] = {"client_id": cid, "client_name": name, "redirect_uris": uris,
+                                   "auth_method": method, "created": now}
+            out: dict[str, Any] = {"client_id": cid, "client_id_issued_at": int(now), "client_name": name,
+                                   "redirect_uris": uris, "token_endpoint_auth_method": method,
+                                   "grant_types": ["authorization_code", "refresh_token"],
+                                   "response_types": ["code"], "scope": SCOPE}
+            if method == "client_secret_post":
+                secret, salt = secrets.token_urlsafe(32), secrets.token_hex(16)
+                rec.update(salt=salt, secret_hash=_secret_digest(salt, secret))
+                out.update(client_secret=secret, client_secret_expires_at=0)   # shown once, hash stored
+            clients[cid] = rec
+            _save_dcr(self.dir, clients)
+        return 201, out
+
+    async def register_client(self, client_info) -> None:   # the SDK handler is not mounted
+        raise NotImplementedError("use register_dcr")
 
     # -- token store (hashed at rest) -----------------------------------------------------
     def _load(self) -> dict[str, dict[str, Any]]:
@@ -172,10 +279,10 @@ class HermcpOAuthProvider:
     def _save(self, db: dict[str, dict[str, Any]]) -> None:
         _atomic_write(self.dir / TOKEN_FILE, db)
 
-    def _mint(self, db: dict, key_id: str, key_fp: str, resource: str | None) -> OAuthToken:
+    def _mint(self, db: dict, client_id: str, key_id: str, key_fp: str, resource: str | None) -> OAuthToken:
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         now = time.time()
-        base = {"client_id": self.client_rec()["client_id"], "key_id": key_id, "key_fp": key_fp,
+        base = {"client_id": client_id, "key_id": key_id, "key_fp": key_fp,
                 "resource": resource or self.resource, "scope": SCOPE}
         db["access"][_h(access)] = {**base, "expires_at": now + ACCESS_TTL, "refresh": _h(refresh)}
         db["refresh"][_h(refresh)] = {**base, "expires_at": now + REFRESH_TTL}
@@ -216,7 +323,8 @@ class HermcpOAuthProvider:
             if self._key_ok(authorization_code.key_id, authorization_code.key_fp) is None:
                 raise TokenError("invalid_grant", "the key behind this authorization is no longer valid")
             db = self._load()
-            tok = self._mint(db, authorization_code.key_id, authorization_code.key_fp, authorization_code.resource)
+            tok = self._mint(db, client.client_id, authorization_code.key_id, authorization_code.key_fp,
+                             authorization_code.resource)
             self._save(db)
             return tok
 
@@ -240,15 +348,30 @@ class HermcpOAuthProvider:
             if self._key_ok(old["key_id"], old["key_fp"]) is None:
                 self._save(db)
                 raise TokenError("invalid_grant", "the key behind this authorization is no longer valid")
-            tok = self._mint(db, old["key_id"], old["key_fp"], old.get("resource"))
+            tok = self._mint(db, client.client_id, old["key_id"], old["key_fp"], old.get("resource"))
             self._save(db)
             return tok
 
-    async def load_access_token(self, token: str):   # not used: /mcp auth goes through verify()
-        return None
+    async def load_access_token(self, token: str) -> AccessToken | None:   # /revoke only; /mcp uses verify()
+        with self._lock:
+            a = self._load()["access"].get(_h(token))
+        if a is None:
+            return None
+        return AccessToken(token=token, client_id=a["client_id"], scopes=[SCOPE],
+                           expires_at=int(a["expires_at"]), resource=a.get("resource"))
 
-    async def revoke_token(self, token) -> None:    # /revoke is not mounted
-        return None
+    async def revoke_token(self, token) -> None:
+        """RFC 7009. Revoking a refresh token also drops the access tokens minted from it."""
+        with self._lock:
+            db = self._load()
+            if isinstance(token, RefreshToken):
+                h = _h(token.token)
+                db["refresh"].pop(h, None)
+                for ah in [ah for ah, a in db["access"].items() if a.get("refresh") == h]:
+                    db["access"].pop(ah, None)
+            else:
+                db["access"].pop(_h(token.token), None)
+            self._save(db)
 
     # -- /mcp bearer check (sync, called from HermcpApp.authenticate) -----------------------
     def verify(self, token: str) -> Principal | None:
@@ -282,7 +405,7 @@ class HermcpOAuthProvider:
 input{{width:100%;padding:.6rem;margin:.5rem 0;box-sizing:border-box;font:14px monospace}}
 button{{padding:.6rem 1.2rem}}.err{{color:#b00020}}</style></head><body>
 <h1>Authorize connector</h1>
-<p>An MCP client (Claude) asks for access to your Hermes control surface. Paste an
+<p>An MCP client (for example Claude or ChatGPT) asks for access to your Hermes control surface. Paste an
 <code>hmcp_…</code> key; the connector gets exactly that key's permissions.</p>{err}
 <form method="post" action="/authorize/consent" autocomplete="off">
 <input type="hidden" name="rid" value="{html.escape(rid)}">
@@ -341,17 +464,27 @@ button{{padding:.6rem 1.2rem}}.err{{color:#b00020}}</style></head><body>
 
 
 # -- metadata + wiring -----------------------------------------------------------------------
+def _client_auth_methods(s: Settings) -> list[str]:
+    # client_secret_post everywhere (NOT client_secret_basic); "none" only for registered public clients
+    return ["client_secret_post", "none"] if s.oauth_dcr else ["client_secret_post"]
+
+
 def authorization_server_metadata(s: Settings) -> dict[str, Any]:
     o = s.public_origin
-    return {
+    methods = _client_auth_methods(s)
+    doc: dict[str, Any] = {
         "issuer": o, "authorization_endpoint": f"{o}/authorize", "token_endpoint": f"{o}/token",
+        "revocation_endpoint": f"{o}/revoke", "revocation_endpoint_auth_methods_supported": methods,
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["client_secret_post"],   # NOT client_secret_basic
+        "token_endpoint_auth_methods_supported": methods,
         "scopes_supported": [SCOPE],
         "authorization_response_iss_parameter_supported": True,
     }
+    if s.oauth_dcr:
+        doc["registration_endpoint"] = f"{o}/register"
+    return doc
 
 
 def protected_resource_metadata(s: Settings) -> dict[str, Any]:
@@ -389,9 +522,44 @@ def build_oauth(s: Settings, keystore: KeyStore, limiter=None):
                                  client_ip.parse_networks(s.trusted_proxies), req.url.scheme)
         return await p.consent_post(req, limiter, info.ip or "?")
 
-    async def register(_req: Request) -> Response:
-        return JSONResponse({"error": "unsupported", "error_description": "dynamic client registration is "
-                             "disabled; use the pre-shared client_id/client_secret"}, status_code=400)
+    async def register(req: Request) -> Response:
+        if not s.oauth_dcr:
+            return JSONResponse({"error": "unsupported", "error_description": "dynamic client registration is "
+                                 "disabled; use the pre-shared client_id/client_secret"}, status_code=400)
+        raw = await req.body()
+        if len(raw) > MAX_REGISTER_BODY:
+            return JSONResponse({"error": "invalid_client_metadata",
+                                 "error_description": "registration document too large"}, status_code=413)
+        try:
+            body: Any = json.loads(raw or b"null")
+        except ValueError:
+            body = None
+        status, doc = p.register_dcr(body)
+        return JSONResponse(doc, status_code=status, headers={"Cache-Control": "no-store"})
+
+    async def revoke(req: Request) -> Response:
+        # RFC 7009. Own handler: the SDK's model demands a client_secret key, which public
+        # (client_id-only) clients never send. Unknown tokens and other clients' tokens get 200.
+        headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+        form = await req.form()
+        cid, secret = form.get("client_id"), form.get("client_secret")
+        info = p.check_client_auth(cid, secret if isinstance(secret, str) else None) \
+            if isinstance(cid, str) else None
+        if info is None:
+            return JSONResponse({"error": "invalid_client", "error_description": "invalid client credentials"},
+                                status_code=401, headers=headers)
+        token = form.get("token")
+        if not isinstance(token, str) or not token:
+            return JSONResponse({"error": "invalid_request", "error_description": "token is required"},
+                                status_code=400, headers=headers)
+        found = None
+        if form.get("token_type_hint") == "refresh_token":
+            found = await p.load_refresh_token(info, token) or await p.load_access_token(token)
+        else:
+            found = await p.load_access_token(token) or await p.load_refresh_token(info, token)
+        if found is not None and found.client_id == info.client_id:
+            await p.revoke_token(found)
+        return Response(status_code=200, headers=headers)
 
     routes = [
         Route("/.well-known/oauth-authorization-server", as_meta, methods=["GET"]),
@@ -402,6 +570,7 @@ def build_oauth(s: Settings, keystore: KeyStore, limiter=None):
         Route("/authorize/consent", consent_post, methods=["POST"]),
         Route("/token", TokenHandler(p, _Authenticator(p)).handle, methods=["POST"]),
         Route("/register", register, methods=["POST"]),
+        Route("/revoke", revoke, methods=["POST"]),
     ]
     p.routes = routes   # type: ignore[attr-defined]
     return p.verify, routes

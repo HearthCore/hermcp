@@ -77,7 +77,8 @@ def test_metadata_documents(oapp):
     assert am["issuer"] == ORIGIN and am["token_endpoint"] == f"{ORIGIN}/token"
     assert am["token_endpoint_auth_methods_supported"] == ["client_secret_post"]   # never client_secret_basic
     assert am["code_challenge_methods_supported"] == ["S256"]
-    assert "registration_endpoint" not in am and "revocation_endpoint" not in am
+    assert am["revocation_endpoint"] == f"{ORIGIN}/revoke"      # RFC 7009, always served
+    assert "registration_endpoint" not in am                    # RFC 7591 only with HERMCP_OAUTH_DCR=1
     for path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
         pr = c.get(path).json()
         assert pr["resource"] == f"{ORIGIN}/mcp" and pr["authorization_servers"] == [ORIGIN]

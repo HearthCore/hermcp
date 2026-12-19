@@ -242,6 +242,7 @@ def _oauth(args) -> int:
         print(f"client:      {c['client_id'] if c else 'not initialised (hermes hermcp oauth init)'}")
         print(f"public url:  {s.public_url or 'UNSET (HERMCP_PUBLIC_URL needed)'}")
         print(f"redirects:   {', '.join(s.oauth_redirect_uris)}")
+        print(f"registration: {'dynamic (HERMCP_OAUTH_DCR=1)' if s.oauth_dcr else 'off (pre-shared client only)'}")
         if c and s.public_origin:
             p = oauth.HermcpOAuthProvider(s, KeyStore(s.data / 'keys.json'))
             print(f"tokens:      {p.stats()}")
