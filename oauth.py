@@ -476,17 +476,27 @@ button{{padding:.6rem 1.2rem}}.err{{color:#b00020}}</style></head><body>
                 if pend["tries"] >= MAX_CONSENT_TRIES:
                     self._pending.pop(rid, None)
             return self._page(rid, "That key is not valid.", 403)
-        params: AuthorizationParams = pend["params"]
-        code = secrets.token_urlsafe(32)
+        return self._issue_code(rid, rec.id, rec.hash[:16])
+
+    def _issue_code(self, rid: str, key_id: str, key_fp: str) -> Response:
+        """Consume a live pending request and issue at most one authorization code."""
         with self._lock:
-            self._pending.pop(rid, None)
+            pend = self._peek(rid)
+            if pend is None:
+                return HTMLResponse("This authorization request expired. Start again from the client.",
+                                    status_code=400, headers={"Cache-Control": "no-store"})
+            if self._key_ok(key_id, key_fp) is None:
+                return self._page(rid, "That key is not valid.", 403)
+            params: AuthorizationParams = pend["params"]
+            code = secrets.token_urlsafe(32)
             now = time.time()
             self._codes = {c: v for c, v in self._codes.items() if v.expires_at > now}
             self._codes[code] = _Code(
                 code=code, scopes=[SCOPE], expires_at=now + CODE_TTL, client_id=pend["client_id"],
                 code_challenge=params.code_challenge, redirect_uri=params.redirect_uri,
                 redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
-                resource=params.resource or self.resource, key_id=rec.id, key_fp=rec.hash[:16])
+                resource=params.resource or self.resource, key_id=key_id, key_fp=key_fp)
+            self._pending.pop(rid)
         url = construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state,
                                      iss=self.s.public_origin)
         return RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
