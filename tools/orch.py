@@ -39,9 +39,11 @@ def approvals_overview(ctx, names, info):
         from ..adapters.served import reachable
         from ..bridge import call as bridge_call, entries_for_profile, resolve as bridge_resolve, socket_path
         from ..settings import hermes_home
+        from .approvals import run_approvals
         for n in names:
             if reachable(n, info) is not True:
                 continue
+            entries, bridge_err = [], None
             try:
                 # Same resolver as the approvals tools: on a multiplex gateway every profile answers
                 # on the launch home's shared socket, which lists ALL profiles' approvals.
@@ -49,14 +51,24 @@ def approvals_overview(ctx, names, info):
                                         known_profiles=names)
                 resp = bridge_call(target.socket, {"op": "list", "key_id": ctx.principal.id})
                 if not resp.get("ok"):
-                    pending[n] = f"error: {resp.get('error')}"
-                    continue
-                entries = resp.get("pending", [])
-                if target.shared:      # one socket, every profile's approvals: count only this profile's
-                    entries = entries_for_profile(entries, n)
-                pending[n] = len(entries)
+                    bridge_err = f"error: {resp.get('error')}"
+                else:
+                    entries = resp.get("pending", [])
+                    if target.shared:      # one socket, every profile's approvals: count only this profile's
+                        entries = entries_for_profile(entries, n)
             except Exception as exc:  # noqa: BLE001
-                pending[n] = f"unavailable: {type(exc).__name__}"
+                bridge_err = f"unavailable: {type(exc).__name__}"
+            try:
+                # Same set approvals_pending counts: bridge entries plus the run approvals the run still confirms,
+                # each request counted once.
+                runs = run_approvals(ctx.settings, n, exclude_request_ids={e.get("request_id") for e in entries})
+            except Exception as exc:  # noqa: BLE001
+                pending[n] = bridge_err or f"unavailable: {type(exc).__name__}"
+                continue
+            if bridge_err is None:
+                pending[n] = len(entries) + len(runs)
+            else:                                  # bridge down: runs still count, the bridge reason shows if none
+                pending[n] = len(runs) if runs else bridge_err
         meta.note_source("socket")
         return pending
     return ("not visible: key lacks the approvals scope, or it is a profile-restricted key bound to "

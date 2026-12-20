@@ -8,6 +8,7 @@ import uuid
 
 from ..adapters import approval_ledger, hapi, session_queue
 from ..adapters.inbox_store import get_inbox
+from ..adapters.run_approval import pending_approval
 from ..adapters.served import reachable, require_served
 from ..registry import AdapterError, ToolError
 from . import reg
@@ -475,8 +476,9 @@ def _observe(ctx, out: dict, wait: int, started: float) -> None:
                         out[k] = st[k]
                 return
             if status == "waiting_for_approval":
-                if isinstance(st.get("approval"), dict):
-                    out["approval"] = st["approval"]
+                pend = pending_approval(st)
+                if pend is not None:
+                    out["approval"] = {"request_id": pend["request_id"], "choices": pend["choices"]}
                 return
         if time.monotonic() >= deadline:
             return
@@ -564,7 +566,13 @@ def _own_run(ctx, run_id):
 def chat_run_status(ctx, run_id):
     _own_run(ctx, run_id)
     require_served(ctx.profile)
-    return hapi.request(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=15)
+    out = hapi.request(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=15)
+    # Authority runs report only `pending_controls`; expose the same `approval` view chat_run_approval answers from.
+    if isinstance(out, dict) and out.get("status") == "waiting_for_approval" and not isinstance(out.get("approval"), dict):
+        pend = pending_approval(out)
+        if pend is not None:
+            out = {**out, "approval": {"request_id": pend["request_id"], "choices": pend["choices"]}}
+    return out
 
 
 @reg.tool("chat_run_stop", toolset="chat", access="write", profile_aware=True,
@@ -712,23 +720,28 @@ def chat_run_approval(ctx, run_id, choice, request_id):
         raise hapi.auth_error(ctx.settings, ctx.profile, code)
     if code != 200 or not isinstance(st, dict):
         raise ToolError("api_error", f"Hermes api_server HTTP {code}")
-    pending = st.get("approval") if st.get("status") == "waiting_for_approval" and isinstance(st.get("approval"), dict) else None
-    current = pending.get("request_id") if pending else None
-    if not current or current != request_id:
+    pending = pending_approval(st)
+    current = pending["request_id"] if pending else None
+    if pending is None or current != request_id:
         raise ToolError("approval_not_pending",
                         "that approval is not the one currently pending on this run (answered, timed out, or a "
                         "different request); read chat_run_status again",
                         run_status=st.get("status"), pending_request_id=current)
-    offered = pending.get("choices") if isinstance(pending.get("choices"), list) else None
+    offered = pending["choices"]
     if offered is not None and choice not in offered:
         raise ToolError("choice_not_available", f"the gateway does not offer {choice!r} for this request "
                         f"(offered: {offered}); use one of those", offered=offered)
     body = {"choice": choice, "request_id": request_id}
+    if pending["execution_generation"] is not None:
+        # Authority runs answer only the exact (request_id, execution_generation, choice) triple.
+        body["execution_generation"] = pending["execution_generation"]
     if ctx.dry_run:
         return ctx.plan("answer run approval", run_id=run_id, **body)
     code, resp = hapi.request_status(ctx.settings, "POST", f"/v1/runs/{run_id}/approval", profile=ctx.profile,
                                      body=body, timeout=15)
-    if code == 409:
+    # An authority run answers 200 with status "already_resolved" when the prompt was settled in between.
+    already = code == 200 and isinstance(resp, dict) and resp.get("status") == "already_resolved"
+    if code == 409 or already:
         approval_ledger.note_attempt(ctx, run_id=run_id, approval_id=request_id, outcome="too_late_already_decided",
                                      choice=choice, note="the gateway says the approval is no longer pending")
         raise ToolError("approval_not_pending", "that approval is no longer pending (answered or timed out)")
