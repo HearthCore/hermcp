@@ -673,12 +673,18 @@ class HermcpApp:
         args = params.get("arguments") or {}
         if not isinstance(name, str) or not isinstance(args, dict):
             raise ValueError("tools/call needs string `name` and object `arguments`")
+        # Native triage uses an auxiliary model; allow its bounded CLI call
+        # and post-transition status read to finish, including via hermes_call.
+        target = args.get("name") if name == "hermes_call" else name
+        timeout = self.settings.call_timeout
+        if target in ("kanban_decompose", "kanban_specify"):
+            timeout = max(timeout, 360)
         try:
             res = await asyncio.wait_for(
                 asyncio.to_thread(self.registry.invoke, name, args, principal, self.settings, self.audit,
                                   limiter=self.ratelimit),
-                timeout=self.settings.call_timeout)
+                timeout=timeout)
         except asyncio.TimeoutError:
             res = {"ok": False, "error": {"code": "timeout", "message": f"{name} exceeded "
-                                          f"{self.settings.call_timeout:.0f}s"}}
+                                          f"{timeout:.0f}s"}}
         return {"content": [{"type": "text", "text": render(res)}], "isError": not res["ok"]}

@@ -43,10 +43,10 @@ footer{color:var(--dim);font-size:11px;padding:0 26px 40px;max-width:1180px}
 <div class='sub'>What an MCP client sees. Generated from the live registry (hermcp 0.1.0). Regenerate: <code>python -m hermcp docs</code></div></header>
 <div class='wrap'>
 <div class='grid'>
-<div class='stat'><b>148</b>tools total</div>
+<div class='stat'><b>150</b>tools total</div>
 <div class='stat'><b>46</b>advertised directly</div>
 <div class='stat'><b>77</b>read</div>
-<div class='stat'><b>44</b>write</div>
+<div class='stat'><b>46</b>write</div>
 <div class='stat'><b>27</b>admin</div>
 <div class='stat'><b>18</b>toolsets</div>
 <div class='stat'><b>4</b>meta tools</div>
@@ -1767,7 +1767,7 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
   },
   &quot;additionalProperties&quot;: false
 }</pre></details></div>
-<h2>kanban <em>(15)</em></h2>
+<h2>kanban <em>(17)</em></h2>
 <div class='card' data-h='kanban_archive kanban admin archive a task: it leaves the board&#x27;s open lists (kanban_list include=all still shows it). '>
 <div class='name'>kanban_archive</div>
 <div class='badges'><span class='b' style='color:#da3633;border-color:#da3633'>admin</span></div>
@@ -2075,6 +2075,36 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
     &quot;title&quot;
   ]
 }</pre></details></div>
+<div class='card' data-h='kanban_decompose kanban write process one triage task using the native auxiliary decomposer. may create a dependency graph of child tasks and route them across profiles, or promote a single task without fan-out. can start work; requires unrestricted profile scope. dry-run previews the command only, not an llm-generated plan. returns the native outcome (including child_ids) and current status. '>
+<div class='name'>kanban_decompose</div>
+<div class='badges'><span class='b' style='color:#d29922;border-color:#d29922'>write</span></div>
+<p class='desc'>Process one Triage task using the native auxiliary decomposer. May create a dependency graph of child tasks and route them across profiles, or promote a single task without fan-out. Can start work; requires unrestricted profile scope. Dry-run previews the command only, not an LLM-generated plan. Returns the native outcome (including child_ids) and current status.</p>
+<details><summary>input schema</summary>
+<pre>{
+  &quot;type&quot;: &quot;object&quot;,
+  &quot;properties&quot;: {
+    &quot;board&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;pattern&quot;: &quot;^[a-z0-9][a-z0-9_-]{0,63}$&quot;,
+      &quot;description&quot;: &quot;Board slug (default: default board)&quot;,
+      &quot;default&quot;: &quot;default&quot;
+    },
+    &quot;task_id&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;pattern&quot;: &quot;^[A-Za-z0-9_.:-]{1,80}$&quot;,
+      &quot;description&quot;: &quot;Task id&quot;
+    },
+    &quot;dry_run&quot;: {
+      &quot;type&quot;: &quot;boolean&quot;,
+      &quot;default&quot;: false,
+      &quot;description&quot;: &quot;Return the planned change without applying it&quot;
+    }
+  },
+  &quot;additionalProperties&quot;: false,
+  &quot;required&quot;: [
+    &quot;task_id&quot;
+  ]
+}</pre></details></div>
 <div class='card' data-h='kanban_edit kanban write edit a task&#x27;s title, body or priority. '>
 <div class='name'>kanban_edit</div>
 <div class='badges'><span class='b' style='color:#d29922;border-color:#d29922'>write</span></div>
@@ -2252,6 +2282,36 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
       &quot;minimum&quot;: 0,
       &quot;maximum&quot;: 300,
       &quot;default&quot;: 30
+    }
+  },
+  &quot;additionalProperties&quot;: false,
+  &quot;required&quot;: [
+    &quot;task_id&quot;
+  ]
+}</pre></details></div>
+<div class='card' data-h='kanban_specify kanban write refine one triage task&#x27;s title and body with the native auxiliary specifier and promote it without creating children. can start work; requires unrestricted profile scope. dry-run previews the command only, not a generated specification. returns native outcome and current status. '>
+<div class='name'>kanban_specify</div>
+<div class='badges'><span class='b' style='color:#d29922;border-color:#d29922'>write</span></div>
+<p class='desc'>Refine one Triage task&#x27;s title and body with the native auxiliary specifier and promote it without creating children. Can start work; requires unrestricted profile scope. Dry-run previews the command only, not a generated specification. Returns native outcome and current status.</p>
+<details><summary>input schema</summary>
+<pre>{
+  &quot;type&quot;: &quot;object&quot;,
+  &quot;properties&quot;: {
+    &quot;board&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;pattern&quot;: &quot;^[a-z0-9][a-z0-9_-]{0,63}$&quot;,
+      &quot;description&quot;: &quot;Board slug (default: default board)&quot;,
+      &quot;default&quot;: &quot;default&quot;
+    },
+    &quot;task_id&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;pattern&quot;: &quot;^[A-Za-z0-9_.:-]{1,80}$&quot;,
+      &quot;description&quot;: &quot;Task id&quot;
+    },
+    &quot;dry_run&quot;: {
+      &quot;type&quot;: &quot;boolean&quot;,
+      &quot;default&quot;: false,
+      &quot;description&quot;: &quot;Return the planned change without applying it&quot;
     }
   },
   &quot;additionalProperties&quot;: false,

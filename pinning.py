@@ -59,6 +59,8 @@ DENY = {
     "kanban_boards": "boards and counts are global",
     "kanban_archive": "admin",
     "kanban_board_create": "admin",
+    "kanban_decompose": "native decomposition can route tasks across profiles",
+    "kanban_specify": "native triage promotion can route work outside the key scope",
     "models_providers": "global provider list",
     "gateway_restart": "admin, affects every profile",
     "ops_gateway_logs": "systemd journal of the shared gateway",

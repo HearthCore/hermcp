@@ -47,6 +47,8 @@ ADMIN_DECLARED_READERS = {"audit_tail", "keys_list"}
 OPEN_WORLD = {
     "hermes_call",           # can dispatch every open-world tool above
     "models_list",           # live provider model list
+    "kanban_decompose",       # auxiliary model call
+    "kanban_specify",         # auxiliary model call
     "mcp_test",              # launches a stdio server / contacts a remote one
     "plugins_check_updates",  # asks upstream for new plugin versions
     "plugins_install",       # fetches plugin code

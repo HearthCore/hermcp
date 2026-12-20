@@ -6,7 +6,7 @@ Every tool carries a `title` and the four MCP `ToolAnnotations` hints (`readOnly
 
 **Hints are advisory; scopes enforce.** The hints tell a client what kind of prompt to show before it calls a tool. What a key may actually call is decided by its scopes (`access`, `toolsets`, `deny_tools`, plus the explicit `approvals`, `dangerous`, `secrets_write`, `inbox_push` flags), and `tools/list` only advertises what that key may use. Never read a permission out of a hint.
 
-99 of 148 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 49 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
+99 of 150 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 51 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
 
 Class codes (the four booleans, so they cannot drift apart):
 
@@ -96,10 +96,12 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `kanban_comment` | kanban | write | `C` | no | no | no | no | Kanban comment |
 | `kanban_complete` | kanban | write | `C-i` | no | no | yes | no | Kanban complete |
 | `kanban_create` | kanban | write | `C` | no | no | no | no | Kanban create |
+| `kanban_decompose` | kanban | write | `G` | no | yes | no | yes | Kanban decompose |
 | `kanban_edit` | kanban | write | `C` | no | no | no | no | Kanban edit |
 | `kanban_list` | kanban | read | `R` | yes | no | yes | no | Kanban list |
 | `kanban_log` | kanban | read | `R` | yes | no | yes | no | Kanban log |
 | `kanban_show` | kanban | read | `R` | yes | no | yes | no | Kanban show |
+| `kanban_specify` | kanban | write | `G` | no | yes | no | yes | Kanban specify |
 | `kanban_stats` | kanban | read | `R` | yes | no | yes | no | Kanban stats |
 | `kanban_unblock` | kanban | write | `C` | no | no | no | no | Kanban unblock |
 | `mcp_add` | mcp | write | `C-i` | no | no | yes | no | MCP add |
