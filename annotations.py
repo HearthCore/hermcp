@@ -165,6 +165,8 @@ OVERRIDES: dict[str, str] = {
     "approvals_answer": "D",
     "chat_run_approval": "D",
     # -- own network I/O ----------------------------------------------------------------
+    "kanban_decompose": "G",          # auxiliary model may overwrite the root and fan out
+    "kanban_specify": "G",            # auxiliary model overwrites title/body
     "mcp_test": "C-o",              # launches a stdio server or contacts a remote one
     "provider_auth_start": "C-o",
     "provider_auth_continue": "C-o",

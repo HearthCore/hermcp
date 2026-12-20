@@ -548,6 +548,15 @@
   },
   "title": "Kanban create"
  },
+ "kanban_decompose": {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "title": "Kanban decompose"
+ },
  "kanban_edit": {
   "annotations": {
    "destructiveHint": false,
@@ -583,6 +592,15 @@
    "readOnlyHint": true
   },
   "title": "Kanban show"
+ },
+ "kanban_specify": {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "title": "Kanban specify"
  },
  "kanban_stats": {
   "annotations": {

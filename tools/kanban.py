@@ -219,6 +219,69 @@ def kanban_create(ctx, title, board=None, body=None, assignee=None, parents=None
     return _write(ctx, "create task", argv, board, stdin=body or None, json_out=True)
 
 
+# Native triage commands can call an auxiliary model for up to 180 seconds.
+TRIAGE_BOARD = {**BOARD, "default": "default", "description": "Board slug (default: default board)"}
+
+
+def _triage(ctx, verb, task_id, board):
+    # Native routing can assign work outside a restricted key's profiles.
+    # pinning.py rejects such keys before entering the handler.
+    if ctx.restricted:
+        raise ToolError("forbidden", "triage promotion requires unrestricted profile scope")
+    if task_id.startswith("-"):
+        raise ToolError("invalid_arguments", "invalid task id")
+    argv = _base(board) + [verb, task_id, "--author", _author(ctx), "--json"]
+    if ctx.dry_run:
+        return ctx.plan(f"{verb} triage task (command preview only; no LLM called)",
+                        would_run=["hermes", *argv])
+    cp = run_hermes(argv, None, 300)
+    # Native single-task commands emit one JSON outcome, including on failure.
+    # Do not interpret exit zero alone as successful promotion.
+    outcome = None
+    for line in reversed(cp.stdout.splitlines()):
+        try:
+            candidate = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(candidate, dict) and candidate.get("task_id") == task_id:
+            outcome = candidate
+            break
+    if cp.returncode or outcome is None or outcome.get("ok") is not True:
+        reason = (outcome or {}).get("reason") or cp.stderr.strip() or cp.stdout.strip()
+        raise ToolError("cli_error", (reason or f"{verb} returned no successful outcome")[-1500:],
+                        exit_code=cp.returncode)
+    # Read the same board after the native atomic transition; dispatch may
+    # already have moved the task past todo. Never repeat the write on read failure.
+    status = None
+    try:
+        shown = cli_json(_base(board) + ["show", task_id, "--json"], None, 30)
+        status = shown["task"]["status"]
+    except (ToolError, KeyError, TypeError):
+        pass
+    return {"applied": True, "board": board, "task_id": task_id, "status": status,
+            "result": outcome, **({"note": "Promotion succeeded; current status could not be read. Use kanban_show."}
+                                  if status is None else {})}
+
+
+@reg.tool("kanban_decompose", toolset="kanban", access="write",
+          description=("Process one Triage task using the native auxiliary decomposer. May create a dependency "
+                       "graph of child tasks and route them across profiles, or promote a single task without fan-out. "
+                       "Can start work; requires unrestricted profile scope. Dry-run previews the command only, "
+                       "not an LLM-generated plan. Returns the native outcome (including child_ids) and current status."),
+          properties={"board": TRIAGE_BOARD, "task_id": TASK}, required=["task_id"])
+def kanban_decompose(ctx, task_id, board="default"):
+    return _triage(ctx, "decompose", task_id, board)
+
+
+@reg.tool("kanban_specify", toolset="kanban", access="write",
+          description=("Refine one Triage task's title and body with the native auxiliary specifier and promote it "
+                       "without creating children. Can start work; requires unrestricted profile scope. "
+                       "Dry-run previews the command only, not a generated specification. Returns native outcome and current status."),
+          properties={"board": TRIAGE_BOARD, "task_id": TASK}, required=["task_id"])
+def kanban_specify(ctx, task_id, board="default"):
+    return _triage(ctx, "specify", task_id, board)
+
+
 @reg.tool("kanban_edit", toolset="kanban", access="write", description="Edit a task's title, body or priority.",
           properties={"board": BOARD, "task_id": TASK, "title": {"type": "string"}, "body": {"type": "string"},
                       "priority": {"type": "integer"}}, required=["task_id"])

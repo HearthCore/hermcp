@@ -7,7 +7,7 @@ The tool catalog, the meta tools, the server instructions a client receives, and
 ---
 
 <!-- tool-counts:tool-surface -->
-**148 tools in the catalog — 144 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly** (42 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
+**150 tools in the catalog — 146 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly** (42 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
 <!-- /tool-counts:tool-surface --> Models (and especially voice modes) degrade with huge tool
 lists, so the long tail is reachable through meta tools:
 
@@ -23,11 +23,26 @@ worker, …) that the descriptions themselves do not carry. The keywords are sea
 `tools/list`. A query that matches nothing, or more than `limit`, comes back with a `hint`.
 
 Toolsets (tools per set): `status` 8, `chat` 9, `sessions` 9, `models` 11, `config` 6, `tools` 4,
-`plugins` 10, `mcp` 7, `skills` 8, `profiles` 7, `kanban` 15, `cron` 13, `providers` 11,
+`plugins` 10, `mcp` 7, `skills` 8, `profiles` 7, `kanban` 17, `cron` 13, `providers` 11,
 `approvals` 3, `memory` 4, `ops` 6, `inbox` 7, `admin` 3, plus the 4 `meta` tools. A key only ever
 sees (and can only call) the tools its scopes allow; the live truth for a key is `hermes_whoami`, and
 `hermes hermcp docs` regenerates the full catalog. These numbers move with every feature release —
 treat them as a snapshot, not a contract.
+
+### Manual Kanban triage
+
+For a task in `triage`, even when `kanban.auto_decompose: false`, use
+`kanban_decompose(task_id, board)` to run the native auxiliary decomposer
+(child graph and routing, or single-task promotion), or
+`kanban_specify(task_id, board)` to refine and promote just that task without
+fan-out. Both require write access to the Kanban toolset and unrestricted
+profile scope. They default to the explicit `default` board; pass another
+board slug for work on that board. Dry-run returns the exact command without
+calling the model or mutating state. The live result includes the native
+outcome (child IDs for decomposition) and the observed task status; the
+dispatcher may already have advanced it. Native failures are errors.
+The native triage guard and atomic transition prevent repeated promotion of
+the same task; check `kanban_show` before retrying an uncertain outcome.
 
 `hermes_status` is the level-0 entry point: one call, well under 1 KB (verdict, gateway platforms, reachable
 profiles, runs, pending approvals, your unread inbox by kind, failed runs of the last 24 h) and a `next` list that
