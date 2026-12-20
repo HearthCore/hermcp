@@ -33,7 +33,30 @@ def _provider():
     settings = _settings()
     if "openid" not in settings["scopes"].split():
         raise OIDCError("OIDC unavailable")
-    return SelfHostedOIDCProvider(**settings), settings
+    class StrictProvider(SelfHostedOIDCProvider):
+        def _fetch_discovery(self):
+            # Native fallback for missing issuer is unsuitable for identity mapping.
+            # Fetch once, pin the raw issuer and resolved origin, and validate endpoints.
+            import httpx
+            from plugins.dashboard_auth.self_hosted import (
+                _origin, _require_https_or_loopback,
+            )
+
+            response = httpx.get(
+                settings["issuer"].rstrip("/") + "/.well-known/openid-configuration",
+                headers={"Accept": "application/json"}, timeout=10,
+                follow_redirects=False)
+            response.raise_for_status()
+            discovery = response.json()
+            if (not isinstance(discovery, dict)
+                    or discovery.get("issuer") != settings["issuer"]
+                    or _origin(str(response.url)) != _origin(settings["issuer"])):
+                raise OIDCError("OIDC issuer mismatch")
+            for key in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+                _require_https_or_loopback(discovery[key], field=key)
+            return discovery
+
+    return StrictProvider(**settings), settings
 
 
 def _callback(value):
@@ -92,7 +115,7 @@ def complete_login(code: str, transaction: LoginTransaction) -> VerifiedIdentity
                 or (len(audiences) > 1 and azp != transaction.client_id)):
             raise OIDCError("OIDC authentication failed")
         issuer, subject, expiry = claims["iss"], claims["sub"], claims["exp"]
-        if (not isinstance(issuer, str) or not issuer
+        if (not isinstance(issuer, str) or issuer != transaction.issuer
                 or not isinstance(subject, str) or not subject.strip()
                 or type(expiry) not in (int, float) or not expiry > time.time()):
             raise OIDCError("OIDC authentication failed")
