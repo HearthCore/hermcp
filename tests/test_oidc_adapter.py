@@ -117,13 +117,23 @@ def native_idp(monkeypatch):
 
     def urlopen(request, **kwargs):
         assert request.full_url == issuer + "/jwks"
+        state["jwks_calls"] = state.get("jwks_calls", 0) + 1
         return io.BytesIO(json.dumps({"keys": [jwk]}).encode())
 
     monkeypatch.setattr(httpx, "get", get)
     monkeypatch.setattr(httpx, "post", post)
+    # PyJWT versions use either urlopen or a redirect-rejecting opener.
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener",
+                        lambda *handlers: SimpleNamespace(open=urlopen))
     state["wrong_key"] = wrong_key
     return state
+
+
+def _native_exchange(tx):
+    provider, _ = adapter._provider()
+    return provider.complete_login(code="synthetic-code", state=tx.state,
+                                   code_verifier=tx.code_verifier, redirect_uri=tx.callback)
 
 
 def test_native_signed_identity(native_idp):
@@ -135,6 +145,10 @@ def test_native_signed_identity(native_idp):
     assert query["state"] == [tx.state]
     assert query["nonce"] == [tx.nonce]
     assert query["code_challenge_method"] == ["S256"]
+    session = _native_exchange(tx)
+    assert session.user_id == "native-user"
+    assert native_idp["jwks_calls"] == 1
+    native_idp["calls"].clear()
     identity = adapter.complete_login("synthetic-code", tx)
     assert (identity.issuer, identity.subject) == ("https://idp.example", "native-user")
     assert len(native_idp["calls"]) == 1
@@ -148,6 +162,16 @@ def test_native_signed_identity(native_idp):
 def test_native_rejects_claims(native_idp, claims):
     tx = adapter.begin_login("https://mcp.example/auth/callback")
     native_idp.update(tx=tx, claims=claims)
+    from hermes_cli.dashboard_auth import InvalidCodeError, ProviderError
+
+    if set(claims) & {"iss", "aud", "exp", "sub"} and claims.get("aud") != ["client", "other"]:
+        with pytest.raises((InvalidCodeError, ProviderError)) as error:
+            _native_exchange(tx)
+        expected = {"iss": "issuer", "aud": "audience", "exp": "expired", "sub": "sub"}
+        assert expected[next(iter(claims))] in str(error.value).lower()
+    else:
+        assert _native_exchange(tx).user_id == "native-user"
+    assert native_idp["jwks_calls"] >= 1
     with pytest.raises(adapter.OIDCError, match="^OIDC authentication failed$"):
         adapter.complete_login("synthetic-code", tx)
 
@@ -162,6 +186,11 @@ def test_native_discovery_issuer(native_idp, issuer):
 def test_native_bad_signature(native_idp):
     tx = adapter.begin_login("https://mcp.example/auth/callback")
     native_idp.update(tx=tx, key=native_idp["wrong_key"])
+    from hermes_cli.dashboard_auth import InvalidCodeError
+
+    with pytest.raises(InvalidCodeError, match="Signature verification failed"):
+        _native_exchange(tx)
+    assert native_idp["jwks_calls"] >= 1
     with pytest.raises(adapter.OIDCError):
         adapter.complete_login("synthetic-code", tx)
 
@@ -169,5 +198,10 @@ def test_native_bad_signature(native_idp):
 def test_native_exchange_error(native_idp):
     tx = adapter.begin_login("https://mcp.example/auth/callback")
     native_idp.update(tx=tx, token_error=True)
+    from hermes_cli.dashboard_auth import InvalidCodeError
+
+    with pytest.raises(InvalidCodeError, match="rejected token request"):
+        _native_exchange(tx)
+    assert not native_idp.get("jwks_calls")
     with pytest.raises(adapter.OIDCError, match="^OIDC authentication failed$"):
         adapter.complete_login("synthetic-code", tx)
