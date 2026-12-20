@@ -54,10 +54,34 @@ WWW-Authenticate: Bearer resource_metadata="https://<host>/.well-known/oauth-pro
 ```
 Not every client parses it, so the well-known paths are still served directly.
 
-**Endpoints deliberately absent** (matching the reference implementation):
-- `/register` — Dynamic Client Registration is **disabled**. A static `client_id` /
-  `client_secret` pair is pre-shared instead. Anyone POSTing to it gets `unsupported`.
-- `/revoke` — revocation endpoint disabled.
+**Endpoints:**
+- `/register` (RFC 7591) — mounted only with `HERMCP_OAUTH_DCR=1`. Without it, the static
+  `client_id` / `client_secret` pair is pre-shared and POSTing to `/register` gets `unsupported`.
+  With it, clients register themselves (see §1a below); each request is bounded by the
+  redirect allowlist and the registry is capped at 100 clients (`503` beyond that).
+- `/revoke` (RFC 7009) — always mounted. Accepts `token` and optional `token_type_hint`,
+  authenticates the client (`client_id` alone for a registered public client, `client_secret_post`
+  otherwise), and answers `200` for unknown tokens and for tokens that belong to another client.
+  Revoking a refresh token also drops the access tokens minted from it. A revoked access token
+  stops working on `/mcp` on the next request.
+
+### 1a. Dynamic client registration (`HERMCP_OAUTH_DCR=1`)
+
+- `token_endpoint_auth_method` `none` (public client, PKCE S256 only) or `client_secret_post`
+  (confidential; the secret is returned once, only a salted hash is stored).
+- `redirect_uris`: every URI must be in `HERMCP_OAUTH_REDIRECT_URIS` (exact match; the defaults are
+  the Claude callbacks and the ChatGPT/Codex connector callback `https://chatgpt.com/connector_platform_oauth_redirect`) or be a loopback `http` URI (`127.0.0.1`, `localhost`, `::1`, any port and
+  path, RFC 8252). Anything else → `invalid_redirect_uri`. Add a client's own callback to
+  `HERMCP_OAUTH_REDIRECT_URIS` before it registers.
+
+  Setting `HERMCP_OAUTH_REDIRECT_URIS` replaces the defaults entirely, so list every callback
+  you need, comma-separated. It is read at start: after a change, restart hermcp. The client id
+  and secret stay the same, so connectors keep working without being rebuilt.
+- `scope` must be `hermes`, `response_types` must be `["code"]`, `grant_types` may only be
+  `authorization_code` and `refresh_token`. Bodies over 16 KiB get `413`.
+- Registration grants no access by itself. Every connection still ends at the consent page, where
+  an `hmcp_` key is pasted (below). Registration is therefore an opt-in convenience, not a
+  bypass; leave the flag off on hosts where that trade-off is not wanted.
 
 ---
 
@@ -82,10 +106,13 @@ Mandatory fields are `issuer`, `authorization_endpoint`, `token_endpoint`. Serve
 ```
 
 Critical detail (reference impl `server.py:build_http_app`): the SDK's default metadata
-advertises `["client_secret_post", "client_secret_basic"]`, but the static confidential
-client only accepts `client_secret_post`. Advertise **only** `client_secret_post`, otherwise
-a compliant client that picks `client_secret_basic` will fail login. `scopes_supported`
-may be `[]`; see §4.
+advertises `["client_secret_post", "client_secret_basic"]`. hermcp accepts both for confidential
+clients (`client_secret_basic`: HTTP Basic with form-urlencoded id and secret, RFC 6749 §2.3.1;
+`client_secret_post`: id and secret in the body), and `none` only for registered public clients
+when DCR is on. Only one method per request: a Basic header together with a body `client_secret`
+is refused. `/token` and `/revoke` share this rule. With `HERMCP_OAUTH_DCR=1` the document also
+carries `registration_endpoint`; it always carries `revocation_endpoint`. `scopes_supported` is
+`["hermes"]`; see §4.
 
 ### 2.2 `/.well-known/oauth-protected-resource[/mcp]` (RFC 9728)
 
@@ -202,8 +229,8 @@ not what was requested (Hermes SKILL.md pitfall 14) — the AS may narrow it.
 
 Evidence: reference impl `README.md` + `DEFAULT_ALLOWED_REDIRECT_URIS`.
 
-1. Start hermcp with a static `client_id` and `client_secret` (≥32 chars; generate with a
-   `mint-client` helper). DCR is off.
+1. Create the static client with `hermes hermcp oauth init` (secret shown once). DCR stays off
+   unless `HERMCP_OAUTH_DCR=1` is set; the static client works either way.
 2. In Claude (web, mobile, or Desktop): **Settings → Connectors → Add custom connector**.
 3. Paste the **server URL**: `https://<host>/mcp`.
 4. Under **Advanced settings**, paste the **client_id** and **client_secret**. The secret
@@ -277,10 +304,11 @@ INFO audit line.
    key power. A `client_id -> hmcp_key -> scopes` table gives least-privilege at modest cost.
    *Recommendation:* start with one key + `hermes` scope; add the table only when a second
    connector with narrower rights appears.
-3. **Auto-approving `/authorize`.** No interactive consent page = the `client_secret` is the
-   *only* gate against drive-by token minting. This is acceptable *only* if the secret is
-   ≥256 bits and never logged. *Recommendation:* keep auto-approve (Claude.ai can't drive a
-   custom consent page), but make the secret mandatory and rotate on any suspected leak.
+3. **Consent instead of auto-approve (resolved).** `/authorize` does not mint a code on its
+   own: it sends the user to a consent page that asks for an `hmcp_` key, and the code is issued
+   only for a valid, enabled, unexpired key. The client secret (or, for a public client, PKCE
+   alone) therefore never grants access by itself. Rotate the key, or revoke it, to cut off every
+   connector that was bound to it.
 4. **Session revocation / refresh deadlock.** If a provider revokes the grant server-side,
    `invalid_grant` on refresh is terminal — re-auth, don't loop. This is a provider
    behaviour; for hermcp (self-hosted) it won't happen, but the *client* side (Claude) can

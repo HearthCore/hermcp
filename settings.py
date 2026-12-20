@@ -344,6 +344,7 @@ def ignored_profiles() -> set[str]:
 DEFAULT_REDIRECTS = [
     "https://claude.ai/api/mcp/auth_callback",
     "https://claude.com/api/mcp/auth_callback",
+    "https://chatgpt.com/connector_platform_oauth_redirect",   # ChatGPT / Codex connector
 ]
 
 
