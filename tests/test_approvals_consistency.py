@@ -11,7 +11,11 @@ from hermcp.adapters.inbox_store import get_inbox
 from hermcp.settings import load_settings
 from hermcp.tools import approvals as appr
 
-from test_approvals_multiplex import FakeBridge, caller, gateway_state, mhome, owner  # noqa: F401  (fixtures + helpers)
+import test_approvals_multiplex
+from test_approvals_multiplex import FakeBridge, caller, gateway_state, owner
+
+# Expose the original fixture for pytest's module-level fixture discovery.
+mhome = test_approvals_multiplex.mhome
 
 P1_KEY = "agent:p1:telegram:dm:333"
 RUN = "run_t1"
