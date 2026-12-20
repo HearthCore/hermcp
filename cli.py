@@ -306,8 +306,13 @@ def _serve(args) -> int:
         s.port = args.port
     if s.host not in ("127.0.0.1", "localhost", "::1"):
         print(f"WARNING: binding {s.host} — expose only behind TLS/reverse proxy", file=sys.stderr)
+    from copy import deepcopy
+    from .oidc_flow import RedactOIDCCallback
+    log_config = deepcopy(uvicorn.config.LOGGING_CONFIG)
+    log_config.setdefault("filters", {})["oidc_callback"] = {"()": RedactOIDCCallback}
+    log_config["handlers"]["access"]["filters"] = ["oidc_callback"]
     try:
-        uvicorn.run(create_app(s).app, host=s.host, port=s.port, log_level=args.log_level,
+        uvicorn.run(create_app(s).app, log_config=log_config, host=s.host, port=s.port, log_level=args.log_level,
                     # uvicorn's own XFF rewriting is off by default and only ever
                     # allowed for the configured trusted proxies: the authoritative
                     # resolution is hermcp.client_ip, not uvicorn's scope rewrite.

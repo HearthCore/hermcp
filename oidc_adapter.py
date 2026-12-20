@@ -122,3 +122,12 @@ def complete_login(code: str, transaction: LoginTransaction) -> VerifiedIdentity
         return VerifiedIdentity(issuer, subject, expiry)
     except Exception:
         raise OIDCError("OIDC authentication failed") from None
+
+
+def configured() -> bool:
+    """Check local native configuration without discovering or contacting the IdP."""
+    try:
+        _provider()
+        return True
+    except Exception:
+        return False
