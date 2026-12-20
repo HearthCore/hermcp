@@ -177,3 +177,17 @@ def test_callback_access_log_redacts_credentials():
                                 "1.1", 200), None)
     assert RedactOIDCCallback().filter(record)
     assert "?code=" not in record.getMessage()
+
+
+@pytest.mark.parametrize("change", ["rotate", "revoke", "scope"])
+def test_key_changed_between_login_and_consent(env, change):
+    c, app, _, _, rec, _ = env
+    _, state, _ = _begin(env)
+    nonce = _nonce(_callback(c, state))
+    if change == "rotate":
+        app.keystore.rotate(rec.id)
+    elif change == "revoke":
+        app.keystore.revoke(rec.id)
+    else:
+        app.keystore.update_scopes(rec.id, Scopes(access="read", toolsets=["status", "sessions"]))
+    assert _consent(c, nonce).status_code == 403
