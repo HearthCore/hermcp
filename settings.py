@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import os
 from dataclasses import dataclass, field
@@ -90,6 +91,9 @@ class Settings:
     auth_fail_window: float = 60.0
     oauth_redirect_uris: list[str] = field(default_factory=list)
     oauth_dcr: bool = False
+    oidc_enabled: bool = False
+    oidc_identities: dict[tuple[str, str], str] = field(default_factory=dict, repr=False)
+    oidc_config_error: str = ""
     inbox_max_events: int = 2000       # hard cap on stored events (oldest acked go first)
     inbox_retention_days: float = 14.0  # acked events older than this are dropped
     inbox_rate_per_min: int = 60       # pushes per key per minute
@@ -341,6 +345,54 @@ def ignored_profiles() -> set[str]:
     return set(load_settings(strict=False).profiles_ignore)
 
 
+def _oidc_identities(raw: str) -> dict[tuple[str, str], str]:
+    """Parse explicit issuer/subject/key-ID bindings; reject ambiguity and invalid entries."""
+    from urllib.parse import urlsplit
+
+    if not raw.strip():
+        return {}
+    entries = json.loads(raw)
+    if not isinstance(entries, list):
+        raise ValueError("OIDC identity mappings must be a JSON list")
+    result = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"issuer", "subject", "key_id"}:
+            raise ValueError("OIDC identity mapping requires issuer, subject and key_id")
+        issuer, subject, key_id = (entry[k] for k in ("issuer", "subject", "key_id"))
+        if any(not isinstance(v, str) or not v.strip() for v in (issuer, subject, key_id)):
+            raise ValueError("OIDC identity mapping values must be nonempty strings")
+        parsed = urlsplit(issuer)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment
+                or any(c.isspace() or c == "\\" for c in issuer)):
+            raise ValueError("OIDC identity mapping requires an HTTPS issuer")
+        identity = (issuer, subject)
+        if identity in result:
+            raise ValueError("Duplicate OIDC identity mapping")
+        result[identity] = key_id
+    return result
+
+
+def oidc_error(s: Settings) -> str:
+    """An incomplete optional OIDC configuration disables OIDC, not legacy OAuth."""
+    if not s.oidc_enabled:
+        return ""
+    if s.oidc_config_error:
+        return s.oidc_config_error
+    if not s.oidc_identities:
+        return "HERMCP_OIDC_IDENTITIES is missing or empty"
+    from urllib.parse import urlsplit
+    try:
+        origin = urlsplit(s.public_origin)
+        if (origin.scheme != "https" or not origin.hostname or origin.username is not None
+                or origin.password is not None
+                or any(c.isspace() or c == "\\" for c in s.public_origin)):
+            return "OIDC requires an explicit HTTPS HERMCP_PUBLIC_URL"
+    except ValueError:
+        return "OIDC requires an explicit HTTPS HERMCP_PUBLIC_URL"
+    return ""
+
+
 DEFAULT_REDIRECTS = [
     "https://claude.ai/api/mcp/auth_callback",
     "https://claude.com/api/mcp/auth_callback",
@@ -382,6 +434,7 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
         trusted_proxies=_csv(g("HERMCP_TRUSTED_PROXIES", "")),
         call_timeout=float(g("HERMCP_CALL_TIMEOUT", "60")),
         oauth_dcr=g("HERMCP_OAUTH_DCR", "").lower() in ("1", "true", "yes"),
+        oidc_enabled=g("HERMCP_OIDC_ENABLED", "").lower() in ("1", "true", "yes", "on"),
         inbox_max_events=int(g("HERMCP_INBOX_MAX_EVENTS", "2000")),
         inbox_retention_days=float(g("HERMCP_INBOX_RETENTION_DAYS", "14")),
         inbox_rate_per_min=int(g("HERMCP_INBOX_RATE_PER_MIN", "60")),
@@ -434,6 +487,12 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
         profiles_ignore=[n for n in _csv(g("HERMCP_PROFILES_IGNORE", "")) if n != "default"],
         hermes_home=str(Path(g("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()),
     )
+    if s.oidc_enabled:
+        try:
+            s.oidc_identities = _oidc_identities(g("HERMCP_OIDC_IDENTITIES", ""))
+        except (ValueError, TypeError):
+            # Do not log raw configuration, which may contain personal identity information.
+            s.oidc_config_error = "Invalid HERMCP_OIDC_IDENTITIES"
     bad = scope_errors(s) + ledger_errors(s) + proxy_errors(s)
     if bad:
         if strict:

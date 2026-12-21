@@ -162,6 +162,8 @@ class HermcpOAuthProvider:
         self._codes: dict[str, _Code] = {}
         self._pending: dict[str, dict[str, Any]] = {}
         self.resource = settings.public_url or f"{settings.public_origin}/mcp"
+        from .oidc_flow import OIDCFlow
+        self.oidc = OIDCFlow(self)
 
     # -- client -------------------------------------------------------------------------
     def client_rec(self) -> dict[str, Any] | None:
@@ -429,6 +431,11 @@ class HermcpOAuthProvider:
     # -- consent page -------------------------------------------------------------------------
     def _page(self, rid: str, error: str = "", status: int = 200) -> HTMLResponse:
         err = f'<p class="err">{html.escape(error)}</p>' if error else ""
+        oidc = ""
+        if self.oidc.available:
+            oidc = (f'<form method="post" action="/authorize/oidc/start">'
+                    f'<input type="hidden" name="rid" value="{html.escape(rid)}">'
+                    '<button type="submit">Sign in with OIDC</button></form>')
         body = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize hermcp</title>
 <style>body{{font:16px system-ui;max-width:30rem;margin:12vh auto;padding:0 1rem}}
@@ -440,7 +447,7 @@ button{{padding:.6rem 1.2rem}}.err{{color:#b00020}}</style></head><body>
 <form method="post" action="/authorize/consent" autocomplete="off">
 <input type="hidden" name="rid" value="{html.escape(rid)}">
 <input type="password" name="key" placeholder="hmcp_…" required autofocus>
-<button type="submit">Authorize</button></form></body></html>"""
+<button type="submit">Authorize</button></form>{oidc}</body></html>"""
         return HTMLResponse(body, status_code=status, headers={
             "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"})
@@ -477,17 +484,27 @@ button{{padding:.6rem 1.2rem}}.err{{color:#b00020}}</style></head><body>
                 if pend["tries"] >= MAX_CONSENT_TRIES:
                     self._pending.pop(rid, None)
             return self._page(rid, "That key is not valid.", 403)
-        params: AuthorizationParams = pend["params"]
-        code = secrets.token_urlsafe(32)
+        return self._issue_code(rid, rec.id, rec.hash[:16])
+
+    def _issue_code(self, rid: str, key_id: str, key_fp: str) -> Response:
+        """Consume a live pending request and issue at most one authorization code."""
         with self._lock:
-            self._pending.pop(rid, None)
+            pend = self._peek(rid)
+            if pend is None:
+                return HTMLResponse("This authorization request expired. Start again from the client.",
+                                    status_code=400, headers={"Cache-Control": "no-store"})
+            if self._key_ok(key_id, key_fp) is None:
+                return self._page(rid, "That key is not valid.", 403)
+            params: AuthorizationParams = pend["params"]
+            code = secrets.token_urlsafe(32)
             now = time.time()
             self._codes = {c: v for c, v in self._codes.items() if v.expires_at > now}
             self._codes[code] = _Code(
                 code=code, scopes=[SCOPE], expires_at=now + CODE_TTL, client_id=pend["client_id"],
                 code_challenge=params.code_challenge, redirect_uri=params.redirect_uri,
                 redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
-                resource=params.resource or self.resource, key_id=rec.id, key_fp=rec.hash[:16])
+                resource=params.resource or self.resource, key_id=key_id, key_fp=key_fp)
+            self._pending.pop(rid)
         url = construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state,
                                      iss=self.s.public_origin)
         return RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
@@ -598,6 +615,9 @@ def build_oauth(s: Settings, keystore: KeyStore, limiter=None):
         Route("/authorize", AuthorizationHandler(p).handle, methods=["GET"]),
         Route("/authorize/consent", p.consent_get, methods=["GET"]),
         Route("/authorize/consent", consent_post, methods=["POST"]),
+        Route("/authorize/oidc/start", p.oidc.start, methods=["POST"]),
+        Route("/authorize/oidc/auth/callback", p.oidc.callback, methods=["GET"]),
+        Route("/authorize/oidc/consent", p.oidc.consent, methods=["POST"]),
         Route("/token", TokenHandler(p, _Authenticator(p)).handle, methods=["POST"]),
         Route("/register", register, methods=["POST"]),
         Route("/revoke", revoke, methods=["POST"]),
