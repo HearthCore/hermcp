@@ -20,7 +20,7 @@ Use the existing MCP Events envelope (`eventId`, `name`, `timestamp`, `data`, `c
 
 ## Shared registration and append API
 
-For typed events, `events/subscribe` takes `selector: {kind, keys}`, a nonempty `eventTypes` array, and the same `delivery` and optional `ttlMs` fields as before. `events/unsubscribe` uses the same selector, event types and callback URL (no secret required). Filter order and duplicates do not change subscription identity. The legacy `name`/`arguments` path and run catalog entry are unchanged; do not mix the two forms.
+For typed events, `events/subscribe` takes `selector: {kind, keys}`, a nonempty `eventTypes` array, and the same `delivery` and optional `ttlMs` fields as before. `events/unsubscribe` uses the same selector, event types and callback URL (no secret required). Filter order and duplicates do not change subscription identity. Typed events also accept the catalog-shaped `name`/`arguments` form, for one event type per request and only with the exact argument names listed in `FLAT_SELECTORS`; it is normalised to the selector form, so both yield the same subscription. The run path and its catalog entry are unchanged; do not mix the two forms.
 
 In `adapters/mcp_events.py`, add to `SELECTORS` a `SelectorDefinition(keys, validate_selector, authorize_subscribe, authorize_delivery, events)` for each owned kind. `keys` is a `frozenset` of exact field names. The callbacks return `True` on success:
 

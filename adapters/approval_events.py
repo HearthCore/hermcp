@@ -59,9 +59,11 @@ def _schema(description: str, *, decision: bool = False) -> dict:
     if decision:
         properties["decision"] = _DECISION
         required.append("decision")
-    return {"description": description, "inputSchema": {"type": "object", "properties": {
-        "approval_id": _IDENTIFIER, "profile": _IDENTIFIER, "session_id": _IDENTIFIER},
-        "required": ["approval_id", "profile", "session_id"], "additionalProperties": False},
+    return {"description": description, "inputSchema": {"type": "object",
+        "description": "Pass either approval_id alone, or profile and session_id together; never all three.",
+        "properties": {"approval_id": _IDENTIFIER, "profile": _IDENTIFIER, "session_id": _IDENTIFIER},
+        "minProperties": 1, "dependentRequired": {"profile": ["session_id"], "session_id": ["profile"]},
+        "additionalProperties": False},
         "payloadSchema": {"type": "object", "properties": properties, "required": required,
                           "additionalProperties": False}}
 

@@ -156,6 +156,10 @@ class EventsService:
     @staticmethod
     def _selection(record, params):
         name, args = params.get("name"), params.get("arguments")
+        kind = mcp_events.flat_selector_kind(name, args)
+        if kind and "selector" not in params and "eventTypes" not in params:
+            # Same identity, authorization, storage and revocation as the typed request.
+            params = {"selector": {"kind": kind, "keys": dict(args)}, "eventTypes": [name]}
         if "selector" in params or "eventTypes" in params:
             selector, types = params.get("selector"), params.get("eventTypes")
             if ("name" in params or "arguments" in params or not isinstance(selector, dict)
