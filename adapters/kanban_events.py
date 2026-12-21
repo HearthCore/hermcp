@@ -33,6 +33,7 @@ delivery admission locks, local reads only). A card belongs to a profile through
 key restricted to profiles may only watch cards assigned to those profiles, and a comment author is
 only included when the key may see that author's profile.
 """
+
 from __future__ import annotations
 
 import json
@@ -40,7 +41,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from . import mcp_events
 from .inbox_store import Inbox
@@ -56,11 +57,11 @@ STATUSES = ("triage", "todo", "scheduled", "ready", "running", "blocked", "done"
 # Kernel event kinds that carry a status landing, mapped to the status they land in. ``None`` means
 # the payload names it (``status`` / ``retry_status`` / ``resume_status``).
 _KIND_STATUS: dict[str, str | None] = {
-    "status": None,             # dashboard direct move: payload carries the landed status
-    "promoted": "ready",        # dependency promotion
+    "status": None,  # dashboard direct move: payload carries the landed status
+    "promoted": "ready",  # dependency promotion
     "promoted_manual": "ready",
-    "unblocked": None,          # payload carries the landed status
-    "reclaimed": None,          # payload carries the retry status
+    "unblocked": None,  # payload carries the landed status
+    "reclaimed": None,  # payload carries the retry status
     "completed": "done",
     "review_requested": "review",
     "review_reopened": "ready",
@@ -129,24 +130,39 @@ def validate_comment_payload(payload: Any) -> bool:
 _ID = {"type": "string", "minLength": 1, "maxLength": 256}
 _STATUS = {"type": "string", "enum": list(STATUSES)}
 _STATUS_SCHEMA = {
-    "description": ("A Kanban card changed status. Only a real transition is emitted; a subscription may "
-                    "narrow delivery to exact target statuses."),
-    "inputSchema": {"type": "object", "properties": {"board": _ID, "card_id": _ID,
-                                                     "to_status": {**_STATUS, "description": "Optional: only this target status"}},
-                    "required": ["board", "card_id"], "additionalProperties": False},
-    "payloadSchema": {"type": "object", "properties": {"board": _ID, "card_id": _ID, "from_status": _STATUS,
-                                                       "to_status": _STATUS, "timestamp": _ID},
-                      "required": ["board", "card_id", "from_status", "to_status", "timestamp"],
-                      "additionalProperties": False},
+    "description": (
+        "A Kanban card changed status. Only a real transition is emitted; a subscription may narrow delivery to exact target statuses."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {"board": _ID, "card_id": _ID, "to_status": {**_STATUS, "description": "Optional: only this target status"}},
+        "required": ["board", "card_id"],
+        "additionalProperties": False,
+    },
+    "payloadSchema": {
+        "type": "object",
+        "properties": {"board": _ID, "card_id": _ID, "from_status": _STATUS, "to_status": _STATUS, "timestamp": _ID},
+        "required": ["board", "card_id", "from_status", "to_status", "timestamp"],
+        "additionalProperties": False,
+    },
 }
 _COMMENT_SCHEMA = {
-    "description": ("A comment was appended to a Kanban card. Carries the comment id, never its text; "
-                    "`author_id` only when the current key may see the author's profile."),
-    "inputSchema": {"type": "object", "properties": {"board": _ID, "card_id": _ID},
-                    "required": ["board", "card_id"], "additionalProperties": False},
-    "payloadSchema": {"type": "object", "properties": {"board": _ID, "card_id": _ID, "comment_id": _ID,
-                                                       "timestamp": _ID, "author_id": _ID},
-                      "required": ["board", "card_id", "comment_id", "timestamp"], "additionalProperties": False},
+    "description": (
+        "A comment was appended to a Kanban card. Carries the comment id, never its text; "
+        "`author_id` only when the current key may see the author's profile."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {"board": _ID, "card_id": _ID},
+        "required": ["board", "card_id"],
+        "additionalProperties": False,
+    },
+    "payloadSchema": {
+        "type": "object",
+        "properties": {"board": _ID, "card_id": _ID, "comment_id": _ID, "timestamp": _ID, "author_id": _ID},
+        "required": ["board", "card_id", "comment_id", "timestamp"],
+        "additionalProperties": False,
+    },
 }
 EVENTS = {
     STATUS_CHANGED: mcp_events.EventDefinition(_STATUS_SCHEMA, validate_status_payload),
@@ -157,6 +173,7 @@ EVENTS = {
 # -- board database access (read-only, bounded) -------------------------------------------------
 def _hermes_home() -> Path:
     from ..settings import hermes_home
+
     return hermes_home()
 
 
@@ -204,7 +221,7 @@ def _author_profile(author: str | None) -> str | None:
     if not isinstance(author, str):
         return None
     prefix = "hermcp:"
-    return author[len(prefix):] if author.startswith(prefix) and len(author) > len(prefix) else None
+    return author[len(prefix) :] if author.startswith(prefix) and len(author) > len(prefix) else None
 
 
 def _may_see_author(scopes, author: str | None) -> bool:
@@ -261,8 +278,7 @@ def definition() -> mcp_events.SelectorDefinition:
     ``keys`` is the exact key set the shared layer enforces (``board``, ``card_id``); the optional
     ``to_status`` variant is checked by :func:`validate_selector` and matched by the fan-out.
     """
-    return mcp_events.SelectorDefinition(KEYS, validate_selector, authorize_subscribe,
-                                         authorize_delivery, EVENTS)
+    return mcp_events.SelectorDefinition(KEYS, validate_selector, authorize_subscribe, authorize_delivery, EVENTS)
 
 
 def register() -> None:
@@ -328,20 +344,37 @@ def _payload(raw: Any) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def _append(name: str, identity: str, observed_at: float, board: str, card_id: str, data: dict,
-            db: sqlite3.Connection | None, inbox: Inbox | None, keys: dict | None = None) -> str | None:
+def _append(
+    name: str,
+    identity: str,
+    observed_at: float,
+    board: str,
+    card_id: str,
+    data: dict,
+    db: sqlite3.Connection | None,
+    inbox: Inbox | None,
+    keys: dict | None = None,
+) -> str | None:
     if inbox is None:
         from ..settings import load_settings
         from .inbox_store import get_inbox
+
         inbox = get_inbox(load_settings())
     exact = {"board": board, "card_id": card_id}
-    return inbox.append_typed_event(name=name, identity=identity, observed_at=observed_at,
-                                    selectors={KIND: exact}, payload=data, db=db)
+    return inbox.append_typed_event(name=name, identity=identity, observed_at=observed_at, selectors={KIND: exact}, payload=data, db=db)
 
 
-def emit_status_change(*, board: str, card_id: str, from_status: str, to_status: str, event_id: int | str,
-                       observed_at: float | None = None, db: sqlite3.Connection | None = None,
-                       inbox: Inbox | None = None) -> str | None:
+def emit_status_change(
+    *,
+    board: str,
+    card_id: str,
+    from_status: str,
+    to_status: str,
+    event_id: int | str,
+    observed_at: float | None = None,
+    db: sqlite3.Connection | None = None,
+    inbox: Inbox | None = None,
+) -> str | None:
     """Append one real status transition of one card.
 
     ``event_id`` is the kernel's ``task_events`` row id: it is the event's stable identity, so the
@@ -350,16 +383,37 @@ def emit_status_change(*, board: str, card_id: str, from_status: str, to_status:
     """
     if from_status == to_status or from_status not in STATUSES or to_status not in STATUSES:
         return None
-    data = {"board": board, "card_id": card_id, "from_status": from_status, "to_status": to_status,
-            "timestamp": _utc(time.time() if observed_at is None else observed_at)}
-    return _append(STATUS_CHANGED, f"{board}/{card_id}/status/{event_id}",
-                   time.time() if observed_at is None else observed_at, board, card_id, data, db, inbox,
-                   keys={"board": board, "card_id": card_id, "to_status": to_status})
+    data = {
+        "board": board,
+        "card_id": card_id,
+        "from_status": from_status,
+        "to_status": to_status,
+        "timestamp": _utc(time.time() if observed_at is None else observed_at),
+    }
+    return _append(
+        STATUS_CHANGED,
+        f"{board}/{card_id}/status/{event_id}",
+        time.time() if observed_at is None else observed_at,
+        board,
+        card_id,
+        data,
+        db,
+        inbox,
+        keys={"board": board, "card_id": card_id, "to_status": to_status},
+    )
 
 
-def emit_comment(*, board: str, card_id: str, comment_id: int | str, event_id: int | str,
-                 author: str | None = None, observed_at: float | None = None,
-                 db: sqlite3.Connection | None = None, inbox: Inbox | None = None) -> str | None:
+def emit_comment(
+    *,
+    board: str,
+    card_id: str,
+    comment_id: int | str,
+    event_id: int | str,
+    author: str | None = None,
+    observed_at: float | None = None,
+    db: sqlite3.Connection | None = None,
+    inbox: Inbox | None = None,
+) -> str | None:
     """Append one newly written comment of one card: its id, never its text.
 
     ``author_id`` is only added when the author names a profile (``hermcp:<profile>``); delivery
@@ -378,9 +432,18 @@ def _may_see_author_in(payload: dict, key) -> bool:
     return author is None or _may_see_author(key.scopes, author)
 
 
-def hermes_kanban_hook(*, board: str, card_id: str, kind: str, event_id: int | str, payload: Any,
-                       status: str | None = None, previous_status: str | None = None,
-                       observed_at: float | None = None, inbox: Inbox | None = None) -> None:
+def hermes_kanban_hook(
+    *,
+    board: str,
+    card_id: str,
+    kind: str,
+    event_id: int | str,
+    payload: Any,
+    status: str | None = None,
+    previous_status: str | None = None,
+    observed_at: float | None = None,
+    inbox: Inbox | None = None,
+) -> None:
     """The one adapter call at Hermes' native Kanban ingestion boundary (best effort, never raises).
 
     ``kind``/``event_id``/``payload`` are the kernel ``task_events`` row that was just written;
@@ -394,15 +457,23 @@ def hermes_kanban_hook(*, board: str, card_id: str, kind: str, event_id: int | s
             comment_id = (data or {}).get("comment_id")
             if comment_id is None:
                 return
-            emit_comment(board=board, card_id=card_id, comment_id=comment_id, event_id=event_id,
-                         author=(data or {}).get("author"), observed_at=observed_at, inbox=inbox)
+            emit_comment(
+                board=board,
+                card_id=card_id,
+                comment_id=comment_id,
+                event_id=event_id,
+                author=(data or {}).get("author"),
+                observed_at=observed_at,
+                inbox=inbox,
+            )
             return
         landed = _status_of(kind, data) or status
         prior = previous_status
         if landed is None or prior is None or landed == prior:
             return
-        emit_status_change(board=board, card_id=card_id, from_status=prior, to_status=landed,
-                           event_id=event_id, observed_at=observed_at, inbox=inbox)
+        emit_status_change(
+            board=board, card_id=card_id, from_status=prior, to_status=landed, event_id=event_id, observed_at=observed_at, inbox=inbox
+        )
     except Exception as exc:  # noqa: BLE001 - a ledger problem must never fail a card write
         print("DEBUG hook", repr(exc), file=__import__("sys").stderr)
         return

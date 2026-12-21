@@ -3,6 +3,7 @@
 Synthetic values only; every test runs against a temporary HERMES_HOME (`home` fixture) with its own
 board database, so nothing here touches a live board.
 """
+
 import json
 import sqlite3
 import time
@@ -51,8 +52,10 @@ def kernel(db, card_id, kind, payload=None, status=None):
     """Write one kernel event the way hermes_cli.kanban_db does (event + landed status)."""
     con = sqlite3.connect(db)
     now = int(time.time())
-    cur = con.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
-                      (card_id, kind, json.dumps(payload) if payload is not None else None, now))
+    cur = con.execute(
+        "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
+        (card_id, kind, json.dumps(payload) if payload is not None else None, now),
+    )
     if status is not None:
         con.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card_id))
     con.commit()
@@ -64,10 +67,11 @@ def kernel(db, card_id, kind, payload=None, status=None):
 def comment(db, card_id, author, body):
     con = sqlite3.connect(db)
     now = int(time.time())
-    cur = con.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
-                      (card_id, author, body, now))
-    con.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'commented', ?, ?)",
-                (card_id, json.dumps({"author": author, "len": len(body)}), now))
+    cur = con.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)", (card_id, author, body, now))
+    con.execute(
+        "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'commented', ?, ?)",
+        (card_id, json.dumps({"author": author, "len": len(body)}), now),
+    )
     con.commit()
     comment_id = cur.lastrowid
     con.close()
@@ -76,10 +80,18 @@ def comment(db, card_id, author, body):
 
 def subscribe(box, key, keys, types, sub_id="sub_card"):
     now = time.time()
-    return box.upsert_subscription(subscription_id=sub_id, owner_key_id=key.id,
-                                   key_fingerprint=owner_fingerprint(key.hash), callback_url=URL,
-                                   signing_secret=SECRET, expires_at=now + 600, now=now,
-                                   selector_kind=KE.KIND, selector_keys=keys, event_types=tuple(types))
+    return box.upsert_subscription(
+        subscription_id=sub_id,
+        owner_key_id=key.id,
+        key_fingerprint=owner_fingerprint(key.hash),
+        callback_url=URL,
+        signing_secret=SECRET,
+        expires_at=now + 600,
+        now=now,
+        selector_kind=KE.KIND,
+        selector_keys=keys,
+        event_types=tuple(types),
+    )
 
 
 def sent_events(box, store, limit=10):
@@ -88,7 +100,7 @@ def sent_events(box, store, limit=10):
 
     def post(url, body, headers, **kwargs):
         payload = json.loads(body)
-        if payload.get("type") == "verification":      # the subscribe challenge; echo it back
+        if payload.get("type") == "verification":  # the subscribe challenge; echo it back
             return 200, json.dumps({"challenge": payload["challenge"]}).encode()
         sent.append(payload)
         return 200, b""
@@ -102,8 +114,7 @@ def sent_events(box, store, limit=10):
 
 def ledger(box):
     with box._session() as db:
-        return [json.loads(r[0]) for r in db.execute(
-            "SELECT event_payload FROM events WHERE origin='mcp_event' ORDER BY id").fetchall()]
+        return [json.loads(r[0]) for r in db.execute("SELECT event_payload FROM events WHERE origin='mcp_event' ORDER BY id").fetchall()]
 
 
 def key_for(tmp_path, profiles=("*",)):
@@ -115,8 +126,9 @@ def key_for(tmp_path, profiles=("*",)):
 def move(box, board, card_id, kind, payload, status, previous):
     """The native ingestion boundary: one kernel row, then the producer hook for that row."""
     event_id = kernel(board, card_id, kind, payload, status=status)
-    KE.hermes_kanban_hook(board=BOARD, card_id=card_id, kind=kind, event_id=event_id, payload=payload,
-                          status=status, previous_status=previous, inbox=box)
+    KE.hermes_kanban_hook(
+        board=BOARD, card_id=card_id, kind=kind, event_id=event_id, payload=payload, status=status, previous_status=previous, inbox=box
+    )
     return event_id
 
 
@@ -131,15 +143,18 @@ def test_registration_fills_the_kanban_slot_and_catalog():
     assert entry["selectorKinds"] == [KE.KIND]
 
 
-@pytest.mark.parametrize("keys", [
-    {"board": BOARD},
-    {"card_id": CARD},
-    {"board": BOARD, "card_id": CARD, "extra": "x"},
-    {"board": "Default", "card_id": CARD},
-    {"board": BOARD, "card_id": "t_*"},
-    {"board": BOARD, "card_id": CARD, "to_status": "shipped"},
-    {"board": "", "card_id": CARD},
-])
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {"board": BOARD},
+        {"card_id": CARD},
+        {"board": BOARD, "card_id": CARD, "extra": "x"},
+        {"board": "Default", "card_id": CARD},
+        {"board": BOARD, "card_id": "t_*"},
+        {"board": BOARD, "card_id": CARD, "to_status": "shipped"},
+        {"board": "", "card_id": CARD},
+    ],
+)
 def test_selector_rejects_anything_but_exact_keys(keys):
     assert not KE.validate_selector(keys)
     with pytest.raises(ValueError):
@@ -161,12 +176,11 @@ def test_event_types_are_limited_to_this_slice():
 
 # -- payload validators: no text, no raw content ------------------------------------------------
 def test_status_payload_requires_a_real_transition_and_no_extra_fields():
-    ok = {"board": BOARD, "card_id": CARD, "from_status": "todo", "to_status": "ready",
-          "timestamp": "2026-12-21T10:00:00Z"}
+    ok = {"board": BOARD, "card_id": CARD, "from_status": "todo", "to_status": "ready", "timestamp": "2026-12-21T10:00:00Z"}
     assert KE.validate_status_payload(ok)
-    assert not KE.validate_status_payload({**ok, "to_status": "todo"})          # no transition
-    assert not KE.validate_status_payload({**ok, "to_status": "shipped"})       # not a card status
-    assert not KE.validate_status_payload({**ok, "comment": "text"})            # extra field
+    assert not KE.validate_status_payload({**ok, "to_status": "todo"})  # no transition
+    assert not KE.validate_status_payload({**ok, "to_status": "shipped"})  # not a card status
+    assert not KE.validate_status_payload({**ok, "comment": "text"})  # extra field
     assert not KE.validate_status_payload({k: v for k, v in ok.items() if k != "timestamp"})
 
 
@@ -185,10 +199,10 @@ def test_only_a_real_transition_of_the_subscribed_card_is_emitted(board, tmp_pat
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
 
-    move(box, board, CARD, "status", {"status": "todo"}, "todo", "todo")          # no move
-    move(box, board, CARD, "heartbeat", None, "todo", "todo")                      # no status
+    move(box, board, CARD, "status", {"status": "todo"}, "todo", "todo")  # no move
+    move(box, board, CARD, "heartbeat", None, "todo", "todo")  # no status
     assert ledger(box) == []
-    move(box, board, OTHER_CARD, "status", {"status": "done"}, "done", "todo")     # other card
+    move(box, board, OTHER_CARD, "status", {"status": "done"}, "done", "todo")  # other card
     move(box, board, CARD, "status", {"status": "ready"}, "ready", "todo")
     move(box, board, CARD, "completed", {"summary": "done"}, "done", "ready")
 
@@ -205,9 +219,17 @@ def test_the_same_kernel_row_is_never_emitted_twice(board, tmp_path):
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
     event_id = kernel(board, CARD, "status", {"status": "ready"}, status="ready")
-    for _ in range(3):                                   # a retried write, same kernel row
-        KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="status", event_id=event_id,
-                              payload={"status": "ready"}, status="ready", previous_status="todo", inbox=box)
+    for _ in range(3):  # a retried write, same kernel row
+        KE.hermes_kanban_hook(
+            board=BOARD,
+            card_id=CARD,
+            kind="status",
+            event_id=event_id,
+            payload={"status": "ready"},
+            status="ready",
+            previous_status="todo",
+            inbox=box,
+        )
     assert len(ledger(box)) == 1
     assert len(sent_events(box, store)) == 1
 
@@ -217,8 +239,14 @@ def test_comment_event_carries_the_id_and_never_the_body(board, tmp_path):
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.COMMENT_ADDED])
     comment_id = comment(board, CARD, "hermcp:developer", "SYNTHETIC secret-looking comment text")
-    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="commented", event_id=comment_id,
-                          payload={"author": "hermcp:developer", "comment_id": comment_id}, inbox=box)
+    KE.hermes_kanban_hook(
+        board=BOARD,
+        card_id=CARD,
+        kind="commented",
+        event_id=comment_id,
+        payload={"author": "hermcp:developer", "comment_id": comment_id},
+        inbox=box,
+    )
     payload = ledger(box)[0]
     assert payload["comment_id"] == str(comment_id)
     assert payload["author_id"] == "hermcp:developer"
@@ -229,8 +257,7 @@ def test_a_comment_without_a_comment_id_is_not_emitted(board, tmp_path):
     store, key = key_for(tmp_path)
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.COMMENT_ADDED])
-    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="commented", event_id=7, payload={"author": "x"},
-                          inbox=box)
+    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="commented", event_id=7, payload={"author": "x"}, inbox=box)
     assert ledger(box) == []
 
 
@@ -241,8 +268,9 @@ def test_the_hook_never_raises_into_the_card_write(board, tmp_path, monkeypatch)
         raise RuntimeError("ledger unavailable")
 
     monkeypatch.setattr(KE, "emit_status_change", boom)
-    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="status", event_id=1,
-                          payload={"status": "ready"}, status="ready", previous_status="todo", inbox=box)
+    KE.hermes_kanban_hook(
+        board=BOARD, card_id=CARD, kind="status", event_id=1, payload={"status": "ready"}, status="ready", previous_status="todo", inbox=box
+    )
 
 
 # -- delivery: exact selector, authorization, revocation ----------------------------------------
@@ -262,11 +290,10 @@ def test_delivery_is_scoped_to_the_exact_card_and_rechecks_ownership(board, tmp_
     con.commit()
     con.close()
     move(box, board, CARD, "blocked", {"kind": "needs_input"}, "blocked", "ready")
-    assert [p["to_status"] for p in ledger(box)] == ["ready", "blocked"]   # the transition is real
+    assert [p["to_status"] for p in ledger(box)] == ["ready", "blocked"]  # the transition is real
     assert sent_events(box, store) == []
     with box._session() as db:
-        assert [r[0] for r in db.execute("SELECT outcome FROM delivery_receipts ORDER BY rowid")] == [
-            "delivered", "cancelled"]
+        assert [r[0] for r in db.execute("SELECT outcome FROM delivery_receipts ORDER BY rowid")] == ["delivered", "cancelled"]
 
 
 def test_unsubscribed_card_is_not_delivered(board, tmp_path):
@@ -300,9 +327,11 @@ def test_profile_restricted_key_cannot_subscribe_a_foreign_card(board, tmp_path)
     service = EventsService(box, store, post=challenge_ok)
 
     def params(card_id):
-        return {"selector": {"kind": KE.KIND, "keys": {"board": BOARD, "card_id": card_id}},
-                "eventTypes": [KE.STATUS_CHANGED],
-                "delivery": {"mode": "webhook", "url": URL, "secret": SECRET}}
+        return {
+            "selector": {"kind": KE.KIND, "keys": {"board": BOARD, "card_id": card_id}},
+            "eventTypes": [KE.STATUS_CHANGED],
+            "delivery": {"mode": "webhook", "url": URL, "secret": SECRET},
+        }
 
     assert service.subscribe(principal, params(CARD))["id"]
     with pytest.raises(PermissionError):
@@ -314,9 +343,11 @@ def test_subscription_requires_the_card_to_exist(board, tmp_path):
     box = Inbox(tmp_path / "inbox.db")
     principal = Principal(key.id, key.name, key.scopes)
     service = EventsService(box, store, post=challenge_ok)
-    params = {"selector": {"kind": KE.KIND, "keys": {"board": BOARD, "card_id": "t_missing"}},
-              "eventTypes": [KE.STATUS_CHANGED],
-              "delivery": {"mode": "webhook", "url": URL, "secret": SECRET}}
+    params = {
+        "selector": {"kind": KE.KIND, "keys": {"board": BOARD, "card_id": "t_missing"}},
+        "eventTypes": [KE.STATUS_CHANGED],
+        "delivery": {"mode": "webhook", "url": URL, "secret": SECRET},
+    }
     with pytest.raises(PermissionError):
         service.subscribe(principal, params)
 
@@ -326,12 +357,19 @@ def test_comment_with_foreign_author_is_not_delivered(board, tmp_path):
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.COMMENT_ADDED])
     comment_id = comment(board, CARD, "hermcp:researcher", "text")
-    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="commented", event_id=comment_id,
-                          payload={"author": "hermcp:researcher", "comment_id": comment_id}, inbox=box)
+    KE.hermes_kanban_hook(
+        board=BOARD,
+        card_id=CARD,
+        kind="commented",
+        event_id=comment_id,
+        payload={"author": "hermcp:researcher", "comment_id": comment_id},
+        inbox=box,
+    )
     # The ledger row is source data and keeps the author; the delivery is refused because this key
     # may not see the author's profile (the worker has no payload-narrowing hook).
     assert ledger(box)[0]["comment_id"] == str(comment_id)
     assert sent_events(box, store) == []
+
 
 def test_typed_events_stay_out_of_the_normal_inbox(board, tmp_path):
     store, key = key_for(tmp_path)
@@ -339,7 +377,13 @@ def test_typed_events_stay_out_of_the_normal_inbox(board, tmp_path):
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED, KE.COMMENT_ADDED])
     move(box, board, CARD, "status", {"status": "ready"}, "ready", "todo")
     comment_id = comment(board, CARD, "hermcp:developer", "text")
-    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="commented", event_id=comment_id,
-                          payload={"author": "hermcp:developer", "comment_id": comment_id}, inbox=box)
+    KE.hermes_kanban_hook(
+        board=BOARD,
+        card_id=CARD,
+        kind="commented",
+        event_id=comment_id,
+        payload={"author": "hermcp:developer", "comment_id": comment_id},
+        inbox=box,
+    )
     assert len(ledger(box)) == 2
     assert box.poll(include_older=True)["events"] == []
