@@ -68,20 +68,19 @@ class EventsService:
             raise ValueError("invalid event parameters")
         if params.get("cursor") is not None:
             raise ValueError("event replay cursor is not supported")
-        name, args = params.get("name"), params.get("arguments")
+        name, args, typed = self._selection(record, params)
         delivery = params.get("delivery")
-        if name != mcp_events.RUN_SETTLED or not isinstance(args, dict) or set(args) != {"run_id", "profile"}:
-            raise ValueError("unsupported event or arguments")
-        run_id, profile = args["run_id"], args["profile"]
-        if not isinstance(run_id, str) or not isinstance(profile, str) or not record.scopes.profile_allowed(profile):
-            raise PermissionError("event arguments are not authorized")
-        mcp_events._identifier(run_id)
-        mcp_events._identifier(profile)
         now = self.clock()
-        watch = self.inbox.get_watch(run_id)
-        if (not watch or watch.get("run_id") != run_id or watch.get("profile") != profile
-                or watch.get("key_id") != record.id or watch.get("expires_at", 0) <= now):
-            raise PermissionError("run is not an owned watch")
+        if typed is None:
+            run_id, profile = args["run_id"], args["profile"]
+            watch = self.inbox.get_watch(run_id)
+            if (not watch or watch.get("run_id") != run_id or watch.get("profile") != profile
+                    or watch.get("key_id") != record.id or watch.get("expires_at", 0) <= now):
+                raise PermissionError("run is not an owned watch")
+        else:
+            kind, keys, types, definition = typed
+            if not mcp_events.authorized(definition.authorize_subscribe, self.inbox, record, keys, types, now):
+                raise PermissionError("selector is not authorized")
         if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
             raise ValueError("webhook delivery required")
         canonical = self._callback_url(delivery.get("url"))
@@ -119,9 +118,19 @@ class EventsService:
         if fresh is None or not hmac.compare_digest(owner_fingerprint(fresh.hash), generation) or expires_at <= now:
             raise PermissionError("subscription authorization expired or changed")
         try:
-            if not bind_subscription(self.inbox, fresh, run_id=run_id, profile=profile, callback_url=canonical,
-                                     signing_secret=secret, expires_at=expires_at, subscription_id=sub_id, now=now):
-                raise PermissionError("subscription authorization changed")
+            if typed is None:
+                if not bind_subscription(self.inbox, fresh, run_id=args["run_id"], profile=args["profile"],
+                                         callback_url=canonical, signing_secret=secret, expires_at=expires_at,
+                                         subscription_id=sub_id, now=now):
+                    raise PermissionError("subscription authorization changed")
+            else:
+                kind, keys, types, definition = typed
+                if not mcp_events.authorized(definition.authorize_subscribe, self.inbox, fresh, keys, types, now):
+                    raise PermissionError("subscription authorization changed")
+                self.inbox.upsert_subscription(subscription_id=sub_id, owner_key_id=fresh.id,
+                                               key_fingerprint=generation, callback_url=canonical,
+                                               signing_secret=secret, expires_at=expires_at, now=now,
+                                               selector_kind=kind, selector_keys=keys, event_types=types)
         except ToolError as exc:
             if exc.code == "subscription_denied":
                 raise PermissionError("run is not an owned watch") from None
@@ -135,21 +144,35 @@ class EventsService:
             raise PermissionError("events scope required")
         if not isinstance(params, dict):
             raise ValueError("invalid event parameters")
-        name, args = params.get("name"), params.get("arguments")
+        name, args, _ = self._selection(record, params)
         delivery = params.get("delivery")
-        if name != mcp_events.RUN_SETTLED or not isinstance(args, dict) or set(args) != {"run_id", "profile"}:
-            raise ValueError("unsupported event or arguments")
         if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
             raise ValueError("webhook delivery required")
         canonical = self._callback_url(delivery.get("url"))
+        sub_id = self._subscription_id(record.id, canonical, name, args)
+        self.inbox.unsubscribe(sub_id, owner_key_id=record.id)
+        return {}
+
+    @staticmethod
+    def _selection(record, params):
+        name, args = params.get("name"), params.get("arguments")
+        if "selector" in params or "eventTypes" in params:
+            selector, types = params.get("selector"), params.get("eventTypes")
+            if ("name" in params or "arguments" in params or not isinstance(selector, dict)
+                    or set(selector) != {"kind", "keys"} or not isinstance(types, list)):
+                raise ValueError("exact selector and explicit eventTypes required")
+            kind, keys = selector["kind"], selector["keys"]
+            definition = mcp_events.validated_selector(kind, keys, types)
+            types = tuple(sorted(set(types)))
+            return None, {"selector": selector, "eventTypes": types}, (kind, keys, types, definition)
+        if name != mcp_events.RUN_SETTLED or not isinstance(args, dict) or set(args) != {"run_id", "profile"}:
+            raise ValueError("unsupported event or arguments")
         run_id, profile = args["run_id"], args["profile"]
         if not isinstance(run_id, str) or not isinstance(profile, str) or not record.scopes.profile_allowed(profile):
             raise PermissionError("event arguments are not authorized")
         mcp_events._identifier(run_id)
         mcp_events._identifier(profile)
-        sub_id = self._subscription_id(record.id, canonical, name, args)
-        self.inbox.unsubscribe(sub_id, owner_key_id=record.id)
-        return {}
+        return name, args, None
 
     @staticmethod
     def _callback_url(url):

@@ -1,6 +1,12 @@
 """Exact selectors reuse the existing signed delivery pipeline."""
 import json
 import time
+from datetime import datetime, timezone
+
+import pytest
+
+from hermcp.adapters.mcp_events_service import EventsService
+from hermcp.registry import Principal
 
 from hermcp.adapters import mcp_events
 from hermcp.adapters.inbox_store import Inbox
@@ -35,25 +41,24 @@ def test_exact_fanout_and_delivery_authorization(tmp_path, monkeypatch):
                                 callback_url="https://callback.invalid/hook", signing_secret=SECRET,
                                 expires_at=now + 600, now=now, selector_kind="item",
                                 selector_keys={"item": item}, event_types=(name,))
-    stamp = "2026-01-01T00:00:00Z"
+    stamp = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
-    def enqueue(identity):
-        with box._session() as db:
-            row = db.execute("INSERT INTO events(ts,source,kind,summary,origin,event_identity,event_selectors,event_payload) "
-                             "VALUES(?, 'hermes', ?, '', 'mcp_event', ?, ?, ?)",
-                             (stamp, NAME, identity, '{"item":{"item":"item_a"}}', '{"status":"ok"}'))
-            box._enqueue_typed_event(db, row.lastrowid, now)
+    def enqueue(identity, observed_at=now):
+        return box.append_typed_event(name=NAME, identity=identity, observed_at=observed_at,
+                                      selectors={"item": {"item": "item_a"}}, payload={"status": "ok"})
 
-    enqueue("evt_first")
+    event_id = enqueue("first")
+    assert enqueue("first", now + 1) == event_id
+    assert box.poll(include_older=True)["events"] == []
     sent = []
 
     def post(url, body, headers, **kwargs):
         sent.append((json.loads(body), headers["X-MCP-Subscription-Id"]))
         return 200, b""
 
-    worker = DeliveryWorker(Inbox(path), store, post=post, clock=lambda: now)
+    worker = DeliveryWorker(Inbox(path), store, post=post, clock=time.time)
     assert worker.tick() and not worker.tick()
-    assert sent == [({"eventId": "evt_first", "name": NAME, "timestamp": stamp,
+    assert sent == [({"eventId": event_id, "name": NAME, "timestamp": stamp,
                       "data": {"status": "ok"}, "cursor": None}, "match")]
     allowed = False
     enqueue("evt_second")
@@ -62,3 +67,44 @@ def test_exact_fanout_and_delivery_authorization(tmp_path, monkeypatch):
     with box._session() as db:
         assert [r[0] for r in db.execute("SELECT outcome FROM delivery_receipts ORDER BY event_id")] == [
             "delivered", "cancelled"]
+
+
+def test_rpc_requires_exact_selector_and_explicit_types(tmp_path, monkeypatch):
+    box = Inbox(tmp_path / "inbox.db")
+    store = KeyStore(tmp_path / "keys.json")
+    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=["default"]))
+    principal = Principal(key.id, key.name, key.scopes)
+    allowed = True
+    checks = []
+
+    def authorize(inbox, record, keys, types, now):
+        checks.append((record.id, keys, types))
+        return allowed
+
+    monkeypatch.setitem(mcp_events.SELECTORS, "item", mcp_events.SelectorDefinition(
+        frozenset({"item"}), lambda keys: keys["item"].startswith("item_"), authorize, lambda *_: False,
+        {name: mcp_events.EventDefinition({}, lambda _: False) for name in (NAME, OTHER)},
+    ))
+
+    def post(url, body, headers, **kwargs):
+        return 200, body
+
+    service = EventsService(box, store, post=post)
+    params = {"selector": {"kind": "item", "keys": {"item": "item_a"}}, "eventTypes": [OTHER, NAME],
+              "delivery": {"mode": "webhook", "url": "https://callback.invalid/hook", "secret": SECRET}}
+    assert service.list(principal)["events"][1]["selectorKinds"] == ["item"]
+    for overrides in ({"eventTypes": []}, {"eventTypes": [mcp_events.RUN_SETTLED]},
+                      {"selector": {"kind": "item", "keys": {"item": "item_*"}}},
+                      {"selector": {"kind": "item", "keys": {"item": "item_a", "extra": "x"}}},
+                      {"selector": {"kind": "unknown", "keys": {"item": "item_a"}}}):
+        with pytest.raises(ValueError):
+            service.subscribe(principal, {**params, **overrides})
+    assert not checks
+    sub_id = service.subscribe(principal, params)["id"]
+    assert checks == [(key.id, {"item": "item_a"}, tuple(sorted([NAME, OTHER])))] * 2
+    assert service.subscribe(principal, {**params, "eventTypes": [NAME, OTHER]})["id"] == sub_id
+    allowed = False
+    with pytest.raises(PermissionError):
+        service.subscribe(principal, params)
+    assert service.unsubscribe(principal, params) == {}
+    assert box.get_subscription(sub_id, owner_key_id=key.id) is None

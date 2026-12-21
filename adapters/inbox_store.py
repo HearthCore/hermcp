@@ -645,6 +645,48 @@ class Inbox:
             after = db.execute("SELECT COUNT(*) FROM event_outbox WHERE event_id=?", (event_id,)).fetchone()[0]
             return after - before
 
+    def append_typed_event(self, *, name: str, identity: str, observed_at: float, selectors: dict[str, dict],
+                           payload: dict, db: sqlite3.Connection | None = None) -> str:
+        """Append a trusted source transition and fan out in the same transaction.
+
+        Pass the existing writer transaction if the source is in this ledger.
+        The source supplies a stable identity within the event type, not a new ID per retry.
+        """
+        from . import mcp_events
+
+        if not selectors:
+            raise ValueError("An event needs at least one exact selector")
+        for kind, keys in selectors.items():
+            definition = mcp_events.validated_selector(kind, keys, (name,))
+            if not isinstance(payload, dict) or not definition.events[name].validate_payload(payload):
+                raise ValueError("Invalid typed event payload")
+        if db is not None and not db.in_transaction:
+            raise ValueError("An existing writer transaction is required")
+        stamp = datetime.fromtimestamp(observed_at, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        event_id = mcp_events.typed_identity(name, identity)
+        selectors_json = json.dumps(selectors, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if len(payload_json.encode("utf-8")) > mcp_events.MAX_PAYLOAD:
+            raise ValueError("Event payload too large")
+
+        def append(conn):
+            cur = conn.execute("""INSERT INTO events(ts,source,kind,summary,origin,dedupe_key,
+                                  event_identity,event_selectors,event_payload)
+                VALUES(?,'hermes',?,'','mcp_event',?,?,?,?) ON CONFLICT(dedupe_key)
+                WHERE dedupe_key IS NOT NULL DO NOTHING""",
+                               (stamp, name, "mcp:" + event_id, event_id, selectors_json, payload_json))
+            if cur.rowcount:
+                self._enqueue_typed_event(conn, cur.lastrowid, time.time())
+                self._rotate(conn)
+
+        if db is None:
+            with self._session() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                append(conn)
+        else:
+            append(db)
+        return event_id
+
     @staticmethod
     def _enqueue_typed_event(db: sqlite3.Connection, event_id: int, now: float) -> None:
         db.execute("""INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,next_attempt_at,

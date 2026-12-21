@@ -1,8 +1,6 @@
 """MCP Events protocol primitives (#124).
 
-Pure functions only. This module does not advertise any server capability, register a
-subscription, or send network requests. Authorization, persistence and safe delivery are
-separate integration gates.
+Event definitions and wire helpers; no persistence or network I/O.
 """
 from __future__ import annotations
 
@@ -69,6 +67,13 @@ def authorized(check: Callable[..., bool], *args) -> bool:
         return False
 
 
+def typed_identity(name: str, source_id: str) -> str:
+    if not isinstance(source_id, str) or not 0 < len(source_id) <= 1024:
+        raise ValueError("Invalid source event identity")
+    identity = json.dumps([name, source_id], separators=(",", ":"))
+    return "evt_" + hashlib.sha256(identity.encode()).hexdigest()
+
+
 def typed_event(name: str, identity: str, timestamp: str, payload: dict) -> dict:
     return {"eventId": _identifier(identity), "name": name, "timestamp": timestamp,
             "data": payload, "cursor": None}
@@ -76,7 +81,7 @@ def typed_event(name: str, identity: str, timestamp: str, payload: dict) -> dict
 
 def catalog() -> dict:
     identifier = {"type": "string", "minLength": 1, "maxLength": 256}
-    return {"events": [{
+    events = [{
         "name": RUN_SETTLED,
         "description": "A watched Hermes run reached a terminal or lost state.",
         "delivery": ["webhook"],
@@ -85,7 +90,15 @@ def catalog() -> dict:
         "payloadSchema": {"type": "object", "properties": {
             "run_id": identifier, "profile": identifier, "status": {"type": "string", "enum": list(TERMINAL)}},
             "required": ["run_id", "profile", "status"], "additionalProperties": False},
-    }]}
+    }]
+    typed = {}
+    for kind, selector in SELECTORS.items():
+        for name, event in selector.events.items():
+            if name == RUN_SETTLED:
+                continue
+            entry = typed.setdefault(name, {**event.schema, "name": name, "delivery": ["webhook"], "selectorKinds": []})
+            entry["selectorKinds"].append(kind)
+    return {"events": events + list(typed.values())}
 
 
 def run_settled(run_id: str, profile: str, status: str, observed_at: float) -> dict:
