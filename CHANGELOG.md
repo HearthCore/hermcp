@@ -7,6 +7,9 @@ request, where there is one). `CONTRIBUTING.md` explains how to keep this file c
 
 ## [Unreleased]
 
+### Fixed
+- OIDC consent pages extend `form-action` only with the validated OAuth client's redirect origin, so browser-enforced callback redirects remain possible without widening the server-side redirect allowlist (issue [#128](https://github.com/HearthCore/hermcp/issues/128))
+
 ### Added
 - Manual Kanban triage via `kanban_decompose` (native fan-out or single-task promotion) and `kanban_specify` (single-task promotion), including explicit board selection, command-only dry-run, native outcomes and observed status. Both require unrestricted write scope; native guards prevent repeated promotion. ([`7b827f0`](https://github.com/HearthCore/hermcp/commit/7b827f0139b5346cb9662fbd4e500ea61d344c20), [#118](https://github.com/HearthCore/hermcp/issues/118), [#119](https://github.com/HearthCore/hermcp/pull/119))
 - Claude Code plugin marketplace `hermcp` (`.claude-plugin/marketplace.json`) with the plugin `hermcp`: a SessionStart hook calls `hermes_status` once, read-only, and injects a compact digest as session context. Install with `/plugin marketplace add HearthCore/hermcp` and `/plugin install hermcp@hermcp`. Key and URL come from `HERMCP_API_KEY` / `HERMCP_URL`; nothing is stored in the repo ([`86e4c85`](https://github.com/HearthCore/hermcp/commit/86e4c85), [`01c4dcb`](https://github.com/HearthCore/hermcp/commit/01c4dcb), [#113](https://github.com/HearthCore/hermcp/pull/113))
