@@ -529,7 +529,8 @@ capability. Existing polling and clients continue to work when events are disabl
 
 An authenticated key needs inbox scope and exact ownership of the retained run watch;
 profile and key generation checks are repeated before each delivery. One subscription
-per run and owner is supported, expiring no later than its watch. Use the same callback
+per run and owner is supported, with its own TTL bounded by the key's expiry; an existing
+still-valid subscription can receive a watch-expired terminal signal. Use the same callback
 URL to refresh/unsubscribe. Callback URLs and signing keys are stored in the private
 0600 Inbox ledger; do not copy it, debug captures, or backups into public issue logs.
 Only public HTTPS destinations with verified TLS, validated pinned DNS and no redirects
@@ -539,8 +540,11 @@ signed delivery ID. Delivery contains only run ID, profile, status and observati
 Delivery is at least once: a crash after a successful HTTP POST but before the receipt
 may cause a repeated event ID. The receiver must deduplicate that ID. A successful 2xx
 creates a receipt, temporary failure retries with bounded delays, and revoked, expired,
-or unsubscribed credentials prevent future attempts. A request already in flight cannot
-be withdrawn. No replay cursor or external callback response is retained. The receipt
+or unsubscribed credentials prevent future attempts. The durable admission under the shared
+key-mutation lock and SQLite lease is the ordering point: an admission that committed before
+revocation may finish even if the request has not yet reached the receiver; a revoke or
+unsubscribe that wins first prevents a new admission or retry. No lock spans the HTTP request.
+A request already admitted cannot be withdrawn. No replay cursor or external callback response is retained. The receipt
 is not an Inbox read/ack. Disable the flag and restart to stop scheduling callbacks;
 retain the ledger for rollback, and revoke or unsubscribe old subscriptions before
 re-enabling if their delivery is no longer desired.

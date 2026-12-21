@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Callable
 
 from . import mcp_events, mcp_events_transport
-from .subscriptions import revalidate_subscription
+from .subscriptions import revalidate_key, revalidate_subscription
 
 log = logging.getLogger("hermcp.events")
 MAX_ATTEMPTS = 5
@@ -46,16 +46,19 @@ class DeliveryWorker:
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             self.inbox.finish_delivery(claim, now=self.clock(), outcome="failed")
             return True
-        # Re-read current subscription and key immediately before the send. Do not send if
-        # a refresh, unsubscribe, lease expiry or credential change happened during preparation.
-        now = self.clock()
-        fresh = self.inbox.get_subscription(sub["id"], owner_key_id=sub["owner_key_id"], now=now)
-        if (fresh != sub or not revalidate_subscription(sub, self.keystore, self.inbox, now=now)
-                or not self.inbox.delivery_claim_current(claim, now=now)):
-            if fresh is not None and fresh != sub and revalidate_subscription(fresh, self.keystore, self.inbox, now=now):
-                self.inbox.finish_delivery(claim, now=now, outcome="retry", retry_at=now + 5)
-            else:
-                self.inbox.finish_delivery(claim, now=now, outcome="cancelled")
+        # Key mutations and subscription updates are serialized with a durable admission.
+        # The guard is released before HTTP: admitted attempts may complete, never new ones.
+        def authorize(candidate, at):
+            return revalidate_key(candidate, self.keystore, now=at) is not None
+        with self.keystore.delivery_admission_guard():
+            admission = self.inbox.admit_delivery(claim, sub, authorize=authorize, clock=self.clock)
+            if admission == "retry":
+                now = self.clock()
+                self.inbox.finish_delivery(claim, now=now, outcome="retry", retry_at=now + 5,
+                                           retry_authorize=authorize, retry_clock=self.clock)
+            elif admission == "cancelled":
+                self.inbox.finish_delivery(claim, now=self.clock(), outcome="cancelled")
+        if admission != "admitted":
             return True
         status = None
         try:
@@ -67,8 +70,11 @@ class DeliveryWorker:
             self.inbox.finish_delivery(claim, now=now, outcome="delivered", response_code=status)
         elif (claim["attempts"] < MAX_ATTEMPTS and
               (status is None or status in (408, 429) or (type(status) is int and 500 <= status < 600))):
-            self.inbox.finish_delivery(claim, now=now, outcome="retry",
-                                       retry_at=now + RETRY_DELAYS_S[claim["attempts"] - 1])
+            with self.keystore.delivery_admission_guard():
+                now = self.clock()
+                self.inbox.finish_delivery(claim, now=now, outcome="retry",
+                                           retry_at=now + RETRY_DELAYS_S[claim["attempts"] - 1],
+                                           retry_authorize=authorize, expected=sub, retry_clock=self.clock)
         else:
             self.inbox.finish_delivery(claim, now=now, outcome="failed",
                                        response_code=status if type(status) is int else None)

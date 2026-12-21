@@ -21,7 +21,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from ..redact import redact_text
 from ..registry import ToolError
@@ -255,7 +255,7 @@ class Inbox:
             delivered_at REAL NOT NULL, response_code INTEGER,
             PRIMARY KEY(subscription_id,event_id))""")
         outbox_cols = {r[1] for r in db.execute("PRAGMA table_info(event_outbox)")}
-        for name, decl in (("lease_token", "TEXT"), ("lease_until", "REAL")):
+        for name, decl in (("lease_token", "TEXT"), ("lease_until", "REAL"), ("admitted_at", "REAL")):
             if name not in outbox_cols:
                 db.execute(f"ALTER TABLE event_outbox ADD COLUMN {name} {decl}")
         db.execute("CREATE INDEX IF NOT EXISTS ix_event_outbox_due ON event_outbox(state,next_attempt_at)")
@@ -934,7 +934,7 @@ class Inbox:
                 ORDER BY o.next_attempt_at,o.event_id,o.subscription_id LIMIT 1""", (now, now)).fetchone()
             if row is None:
                 return None
-            db.execute("""UPDATE event_outbox SET lease_token=?,lease_until=?,attempts=attempts+1,updated_at=?
+            db.execute("""UPDATE event_outbox SET lease_token=?,lease_until=?,admitted_at=NULL,attempts=attempts+1,updated_at=?
                 WHERE subscription_id=? AND event_id=?""", (token, now + lease_s, now, row["subscription_id"], row["event_id"]))
             return {**dict(row), "lease_token": token, "lease_until": now + lease_s, "attempts": row["attempts"] + 1}
 
@@ -944,21 +944,68 @@ class Inbox:
                 WHERE subscription_id=? AND event_id=? AND state='pending' AND lease_token=? AND lease_until>?""",
                 (claim["subscription_id"], claim["event_id"], claim["lease_token"], now)).fetchone() is not None
 
+    @staticmethod
+    def _eligible_delivery_subscription(db, claim: dict[str, Any], now: float,
+                                        authorize: Callable[[dict[str, Any], float], bool]) -> dict[str, Any] | None:
+        row = db.execute("""SELECT s.* FROM subscriptions s JOIN watches w ON w.run_id=s.run_id
+            JOIN events e ON e.id=? AND e.run_id=s.run_id AND e.profile=s.profile AND e.origin='watcher'
+            WHERE s.id=? AND s.owner_key_id=? AND s.unsubscribed_at IS NULL AND s.expires_at>?
+              AND w.profile=s.profile AND w.key_id=s.owner_key_id AND e.kind IN
+              ('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')""",
+                         (claim["event_id"], claim["subscription_id"], claim["owner_key_id"], now)).fetchone()
+        sub = dict(row) if row is not None else None
+        return sub if sub is not None and authorize(sub, now) else None
+
+    def admit_delivery(self, claim: dict[str, Any], expected: dict[str, Any], *,
+                       authorize: Callable[[dict[str, Any], float], bool], clock: Callable[[], float]) -> str:
+        """Atomically admit precisely one attempt under the current lease and subscription generation.
+
+        The caller holds the KeyStore mutation guard. SQLite serializes with unsubscribe/refresh;
+        the committed admission is the linearization point. No locks span the network send.
+        """
+        with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = clock()
+            sub = self._eligible_delivery_subscription(db, claim, now, authorize)
+            if sub is None:
+                return "cancelled"
+            if sub != expected:
+                return "retry"  # refresh won; the previously signed bytes must not be sent
+            admitted = db.execute("""UPDATE event_outbox SET admitted_at=?,updated_at=? WHERE subscription_id=?
+                AND event_id=? AND state='pending' AND lease_token=? AND lease_until>? AND admitted_at IS NULL""",
+                                   (now, now, claim["subscription_id"], claim["event_id"], claim["lease_token"], now)).rowcount
+            return "admitted" if admitted == 1 else "stale"
+
     def finish_delivery(self, claim: dict[str, Any], *, now: float, outcome: str,
-                        response_code: int | None = None, retry_at: float | None = None) -> bool:
+                        response_code: int | None = None, retry_at: float | None = None,
+                        retry_authorize: Callable[[dict[str, Any], float], bool] | None = None,
+                        expected: dict[str, Any] | None = None,
+                        retry_clock: Callable[[], float] | None = None) -> bool:
         """Record a terminal receipt or schedule retry, exclusively under the leased token."""
         if outcome not in ("delivered", "failed", "cancelled", "retry"):
             raise ValueError("Invalid delivery outcome")
         with self._session() as db:
             db.execute("BEGIN IMMEDIATE")
+            if outcome == "retry" and retry_clock is not None:
+                # Time spent waiting for the SQLite writer must not extend authorization.
+                delay = retry_at - now if retry_at is not None else None
+                now = retry_clock()
+                if delay is not None:
+                    retry_at = now + delay
             row = db.execute("""SELECT attempts FROM event_outbox WHERE subscription_id=? AND event_id=?
                 AND state='pending' AND lease_token=? AND lease_until>?""", (claim["subscription_id"], claim["event_id"], claim["lease_token"], now)).fetchone()
             if row is None:
                 return False
+            if outcome == "retry" and retry_authorize is not None:
+                # The caller holds the KeyStore guard. Revocation/unsubscribe/refresh winning
+                # after admission but before retry scheduling closes this attempt rather than requeueing it.
+                fresh = self._eligible_delivery_subscription(db, claim, now, retry_authorize)
+                if fresh is None or (expected is not None and fresh != expected):
+                    outcome = "cancelled"
             if outcome == "retry":
                 if retry_at is None or retry_at <= now:
                     raise ValueError("Retry time must be in the future")
-                db.execute("""UPDATE event_outbox SET next_attempt_at=?,updated_at=?,lease_token=NULL,lease_until=NULL
+                db.execute("""UPDATE event_outbox SET next_attempt_at=?,updated_at=?,admitted_at=NULL,lease_token=NULL,lease_until=NULL
                     WHERE subscription_id=? AND event_id=?""", (retry_at, now, claim["subscription_id"], claim["event_id"]))
             else:
                 db.execute("""INSERT OR IGNORE INTO delivery_receipts

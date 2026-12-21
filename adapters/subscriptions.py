@@ -16,8 +16,8 @@ def owner_fingerprint(key_hash: str) -> str:
     return hashlib.sha256(_DOMAIN + key_hash.encode("ascii")).hexdigest()
 
 
-def revalidate_subscription(subscription: dict[str, Any], keys: KeyStore, inbox, *, now: float | None = None):
-    """Return current record iff exact key generation, scopes, profile and watched run match."""
+def revalidate_key(subscription: dict[str, Any], keys: KeyStore, *, now: float | None = None):
+    """Return the exact still-eligible key generation; caller checks the ledger separately."""
     now = time.time() if now is None else now
     key_id = subscription.get("owner_key_id")
     if not isinstance(key_id, str) or not key_id:
@@ -37,6 +37,18 @@ def revalidate_subscription(subscription: dict[str, Any], keys: KeyStore, inbox,
             ("inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets) or
             any(name in record.scopes.deny_tools for name in ("inbox_poll", "events/list", "events/subscribe"))):
         return None
+    if subscription.get("expires_at", 0) <= now or subscription.get("unsubscribed_at"):
+        return None
+    return record
+
+
+def revalidate_subscription(subscription: dict[str, Any], keys: KeyStore, inbox, *, now: float | None = None):
+    """Return current record iff exact key generation, scopes, profile and watched run match."""
+    now = time.time() if now is None else now
+    record = revalidate_key(subscription, keys, now=now)
+    if record is None:
+        return None
+    key_id, profile, run_id = record.id, subscription["profile"], subscription["run_id"]
     watch = inbox.get_watch(run_id)
     if (not watch or watch.get("run_id") != run_id or watch.get("profile") != profile or
             watch.get("key_id") != key_id or

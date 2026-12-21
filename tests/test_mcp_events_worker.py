@@ -159,3 +159,63 @@ def test_expiry_settles_and_enqueues_once_across_connections(tmp_path):
     assert DeliveryWorker(other, keys, post=post, clock=lambda: expired_at).tick()
     assert sent[0]["data"] == {"run_id": "run_expired", "profile": "default", "status": "lost"}
     assert receipt(box)["outcome"] == "delivered"
+
+
+def _mutate_delivery_auth(reason, box, keys, key):
+    if reason == "unsubscribe":
+        assert box.unsubscribe("sub_test", owner_key_id=key.id)
+    elif reason == "revoke":
+        keys.revoke(key.id)
+    elif reason == "rotate":
+        keys.rotate(key.id)
+    elif reason == "scope":
+        keys.update_scopes(key.id, Scopes(toolsets=["status"]))
+
+
+@pytest.mark.parametrize("reason", ["unsubscribe", "revoke", "rotate", "scope"])
+def test_revocation_wins_before_durable_admission(tmp_path, monkeypatch, reason):
+    from hermcp.adapters import mcp_events
+
+    box, keys, key, now = setup_delivery(tmp_path)
+    peer_box, peer_keys = Inbox(box.path), KeyStore(keys.path)
+    original = mcp_events.signed_delivery
+
+    def sign_then_revoke(*args, **kwargs):
+        value = original(*args, **kwargs)
+        # Separate SQLite connection and KeyStore: authorization changed after the initial
+        # validation/preparation, before admission. No bytes may be sent on the old generation.
+        _mutate_delivery_auth(reason, peer_box, peer_keys, key)
+        return value
+
+    monkeypatch.setattr(mcp_events, "signed_delivery", sign_then_revoke)
+
+    def post(*args, **kwargs):
+        pytest.fail("Revocation won before admission")
+
+    assert DeliveryWorker(box, keys, post=post, clock=lambda: now[0]).tick()
+    assert receipt(peer_box)["outcome"] == "cancelled"
+    with peer_box._session() as db:
+        assert db.execute("SELECT admitted_at FROM event_outbox").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("reason", ["unsubscribe", "revoke", "rotate", "scope"])
+@pytest.mark.parametrize("status", [204, 503])
+def test_admission_wins_but_revocation_prevents_retry(tmp_path, reason, status):
+    box, keys, key, now = setup_delivery(tmp_path)
+    peer_box, peer_keys = Inbox(box.path), KeyStore(keys.path)
+    sent = []
+
+    def post(*args, **kwargs):
+        # The admission has committed before post() starts. Mutating through an independent
+        # KeyStore/Inbox here also proves neither lock is held during the network send.
+        with peer_box._session() as db:
+            assert db.execute("SELECT admitted_at FROM event_outbox").fetchone()[0] == now[0]
+        _mutate_delivery_auth(reason, peer_box, peer_keys, key)
+        sent.append(True)
+        return status, b""
+
+    work = DeliveryWorker(box, keys, post=post, clock=lambda: now[0])
+    assert work.tick() and sent == [True]
+    assert receipt(peer_box)["outcome"] == ("delivered" if status == 204 else "cancelled")
+    now[0] += 500
+    assert not work.tick() and sent == [True]

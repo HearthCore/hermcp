@@ -110,6 +110,16 @@ class KeyStore:
             finally:
                 os.close(fd)                       # closing the descriptor releases the flock
 
+    @contextlib.contextmanager
+    def delivery_admission_guard(self):
+        """Share the durable key mutation lock for one short delivery admission/renewal.
+
+        Lock order is KeyStore then Inbox SQLite. Never hold it across network I/O.
+        A revoke, rotate or scope change either finishes first or follows a committed admission.
+        """
+        with self._write_lock():
+            yield
+
     def _load(self, force: bool = False) -> None:
         with self._lock:
             try:
