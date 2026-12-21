@@ -28,6 +28,11 @@ class SelectorDefinition:
     authorize_subscribe: Callable[..., bool]  # (inbox, key, keys, event_types, now)
     authorize_delivery: Callable[..., bool]  # (inbox, key, keys, event_name, payload, now)
     events: dict[str, EventDefinition]
+    # Optional: (event_name) -> whether this kind may be used to subscribe that event type. A slice
+    # registers a variant kind whose extra key only means something for some of its events (the
+    # Kanban status filter is refused for a comment subscription); the catalog advertises the kind
+    # only for the event types it accepts. Absent means "every event of this kind".
+    accepts_event: Callable[[str], bool] | None = None
 
 
 # Built-in extensions only; populate at module load, never from RPC data.
@@ -114,7 +119,12 @@ def catalog() -> dict:
             if name == RUN_SETTLED:
                 continue
             entry = typed.setdefault(name, {**event.schema, "name": name, "delivery": ["webhook"], "selectorKinds": []})
-            entry["selectorKinds"].append(kind)
+            # A variant kind is advertised only for the event types it actually accepts.
+            accepts = getattr(selector, "accepts_event", None)
+            if accepts is not None and not accepts(name):
+                continue
+            if kind not in entry["selectorKinds"]:
+                entry["selectorKinds"].append(kind)
     return {"events": events + list(typed.values())}
 
 
