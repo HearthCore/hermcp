@@ -86,6 +86,14 @@ def register(ctx) -> None:
     except Exception:  # noqa: BLE001 - a plugin must never break the agent
         import logging
         logging.getLogger("hermcp").exception("approval inbox hooks not registered")
+    # Kanban events: observer on the kernel's native task-updated boundary. The slice owns the
+    # producer; this call site is shared, so a slice never edits shared code for its wiring.
+    try:
+        from . import kanban_events_hook
+        kanban_events_hook.register_hooks(ctx)
+    except Exception:  # noqa: BLE001 - a plugin must never break the agent
+        import logging
+        logging.getLogger("hermcp").exception("kanban event hook not registered")
     # `pre_gateway_dispatch` fires only inside a gateway process, so the CLI never opens the socket.
     # The first inbound message starts the bridge (idempotent, fail-open: returns None = "allow").
     try:

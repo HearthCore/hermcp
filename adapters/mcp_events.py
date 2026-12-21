@@ -59,6 +59,13 @@ def _identifier(value: str) -> str:
 
 
 def validated_selector(kind, keys, event_types) -> SelectorDefinition:
+    """The registered definition for an exact selector, or ValueError.
+
+    The required keys must be present exactly; a kind may additionally accept its own optional
+    filter keys (the contract's "status variant in the same slot"). ``definition.keys`` stays the
+    required set, the slice's ``validate_selector`` decides which extra keys are legal and whether
+    their values are valid, and any other key is rejected here.
+    """
     definition = SELECTORS.get(kind) if isinstance(kind, str) and kind != "run" else None
     if (definition is None or not isinstance(keys, dict) or not definition.keys <= keys.keys()
             or not all(isinstance(v, str) and 0 < len(v) <= 256 and "*" not in v for v in keys.values())

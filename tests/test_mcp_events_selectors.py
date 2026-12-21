@@ -126,8 +126,14 @@ def test_rpc_requires_exact_selector_and_explicit_types(tmp_path, monkeypatch):
         checks.append((record.id, keys, types))
         return allowed
 
+    # ``item`` is the required key; ``variant`` is this kind's one optional filter key, which only
+    # the kind's own validator accepts (exactly one exact value, no wildcard). Any other key is not
+    # the kind's business and must stay rejected by the shared layer.
     monkeypatch.setitem(mcp_events.SELECTORS, "item", mcp_events.SelectorDefinition(
-        frozenset({"item"}), lambda keys: keys["item"].startswith("item_"), authorize, lambda *_: False,
+        frozenset({"item"}),
+        lambda keys: (keys["item"].startswith("item_") and keys.get("variant", "v1") in ("v1", "v2")
+                      and set(keys) <= {"item", "variant"}),
+        authorize, lambda *_: False,
         {name: mcp_events.EventDefinition({}, lambda _: False) for name in (NAME, OTHER)},
     ))
 
@@ -143,7 +149,12 @@ def test_rpc_requires_exact_selector_and_explicit_types(tmp_path, monkeypatch):
     assert catalog[NAME]["selectorKinds"] == ["item"]
     for overrides in ({"eventTypes": []}, {"eventTypes": [mcp_events.RUN_SETTLED]},
                       {"selector": {"kind": "item", "keys": {"item": "item_*"}}},
+                      # A key the kind does not declare stays rejected, with or without the variant.
                       {"selector": {"kind": "item", "keys": {"item": "item_a", "extra": "x"}}},
+                      {"selector": {"kind": "item", "keys": {"item": "item_a", "extra": "x", "variant": "v1"}}},
+                      # The optional key's value is the kind's business: a wildcard or unknown value fails.
+                      {"selector": {"kind": "item", "keys": {"item": "item_a", "variant": "v*"}}},
+                      {"selector": {"kind": "item", "keys": {"item": "item_a", "variant": "v3"}}},
                       {"selector": {"kind": "unknown", "keys": {"item": "item_a"}}}):
         with pytest.raises(ValueError):
             service.subscribe(principal, {**params, **overrides})
@@ -151,6 +162,15 @@ def test_rpc_requires_exact_selector_and_explicit_types(tmp_path, monkeypatch):
     sub_id = service.subscribe(principal, params)["id"]
     assert checks == [(key.id, {"item": "item_a"}, tuple(sorted([NAME, OTHER])))] * 2
     assert service.subscribe(principal, {**params, "eventTypes": [NAME, OTHER]})["id"] == sub_id
+    # The kind's optional filter key is a selector variant, not a second subscription: it reaches
+    # the kind's own validator and is stored as its own exact key set.
+    variant = {"selector": {"kind": "item", "keys": {"item": "item_a", "variant": "v2"}}, "eventTypes": [NAME],
+               "delivery": params["delivery"]}
+    variant_id = service.subscribe(principal, variant)["id"]
+    assert variant_id != sub_id
+    assert checks[-2:] == [(key.id, {"item": "item_a", "variant": "v2"}, (NAME,))] * 2
+    assert json.loads(box.get_subscription(variant_id, owner_key_id=key.id)["selector_keys"]) == {
+        "item": "item_a", "variant": "v2"}
     allowed = False
     with pytest.raises(PermissionError):
         service.subscribe(principal, params)

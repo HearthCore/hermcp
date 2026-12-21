@@ -43,6 +43,16 @@ Each slice owns its new producer, registrations and tests. The only allowed edit
 
 The integration owner owns this document and all other shared code, persistence/migration, and shared tests. Rebase slice branches on the updated `bot/hermcp-events-integration`; slice PRs target that branch and list their exact shared changes. Merge order is **session (#130) → approval (#131) → Kanban (#132)**. No merge to main or deploy.
 
+### Integration-owner call site (Kanban)
+
+The native boundary already exists: `hermes_cli/kanban_db.py:notify_task_updated` fires `on_kanban_task_updated` after every non-lifecycle task mutation commits, in whichever process committed it (gateway, dashboard, or a worker's `hermes kanban` call). It is a plugin observer hook, so no in-repo call site is needed and the kernel is not ours to edit.
+
+The integration owner therefore owns `kanban_events_hook.py`: one observer registration for that hook, handing each committed mutation to the slice's producer. The payload carries field names only, so the call site reads the card's current status and newest `task_events` row from the board database (read-only, bounded). The slice owns everything the producer does with that call: filing, identity, payload and authorization.
+
+### Optional filter keys (shared selector rule)
+
+`validated_selector` requires a kind's declared `keys` to be present exactly and lets the kind's own `validate_selector` decide which additional keys are legal and whether their values are valid. A slice that declares an optional filter key must therefore also reject any key it does not declare, or the shared layer will pass it through. The delivery worker matches an event filed under exactly the subscription's key set: a filtered subscription receives only its own variant, a plain subscription keeps exact equality. A producer that wants a filtered subscription to receive an event must file that event under the filtered variant as well as the plain one.
+
 ## Compatibility and acceptance boundary
 
 Preserve all #125 authorization, key-generation/revocation, expiry, retry/admission, signature, SSRF/pinned-transport and privacy invariants. `hermes.run.settled` is unchanged. For all three slices, verify exact selector/filter rejection, nonmatching-event exclusion, delivery-time authorization/revocation, unsubscribe/expiry, stable retry identity, no duplicate emission and absence of forbidden text. Session tests cover automatic Kanban-return turns. Approval events are notifications only and never approve/execute. Kanban tests cover only exact card transitions/comments, with no board-wide stream. Full acceptance, independent QA and any live-client smoke test remain per issues #130–#132 and their downstream review; this document is not evidence that slices or live behavior exist.
