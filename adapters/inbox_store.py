@@ -230,6 +230,11 @@ class Inbox:
                        "callback_url,signing_secret,expires_at,created_at,updated_at,unsubscribed_at "
                        "FROM subscriptions_cascade_legacy")
             db.execute("DROP TABLE subscriptions_cascade_legacy")
+        # A regular refresh preserves authorization generation; ending or replacing
+        # a subscription invalidates every pending attempt from its old generation.
+        if "revocation_generation" not in {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}:
+            db.execute("ALTER TABLE subscriptions ADD COLUMN revocation_generation INTEGER NOT NULL DEFAULT 0")
+            db.execute("UPDATE subscriptions SET revocation_generation=1 WHERE unsubscribed_at IS NOT NULL")
         db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_expiry ON subscriptions(expires_at)")
         db.execute("""CREATE TABLE IF NOT EXISTS event_outbox (
             subscription_id TEXT NOT NULL, event_id INTEGER NOT NULL,
@@ -255,7 +260,8 @@ class Inbox:
             delivered_at REAL NOT NULL, response_code INTEGER,
             PRIMARY KEY(subscription_id,event_id))""")
         outbox_cols = {r[1] for r in db.execute("PRAGMA table_info(event_outbox)")}
-        for name, decl in (("lease_token", "TEXT"), ("lease_until", "REAL"), ("admitted_at", "REAL")):
+        for name, decl in (("lease_token", "TEXT"), ("lease_until", "REAL"), ("admitted_at", "REAL"),
+                           ("revocation_generation", "INTEGER NOT NULL DEFAULT 0")):
             if name not in outbox_cols:
                 db.execute(f"ALTER TABLE event_outbox ADD COLUMN {name} {decl}")
         db.execute("CREATE INDEX IF NOT EXISTS ix_event_outbox_due ON event_outbox(state,next_attempt_at)")
@@ -888,6 +894,10 @@ class Inbox:
             db.execute("""INSERT INTO subscriptions
                 (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at,unsubscribed_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(run_id,owner_key_id) DO UPDATE SET
+                revocation_generation=subscriptions.revocation_generation + CASE
+                    WHEN subscriptions.unsubscribed_at IS NULL AND
+                        (subscriptions.key_fingerprint<>excluded.key_fingerprint OR subscriptions.expires_at<=excluded.updated_at)
+                    THEN 1 ELSE 0 END,
                 id=excluded.id,key_fingerprint=excluded.key_fingerprint,callback_url=excluded.callback_url,
                 signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,updated_at=excluded.updated_at,
                 unsubscribed_at=NULL""",
@@ -908,13 +918,11 @@ class Inbox:
 
     def unsubscribe(self, subscription_id: str, *, owner_key_id: str) -> bool:
         with self._session() as db:
-            row = db.execute("SELECT id FROM subscriptions WHERE id=? AND owner_key_id=? AND unsubscribed_at IS NULL",
-                             (subscription_id, owner_key_id)).fetchone()
-            if row is None:
-                return False
-            db.execute("UPDATE subscriptions SET unsubscribed_at=? WHERE id=? AND owner_key_id=?",
-                       (time.time(), subscription_id, owner_key_id))
-            return True
+            changed = db.execute("""UPDATE subscriptions SET unsubscribed_at=?,
+                revocation_generation=revocation_generation+1
+                WHERE id=? AND owner_key_id=? AND unsubscribed_at IS NULL""",
+                (time.time(), subscription_id, owner_key_id)).rowcount
+            return changed == 1
 
     # -- durable callback delivery ------------------------------------------------------
     def claim_delivery(self, *, now: float, lease_s: float = 120.0) -> dict[str, Any] | None:
@@ -949,10 +957,12 @@ class Inbox:
                                         authorize: Callable[[dict[str, Any], float], bool]) -> dict[str, Any] | None:
         row = db.execute("""SELECT s.* FROM subscriptions s JOIN watches w ON w.run_id=s.run_id
             JOIN events e ON e.id=? AND e.run_id=s.run_id AND e.profile=s.profile AND e.origin='watcher'
-            WHERE s.id=? AND s.owner_key_id=? AND s.unsubscribed_at IS NULL AND s.expires_at>?
+            WHERE s.id=? AND s.owner_key_id=? AND s.revocation_generation=?
+              AND s.unsubscribed_at IS NULL AND s.expires_at>?
               AND w.profile=s.profile AND w.key_id=s.owner_key_id AND e.kind IN
               ('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')""",
-                         (claim["event_id"], claim["subscription_id"], claim["owner_key_id"], now)).fetchone()
+                         (claim["event_id"], claim["subscription_id"], claim["owner_key_id"],
+                          claim["revocation_generation"], now)).fetchone()
         sub = dict(row) if row is not None else None
         return sub if sub is not None and authorize(sub, now) else None
 
@@ -967,7 +977,7 @@ class Inbox:
             db.execute("BEGIN IMMEDIATE")
             now = clock()
             sub = self._eligible_delivery_subscription(db, claim, now, authorize)
-            if sub is None:
+            if sub is None or not self._same_delivery_generation(sub, expected):
                 return "cancelled"
             if sub != expected:
                 return "retry"  # refresh won; the previously signed bytes must not be sent
@@ -975,6 +985,12 @@ class Inbox:
                 AND event_id=? AND state='pending' AND lease_token=? AND lease_until>? AND admitted_at IS NULL""",
                                    (now, now, claim["subscription_id"], claim["event_id"], claim["lease_token"], now)).rowcount
             return "admitted" if admitted == 1 else "stale"
+
+    @staticmethod
+    def _same_delivery_generation(current: dict[str, Any], expected: dict[str, Any]) -> bool:
+        """Metadata may refresh, but never let a cancelled/replaced authorization resume."""
+        fields = ("id", "run_id", "profile", "owner_key_id", "key_fingerprint", "revocation_generation")
+        return all(current[field] == expected[field] for field in fields)
 
     def finish_delivery(self, claim: dict[str, Any], *, now: float, outcome: str,
                         response_code: int | None = None, retry_at: float | None = None,
@@ -997,10 +1013,11 @@ class Inbox:
             if row is None:
                 return False
             if outcome == "retry" and retry_authorize is not None:
-                # The caller holds the KeyStore guard. Revocation/unsubscribe/refresh winning
-                # after admission but before retry scheduling closes this attempt rather than requeueing it.
+                # The caller holds the KeyStore guard. A still-authorized same-generation refresh
+                # may retry, but the next claim must read and sign fresh metadata. Revocation,
+                # replacement, unsubscribe/re-subscribe and expiration invalidate the old generation.
                 fresh = self._eligible_delivery_subscription(db, claim, now, retry_authorize)
-                if fresh is None or (expected is not None and fresh != expected):
+                if fresh is None or (expected is not None and not self._same_delivery_generation(fresh, expected)):
                     outcome = "cancelled"
             if outcome == "retry":
                 if retry_at is None or retry_at <= now:
@@ -1099,15 +1116,15 @@ class Inbox:
                               "status": {"run_finished": "completed", "run_failed": "failed",
                                         "run_cancelled": "cancelled", "run_lost": "lost",
                                         "run_interrupted": "interrupted"}[event["kind"]]}, separators=(",", ":"))
-        rows = db.execute("""SELECT s.id FROM subscriptions AS s
+        rows = db.execute("""SELECT s.id,s.revocation_generation FROM subscriptions AS s
             JOIN watches AS w ON w.run_id=s.run_id
             WHERE s.run_id=? AND s.profile=? AND s.expires_at>? AND s.unsubscribed_at IS NULL
               AND w.profile=s.profile AND w.key_id=s.owner_key_id""",
                           (run_id, event["profile"], now)).fetchall()
         for r in rows:
             db.execute("INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,state,attempts,"
-                       "next_attempt_at,created_at,updated_at) VALUES(?,?,?,'pending',0,?,?,?)",
-                       (r["id"], event["id"], payload, now, now, now))
+                       "next_attempt_at,created_at,updated_at,revocation_generation) VALUES(?,?,?,'pending',0,?,?,?,?)",
+                       (r["id"], event["id"], payload, now, now, now, r["revocation_generation"]))
         return len(rows)
 
     def set_activity(self, run_id: str, activity: str, at: float | None) -> None:

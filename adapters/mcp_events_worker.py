@@ -32,7 +32,8 @@ class DeliveryWorker:
             self.inbox.finish_delivery(claim, now=now, outcome="failed")
             return True
         sub = self.inbox.get_subscription(claim["subscription_id"], owner_key_id=claim["owner_key_id"], now=now)
-        if sub is None or not revalidate_subscription(sub, self.keystore, self.inbox, now=now):
+        if (sub is None or sub["revocation_generation"] != claim["revocation_generation"]
+                or not revalidate_subscription(sub, self.keystore, self.inbox, now=now)):
             self.inbox.finish_delivery(claim, now=now, outcome="cancelled")
             return True
         try:
@@ -55,7 +56,7 @@ class DeliveryWorker:
             if admission == "retry":
                 now = self.clock()
                 self.inbox.finish_delivery(claim, now=now, outcome="retry", retry_at=now + 5,
-                                           retry_authorize=authorize, retry_clock=self.clock)
+                                           retry_authorize=authorize, expected=sub, retry_clock=self.clock)
             elif admission == "cancelled":
                 self.inbox.finish_delivery(claim, now=self.clock(), outcome="cancelled")
         if admission != "admitted":

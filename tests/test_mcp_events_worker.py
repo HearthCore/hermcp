@@ -219,3 +219,99 @@ def test_admission_wins_but_revocation_prevents_retry(tmp_path, reason, status):
     assert receipt(peer_box)["outcome"] == ("delivered" if status == 204 else "cancelled")
     now[0] += 500
     assert not work.tick() and sent == [True]
+
+
+def _refresh_delivery(box, key, now, secret=SECRET):
+    assert bind_subscription(box, key, run_id="run_test", profile="default",
+                             callback_url="https://callback.invalid/hook", signing_secret=secret,
+                             subscription_id="sub_test", now=now, expires_at=now + 1200)
+
+
+def test_refresh_during_admitted_failure_retries_with_fresh_signature(tmp_path):
+    box, keys, key, now = setup_delivery(tmp_path)
+    peer = Inbox(box.path)
+    new_key = b"synthetic-refreshed-webhook-secret"
+    new_secret = "whsec_" + base64.b64encode(new_key).decode()
+    original = box.get_subscription("sub_test", owner_key_id=key.id, now=now[0])
+    sent = []
+
+    def post(url, body, headers, **options):
+        sent.append((body, headers))
+        if len(sent) == 1:
+            # Separate connection; this proves no ledger lock spans HTTP.
+            _refresh_delivery(peer, key, now[0], new_secret)
+            refreshed = peer.get_subscription("sub_test", owner_key_id=key.id, now=now[0])
+            assert refreshed["revocation_generation"] == original["revocation_generation"]
+            assert refreshed["signing_secret"] == new_secret
+            return 503, b""
+        return 204, b""
+
+    work = DeliveryWorker(box, keys, post=post, clock=lambda: now[0])
+    assert work.tick()
+    with peer._session() as db:
+        assert db.execute("SELECT COUNT(*) FROM delivery_receipts").fetchone()[0] == 0
+        assert tuple(db.execute("SELECT state,attempts FROM event_outbox").fetchone()) == ("pending", 1)
+    assert not work.tick()
+    now[0] += 6
+    reopened = Inbox(box.path)
+    assert DeliveryWorker(reopened, keys, post=post, clock=lambda: now[0]).tick()
+    assert receipt(reopened)["outcome"] == "delivered"
+    assert receipt(reopened)["attempts"] == 2
+    assert sent[0][0] == sent[1][0]
+    assert sent[0][1]["webhook-id"] == sent[1][1]["webhook-id"]
+    for (body, headers), signing_key in zip(sent, (base64.b64decode(SECRET[6:]), new_key)):
+        data = b".".join((headers["webhook-id"].encode(), headers["webhook-timestamp"].encode(), body))
+        assert headers["webhook-signature"] == "v1," + base64.b64encode(
+            hmac.digest(signing_key, data, hashlib.sha256)).decode()
+
+
+@pytest.mark.parametrize("timing", ["during_post", "after_retry"])
+@pytest.mark.parametrize("replacement", ["unsubscribe", "rotate"])
+def test_replacement_generation_cannot_resume_old_delivery(tmp_path, timing, replacement):
+    box, keys, key, now = setup_delivery(tmp_path)
+    peer_box, peer_keys = Inbox(box.path), KeyStore(keys.path)
+    original = box.get_subscription("sub_test", owner_key_id=key.id, now=now[0])
+    sent = []
+
+    def replace_subscription():
+        if replacement == "unsubscribe":
+            assert peer_box.unsubscribe("sub_test", owner_key_id=key.id)
+        else:
+            peer_keys.rotate(key.id)
+        _refresh_delivery(peer_box, peer_keys.get(key.id), now[0])
+        replaced = peer_box.get_subscription("sub_test", owner_key_id=key.id, now=now[0])
+        assert replaced["revocation_generation"] > original["revocation_generation"]
+
+    def post(*args, **kwargs):
+        sent.append(True)
+        if timing == "during_post":
+            replace_subscription()
+        return 503, b""
+
+    work = DeliveryWorker(box, keys, post=post, clock=lambda: now[0])
+    assert work.tick() and sent == [True]
+    if timing == "after_retry":
+        replace_subscription()
+    now[0] += 6
+    reopened = Inbox(box.path)
+    later = DeliveryWorker(reopened, keys, post=post, clock=lambda: now[0])
+    assert later.tick() == (timing == "after_retry")
+    assert receipt(reopened)["outcome"] == "cancelled"
+    assert not later.tick()
+    assert sent == [True]
+
+
+def test_continuous_refresh_does_not_reset_retry_budget(tmp_path):
+    box, keys, key, now = setup_delivery(tmp_path)
+
+    def post(*args, **kwargs):
+        _refresh_delivery(box, key, now[0])
+        return 503, b""
+
+    work = DeliveryWorker(box, keys, post=post, clock=lambda: now[0])
+    for _ in range(MAX_ATTEMPTS):
+        assert work.tick()
+        now[0] += 301
+    assert receipt(box)["outcome"] == "failed"
+    assert receipt(box)["attempts"] == MAX_ATTEMPTS
+    assert not work.tick()
