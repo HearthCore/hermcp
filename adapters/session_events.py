@@ -21,7 +21,7 @@ import logging
 import re
 import sys
 import time
-from typing import Any, Callable
+from typing import Any
 
 from .inbox_store import clean_text, get_inbox
 
@@ -267,4 +267,4 @@ def register_hooks(ctx) -> bool:
 
 
 __all__ = ["SESSION_TURN_SETTLED", "TURN_STATUS", "emit_settled_turn", "handle_post_llm_call",
-           "register", "register_hooks", "validate_payload", "validate_session_selector"]
+           "register_hooks", "registrations", "validate_payload", "validate_session_selector"]

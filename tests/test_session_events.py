@@ -5,7 +5,6 @@ that turn created, and the automatic follow-up turn the card's return wakes -- t
 get a SECOND event, carrying the follow-up turn's own id, not a repeat of the first.
 """
 import json
-import time
 
 import pytest
 
@@ -13,7 +12,6 @@ from hermcp.adapters import mcp_events, session_events
 from hermcp.adapters.inbox_store import Inbox
 from hermcp.adapters.mcp_events_service import EventsService
 from hermcp.adapters.mcp_events_worker import DeliveryWorker
-from hermcp.adapters.subscriptions import owner_fingerprint
 from hermcp.keys import KeyStore
 from hermcp.registry import Principal
 from hermcp.scopes import Scopes
