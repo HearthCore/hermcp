@@ -48,21 +48,6 @@ COMMENT_KIND = "commented"
 BATCH = 200
 # A row that keeps failing is retried this many times before the cursor steps over it.
 MAX_ATTEMPTS = 5
-# The status a kernel row lands the card in, when the row itself does not name it.
-_KIND_STATUS: dict[str, str] = {
-    "promoted": "ready",
-    "promoted_manual": "ready",
-    "completed": "done",
-    "review_requested": "review",
-    "review_reopened": "ready",
-    "changes_requested": "ready",
-    "blocked": "blocked",
-    "scheduled": "scheduled",
-    "archived": "archived",
-    "created": "triage",
-}
-# Payload fields that name the status a row lands in, in priority order.
-_PAYLOAD_STATUS = ("status", "retry_status", "resume_status", "to_status")
 # Payload fields that name the status the card had before the row.
 _PAYLOAD_PRIOR = ("from_status", "previous_status")
 # Ledger table for the per-board cursor: one row per board, nothing else.
@@ -96,40 +81,46 @@ def _first_str(data: dict[str, Any], fields) -> str | None:
     return None
 
 
+def _slice():
+    """The slice module (``adapters.kanban_events``): the owner of every status fact here.
+
+    Resolved through the package the adapter itself lives in, so it works however the plugin is
+    mounted (``hermcp`` or ``hermes_plugins.<slug>``). It is imported, never probed: a slice that
+    cannot be imported is a broken install, and swallowing that would silently empty the catalog and
+    let a stale second copy of the status rules drift back in (which is exactly how every claim and
+    create once went missing). ``ingest`` is only reached through ``_producer()``, which already
+    returns ``None`` when the slice is absent, so this import never runs without the slice.
+    """
+    from .adapters import kanban_events as slice_
+
+    return slice_
+
+
 def _landed_status(row: sqlite3.Row) -> str | None:
     """The status kernel row ``row`` landed the card in, or None when the row did not move it.
 
     A row that names its own landing (``status``/``retry_status``/``resume_status``) or whose kind
-    implies one (``completed`` -> ``done``, ``promoted`` -> ``ready``, …) is authoritative. A row
-    that names nothing (``claimed``, ``heartbeat``, ``commented``, …) did not move the card: it
-    reports no landing, never the card's current column, which may be several transitions ahead.
+    implies one (``completed`` -> ``done``, ``claimed`` -> ``running``, …) is authoritative. A row
+    that names nothing (``heartbeat``, ``commented``, …) did not move the card: it reports no
+    landing, never the card's current column, which may be several transitions ahead.
+
+    The slice owns that table; this adapter keeps no copy of it.
     """
     data = _payload(row["payload"]) or {}
-    return _KIND_STATUS.get(row["kind"]) or _first_str(data, _PAYLOAD_STATUS)
+    return _slice()._status_of(row["kind"], data)
 
 
 def _prior_before(con: sqlite3.Connection, row: sqlite3.Row) -> str | None:
     """The status the card held immediately before row ``row``, from the card's own history.
 
-    The newest earlier row that moved the card is authoritative; a row that did not move it (claim,
-    heartbeat, comment) is transparent — its own ``from_status``/``previous_status`` when it names
-    one, else the answer for the row before it.
+    The slice replays the card's earlier rows oldest→newest and keeps the last landing each one made
+    (``adapters.kanban_events._previous_status``): a row that did not move the card (claim, heartbeat,
+    comment) is transparent there, and the card's own ``created`` row is the first row rather than a
+    transition out of nothing. This adapter must not keep a second, divergent copy of that rule — a
+    stale table here is exactly what made every claim report the create's landing.
     """
-    try:
-        earlier = con.execute(
-            "SELECT id, task_id, kind, payload FROM task_events WHERE task_id=? AND id<? ORDER BY id DESC LIMIT 1",
-            (row["task_id"], row["id"]),
-        ).fetchone()
-    except sqlite3.Error:
-        return None
-    if earlier is None:
-        return None
-    moved = _landed_status(earlier)
-    if moved is not None:
-        return moved
-    data = _payload(earlier["payload"]) or {}
-    named = _first_str(data, _PAYLOAD_PRIOR)
-    return named if named is not None else _prior_before(con, earlier)
+    slice_ = _slice()
+    return slice_._previous_status(None, row["task_id"], None, row["id"], con=con)
 
 
 def _row_status(con: sqlite3.Connection, row: sqlite3.Row) -> tuple[str | None, str | None]:

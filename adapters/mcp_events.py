@@ -28,14 +28,28 @@ class SelectorDefinition:
     authorize_subscribe: Callable[..., bool]  # (inbox, key, keys, event_types, now)
     authorize_delivery: Callable[..., bool]  # (inbox, key, keys, event_name, payload, now)
     events: dict[str, EventDefinition]
+    # Optional: (event_name) -> whether this kind may be used to subscribe that event type. A slice
+    # registers a variant kind whose extra key only means something for some of its events (the
+    # Kanban status filter is refused for a comment subscription); the catalog advertises the kind
+    # only for the event types it accepts. Absent means "every event of this kind".
+    accepts_event: Callable[[str], bool] | None = None
 
 
 # Built-in extensions only; populate at module load, never from RPC data.
-SELECTORS: dict[str, SelectorDefinition] = {
-    # Session registration
-    # Approval registrations are installed at the end of this module (see below)
-    # Kanban registration
-}
+SELECTORS: dict[str, SelectorDefinition] = {}
+
+
+def _shared(name: str):
+    """The shared module as the slice sees it.
+
+    A slice imported during this module's own load resolves ``hermcp.adapters.mcp_events`` to the
+    partially initialised module object, which is not yet bound in ``sys.modules`` under that name;
+    handing over the live object keeps one ``SELECTORS`` table for both sides.
+    """
+    import sys
+
+    return sys.modules.get(name) or sys.modules[__name__]
+
 
 RUN_SETTLED = "hermes.run.settled"
 TERMINAL = ("completed", "failed", "cancelled", "interrupted", "lost")
@@ -62,6 +76,7 @@ def validated_selector(kind, keys, event_types) -> SelectorDefinition:
             or not all(isinstance(v, str) and 0 < len(v) <= 256 and "*" not in v for v in keys.values())
             or not isinstance(event_types, (list, tuple)) or not event_types
             or not all(isinstance(t, str) and t != RUN_SETTLED and t in definition.events for t in event_types)
+            # The slice's own validator decides the optional keys of its selector variant.
             or not definition.validate_selector(keys)):
         raise ValueError("unsupported selector or event types")
     return definition
@@ -104,7 +119,12 @@ def catalog() -> dict:
             if name == RUN_SETTLED:
                 continue
             entry = typed.setdefault(name, {**event.schema, "name": name, "delivery": ["webhook"], "selectorKinds": []})
-            entry["selectorKinds"].append(kind)
+            # A variant kind is advertised only for the event types it actually accepts.
+            accepts = getattr(selector, "accepts_event", None)
+            if accepts is not None and not accepts(name):
+                continue
+            if kind not in entry["selectorKinds"]:
+                entry["selectorKinds"].append(kind)
     return {"events": events + list(typed.values())}
 
 
@@ -167,3 +187,14 @@ SELECTORS.update(session_events.registrations())
 from . import approval_events  # noqa: E402 - deliberately last: it depends on everything above
 
 SELECTORS.update(approval_events.registrations())
+
+# Slice registrations, installed at the end so every shared name above exists. A slice that cannot
+# be imported raises here instead of silently disappearing from the catalog. A slice that is already
+# being imported (it imports this module first) is skipped: it installs its own entry when it
+# finishes, so the table is filled either way and no half-initialised module is read.
+import sys as _sys  # noqa: E402
+
+if "hermcp.adapters.kanban_events" not in _sys.modules:
+    from . import kanban_events as _kanban_events  # noqa: E402
+
+    _kanban_events._install_selector_kinds()
