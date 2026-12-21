@@ -52,8 +52,10 @@ Gateway trouble (unreachable, 5xx) only triggers exponential backoff (max 60 s).
 `pushed_by: hermcp:watcher` and `untrusted_fields` (`summary`, `action`, `rationale`). Duplicates are
 impossible (`dedupe_key = run_id:kind[:request_id]`, unique index); each run gets at most
 `HERMCP_INBOX_RUN_MAX_EVENTS=20` events (the last slot is reserved for the terminal one), each key at most
-`HERMCP_INBOX_WATCH_MAX_PER_KEY=50` active watches, and a watch that never saw a terminal state expires silently
-after `HERMCP_INBOX_WATCH_TTL_HOURS=24`. `HERMCP_INBOX_WATCHER=0` turns the watcher off. External `inbox_push`
+`HERMCP_INBOX_WATCH_MAX_PER_KEY=50` active watches, and a watch that never saw a terminal state expires after `HERMCP_INBOX_WATCH_TTL_HOURS=24`.
+Without an active MCP Events subscription this remains silent; with an active subscription the ledger
+atomically records and queues one `run_lost` signal (watch expired, not a verdict on the actual run).
+A callback is only admitted while the independent subscription and key are still valid. `HERMCP_INBOX_WATCHER=0` turns the watcher off. External `inbox_push`
 cannot set the watcher fields or the reserved kinds. Existing `inbox.db` files are migrated in place (additive,
 old rows stay valid, `origin` defaults to `push`).
 

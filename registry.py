@@ -39,6 +39,7 @@ class Principal:
     scopes: Scopes
     client: str = ""        # coarse label from request headers (client_id.derive_client); attribution only
     native_session: str = ""   # the client's own session id when a header carries one (client_profiles); usually empty
+    key_fingerprint: str = field(default="", repr=False)  # authenticated key generation, never a bearer
 
 
 @dataclass

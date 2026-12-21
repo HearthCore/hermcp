@@ -28,4 +28,13 @@ def create_app(settings: Settings | None = None) -> HermcpApp:
     except ModuleNotFoundError as exc:
         if exc.name != f"{__package__}.oauth":
             raise
-    return HermcpApp(s, keystore, reg, audit, extra_auth=extra_auth, extra_routes=extra_routes)
+    events_service = delivery_worker = None
+    if s.mcp_events and s.inbox_watcher:
+        from .adapters.inbox_store import get_inbox
+        from .adapters.mcp_events_service import EventsService
+        from .adapters.mcp_events_worker import DeliveryWorker
+        inbox = get_inbox(s)
+        events_service = EventsService(inbox, keystore)
+        delivery_worker = DeliveryWorker(inbox, keystore)
+    return HermcpApp(s, keystore, reg, audit, extra_auth=extra_auth, extra_routes=extra_routes,
+                     events_service=events_service, delivery_worker=delivery_worker)

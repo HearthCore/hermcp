@@ -414,7 +414,8 @@ class HermcpOAuthProvider:
         rec = self._key_ok(a["key_id"], a["key_fp"])
         if rec is None:
             return None
-        return Principal(rec.id, f"{rec.name} (oauth)", rec.scopes)
+        from .adapters.subscriptions import owner_fingerprint
+        return Principal(rec.id, f"{rec.name} (oauth)", rec.scopes, key_fingerprint=owner_fingerprint(rec.hash))
 
     def revoke_all(self) -> int:
         with self._lock:

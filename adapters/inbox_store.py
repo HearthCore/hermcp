@@ -13,13 +13,15 @@ from __future__ import annotations
 import collections
 import contextlib
 import hashlib
+import json
 import re
 import sqlite3
+import secrets
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from ..redact import redact_text
 from ..registry import ToolError
@@ -206,6 +208,65 @@ class Inbox:
             run_id TEXT PRIMARY KEY, profile TEXT NOT NULL, session_id TEXT, key_id TEXT NOT NULL,
             key_name TEXT NOT NULL, started_at REAL NOT NULL, expires_at REAL NOT NULL,
             done INTEGER NOT NULL DEFAULT 0, done_at REAL, last_status TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
+            id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
+            profile TEXT NOT NULL, owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL,
+            callback_url TEXT NOT NULL, signing_secret TEXT NOT NULL, expires_at REAL NOT NULL,
+            created_at REAL NOT NULL, updated_at REAL NOT NULL, unsubscribed_at REAL,
+            UNIQUE(run_id, owner_key_id))""")
+        sub_cols = {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}
+        if "unsubscribed_at" not in sub_cols:
+            db.execute("ALTER TABLE subscriptions ADD COLUMN unsubscribed_at REAL")
+        # Slice-1 databases had a cascading watch FK; rebuild in-place so cleanup cannot erase subscriptions.
+        if db.execute("PRAGMA foreign_key_list(subscriptions)").fetchall():
+            db.execute("ALTER TABLE subscriptions RENAME TO subscriptions_cascade_legacy")
+            db.execute("""CREATE TABLE subscriptions (
+                id TEXT PRIMARY KEY, run_id TEXT NOT NULL, profile TEXT NOT NULL,
+                owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL, callback_url TEXT NOT NULL,
+                signing_secret TEXT NOT NULL, expires_at REAL NOT NULL, created_at REAL NOT NULL,
+                updated_at REAL NOT NULL, unsubscribed_at REAL,
+                UNIQUE(run_id, owner_key_id))""")
+            db.execute("INSERT INTO subscriptions SELECT id,run_id,profile,owner_key_id,key_fingerprint,"
+                       "callback_url,signing_secret,expires_at,created_at,updated_at,unsubscribed_at "
+                       "FROM subscriptions_cascade_legacy")
+            db.execute("DROP TABLE subscriptions_cascade_legacy")
+        # A regular refresh preserves authorization generation; ending or replacing
+        # a subscription invalidates every pending attempt from its old generation.
+        if "revocation_generation" not in {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}:
+            db.execute("ALTER TABLE subscriptions ADD COLUMN revocation_generation INTEGER NOT NULL DEFAULT 0")
+        # Idempotent repair if a previous process stopped after ALTER but before backfill.
+        db.execute("UPDATE subscriptions SET revocation_generation=1 "
+                   "WHERE unsubscribed_at IS NOT NULL AND revocation_generation=0")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_expiry ON subscriptions(expires_at)")
+        db.execute("""CREATE TABLE IF NOT EXISTS event_outbox (
+            subscription_id TEXT NOT NULL, event_id INTEGER NOT NULL,
+            payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL,
+            created_at REAL NOT NULL, updated_at REAL NOT NULL,
+            PRIMARY KEY(subscription_id,event_id))""")
+        # Older experimental schemas used cascading foreign keys, which could erase pending work.
+        fk_rows = db.execute("PRAGMA foreign_key_list(event_outbox)").fetchall()
+        if fk_rows:
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("ALTER TABLE event_outbox RENAME TO event_outbox_cascade_legacy")
+            db.execute("""CREATE TABLE event_outbox (
+                subscription_id TEXT NOT NULL, event_id INTEGER NOT NULL, payload TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at REAL NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                PRIMARY KEY(subscription_id,event_id))""")
+            db.execute("INSERT OR IGNORE INTO event_outbox SELECT * FROM event_outbox_cascade_legacy")
+            db.execute("DROP TABLE event_outbox_cascade_legacy")
+        db.execute("""CREATE TABLE IF NOT EXISTS delivery_receipts (
+            subscription_id TEXT NOT NULL, event_id INTEGER NOT NULL,
+            outcome TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            delivered_at REAL NOT NULL, response_code INTEGER,
+            PRIMARY KEY(subscription_id,event_id))""")
+        outbox_cols = {r[1] for r in db.execute("PRAGMA table_info(event_outbox)")}
+        for name, decl in (("lease_token", "TEXT"), ("lease_until", "REAL"), ("admitted_at", "REAL"),
+                           ("revocation_generation", "INTEGER NOT NULL DEFAULT 0")):
+            if name not in outbox_cols:
+                db.execute(f"ALTER TABLE event_outbox ADD COLUMN {name} {decl}")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_event_outbox_due ON event_outbox(state,next_attempt_at)")
         have_w = {r[1] for r in db.execute("PRAGMA table_info(watches)")}
         for name, decl in WATCH_NEW_COLUMNS:           # live activity of a run: ONE value per run, never events
             if name not in have_w:
@@ -499,11 +560,14 @@ class Inbox:
     def _rotate(self, db: sqlite3.Connection) -> None:
         cutoff = (_now().timestamp() - self.retention_days * 86400)
         old = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        db.execute("DELETE FROM events WHERE ts < ?", (old,))      # read state is per consumer: age decides
+        # A terminal event is the durable source for a pending callback; never rotate it away.
+        pending_guard = "NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.event_id=events.id AND o.state='pending')"
+        db.execute(f"DELETE FROM events WHERE ts < ? AND {pending_guard}", (old,))  # noqa: S608
         over = db.execute("SELECT COUNT(*) FROM events").fetchone()[0] - self.max_events
-        if over > 0:   # events somebody has read first (oldest), then the rest (oldest) as the last resort
-            db.execute("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY (acked=1 OR EXISTS "
-                       "(SELECT 1 FROM reads r WHERE r.event_id=events.id)) DESC, id ASC LIMIT ?)", (over,))
+        if over > 0:   # preserve pending terminal payloads even when the soft size cap is exceeded
+            db.execute("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE " + pending_guard +
+                       " ORDER BY (acked=1 OR EXISTS (SELECT 1 FROM reads r WHERE r.event_id=events.id)) "
+                       "DESC, id ASC LIMIT ?)", (over,))
         db.execute("DELETE FROM reads WHERE event_id NOT IN (SELECT id FROM events)")
         db.execute("DELETE FROM consumers WHERE last_seen < ?", (old,))   # a consumer back after a long gap starts fresh
 
@@ -533,6 +597,15 @@ class Inbox:
         cap suppresses a non-terminal event."""
         ts = _now().strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if kind in TERMINAL_KINDS:
+                # A concurrent TTL settlement or earlier terminal observation already owns the event.
+                watch = db.execute("SELECT done,last_status FROM watches WHERE run_id=?", (run_id,)).fetchone()
+                if ((watch and watch["done"] and watch["last_status"] == "expired") or
+                        db.execute("SELECT 1 FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
+                                   "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')",
+                                   (run_id,)).fetchone()):
+                    return None
             n = db.execute("SELECT COUNT(*) FROM events WHERE run_id=? AND origin='watcher' "
                            "AND approval_key IS NULL", (run_id,)).fetchone()[0]
             # one slot of the per-run cap is reserved for the terminal event
@@ -548,9 +621,28 @@ class Inbox:
                      clean_text(rationale)[:MAX_RATIONALE] if rationale else None, "watcher", dedupe_key))
             except sqlite3.IntegrityError:
                 return None
+            if kind in TERMINAL_KINDS:
+                self._enqueue_watch_terminal(db, run_id, time.time())
             self._rotate(db)
             row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
         return self._row(row) if row else None
+
+    def enqueue_terminal_deliveries(self, event_id: int, *, now: float | None = None) -> int:
+        """Atomically fan out one persisted terminal event to eligible subscriptions."""
+        now = time.time() if now is None else now
+        with self._session() as db:
+            event = db.execute("SELECT id,run_id,profile,kind FROM events WHERE id=? AND origin='watcher' AND kind IN "
+                               "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')",
+                               (event_id,)).fetchone()
+            if event is None:
+                return 0
+            watch = db.execute("SELECT done,expires_at,profile FROM watches WHERE run_id=?", (event["run_id"],)).fetchone()
+            if watch is None or watch["profile"] != event["profile"]:
+                return 0
+            before = db.execute("SELECT COUNT(*) FROM event_outbox WHERE event_id=?", (event_id,)).fetchone()[0]
+            self._enqueue_watch_terminal(db, event["run_id"], now)
+            after = db.execute("SELECT COUNT(*) FROM event_outbox WHERE event_id=?", (event_id,)).fetchone()[0]
+            return after - before
 
     def push_hook(self, *, kind: str, summary: str, profile: str | None, session_key: str | None,
                   dedupe_key: str, action: str | None = None, rationale: str | None = None,
@@ -779,6 +871,182 @@ class Inbox:
                        (run_id, profile, session_id, key_id, key_name, now, now + self.watch_ttl_s,
                         client or None, client_session or None))
 
+    def upsert_subscription(self, *, subscription_id: str, run_id: str, profile: str, owner_key_id: str,
+                            key_fingerprint: str, callback_url: str, signing_secret: str,
+                            expires_at: float, now: float | None = None) -> str:
+        """Create or refresh one run subscription; secret is stored only in this private ledger."""
+        now = time.time() if now is None else now
+        if not all(isinstance(v, str) and v for v in
+                   (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret)):
+            raise ToolError("invalid_subscription", "subscription fields must be non-empty")
+        if len(callback_url) > 2048 or len(key_fingerprint) != 64 or not now < expires_at <= now + 30 * 86400:
+            raise ToolError("invalid_subscription", "subscription expiry or field size is invalid")
+        with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            watch = db.execute("SELECT profile,key_id,done,expires_at FROM watches WHERE run_id=?", (run_id,)).fetchone()
+            if watch is None or watch["profile"] != profile or watch["key_id"] != owner_key_id or watch["expires_at"] <= now:
+                raise ToolError("subscription_denied", "run is not an owned watch with valid retention")
+            if watch["done"] and not db.execute("SELECT 1 FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
+                                                "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')",
+                                                (run_id,)).fetchone():
+                raise ToolError("subscription_denied", "terminal event is unavailable")
+            old = db.execute("SELECT id FROM subscriptions WHERE run_id=? AND owner_key_id=?", (run_id, owner_key_id)).fetchone()
+            if old and old["id"] != subscription_id:
+                raise ToolError("subscription_conflict", "owner already has a subscription for this run")
+            db.execute("""INSERT INTO subscriptions
+                (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at,unsubscribed_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(run_id,owner_key_id) DO UPDATE SET
+                revocation_generation=subscriptions.revocation_generation + CASE
+                    WHEN subscriptions.unsubscribed_at IS NULL AND
+                        (subscriptions.key_fingerprint<>excluded.key_fingerprint OR subscriptions.expires_at<=excluded.updated_at)
+                    THEN 1 ELSE 0 END,
+                id=excluded.id,key_fingerprint=excluded.key_fingerprint,callback_url=excluded.callback_url,
+                signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,updated_at=excluded.updated_at,
+                unsubscribed_at=NULL""",
+                (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret,
+                 expires_at, now, now))
+            self._enqueue_watch_terminal(db, run_id, now)
+        return subscription_id
+
+    def get_subscription(self, subscription_id: str, *, owner_key_id: str, now: float | None = None,
+                         include_unsubscribed: bool = False) -> dict[str, Any] | None:
+        """Return internal subscription credentials only to the caller that holds this owner identity."""
+        now = time.time() if now is None else now
+        active_clause = "" if include_unsubscribed else " AND unsubscribed_at IS NULL"
+        with self._session() as db:
+            row = db.execute("SELECT * FROM subscriptions WHERE id=? AND owner_key_id=? AND expires_at>?" + active_clause,
+                             (subscription_id, owner_key_id, now)).fetchone()
+            return dict(row) if row else None
+
+    def unsubscribe(self, subscription_id: str, *, owner_key_id: str) -> bool:
+        with self._session() as db:
+            changed = db.execute("""UPDATE subscriptions SET unsubscribed_at=?,
+                revocation_generation=revocation_generation+1
+                WHERE id=? AND owner_key_id=? AND unsubscribed_at IS NULL""",
+                (time.time(), subscription_id, owner_key_id)).rowcount
+            return changed == 1
+
+    # -- durable callback delivery ------------------------------------------------------
+    def claim_delivery(self, *, now: float, lease_s: float = 120.0) -> dict[str, Any] | None:
+        """Lease one due row. SQLite serializes claim and finish across processes.
+
+        A crash before finish leaves the row pending until lease expiry. The next
+        worker retries the same event ID; only the current lease may settle it.
+        """
+        token = secrets.token_hex(16)
+        with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT o.*, s.owner_key_id, e.ts AS event_timestamp
+                FROM event_outbox o LEFT JOIN subscriptions s ON s.id=o.subscription_id
+                LEFT JOIN events e ON e.id=o.event_id
+                WHERE o.state='pending' AND o.next_attempt_at<=?
+                  AND (o.lease_until IS NULL OR o.lease_until<=?)
+                ORDER BY o.next_attempt_at,o.event_id,o.subscription_id LIMIT 1""", (now, now)).fetchone()
+            if row is None:
+                return None
+            db.execute("""UPDATE event_outbox SET lease_token=?,lease_until=?,admitted_at=NULL,attempts=attempts+1,updated_at=?
+                WHERE subscription_id=? AND event_id=?""", (token, now + lease_s, now, row["subscription_id"], row["event_id"]))
+            return {**dict(row), "lease_token": token, "lease_until": now + lease_s, "attempts": row["attempts"] + 1}
+
+    def delivery_claim_current(self, claim: dict[str, Any], *, now: float) -> bool:
+        with self._session() as db:
+            return db.execute("""SELECT 1 FROM event_outbox
+                WHERE subscription_id=? AND event_id=? AND state='pending' AND lease_token=? AND lease_until>?""",
+                (claim["subscription_id"], claim["event_id"], claim["lease_token"], now)).fetchone() is not None
+
+    @staticmethod
+    def _eligible_delivery_subscription(db, claim: dict[str, Any], now: float,
+                                        authorize: Callable[[dict[str, Any], float], bool]) -> dict[str, Any] | None:
+        row = db.execute("""SELECT s.* FROM subscriptions s JOIN watches w ON w.run_id=s.run_id
+            JOIN events e ON e.id=? AND e.run_id=s.run_id AND e.profile=s.profile AND e.origin='watcher'
+            WHERE s.id=? AND s.owner_key_id=? AND s.revocation_generation=?
+              AND s.unsubscribed_at IS NULL AND s.expires_at>?
+              AND w.profile=s.profile AND w.key_id=s.owner_key_id AND e.kind IN
+              ('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')""",
+                         (claim["event_id"], claim["subscription_id"], claim["owner_key_id"],
+                          claim["revocation_generation"], now)).fetchone()
+        sub = dict(row) if row is not None else None
+        return sub if sub is not None and authorize(sub, now) else None
+
+    def admit_delivery(self, claim: dict[str, Any], expected: dict[str, Any], *,
+                       authorize: Callable[[dict[str, Any], float], bool], clock: Callable[[], float]) -> str:
+        """Atomically admit precisely one attempt under the current lease and subscription generation.
+
+        The caller holds the KeyStore mutation guard. SQLite serializes with unsubscribe/refresh;
+        the committed admission is the linearization point. No locks span the network send.
+        """
+        with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = clock()
+            sub = self._eligible_delivery_subscription(db, claim, now, authorize)
+            if sub is None or not self._same_delivery_generation(sub, expected):
+                return "cancelled"
+            if sub != expected:
+                return "retry"  # refresh won; the previously signed bytes must not be sent
+            admitted = db.execute("""UPDATE event_outbox SET admitted_at=?,updated_at=? WHERE subscription_id=?
+                AND event_id=? AND state='pending' AND lease_token=? AND lease_until>? AND admitted_at IS NULL""",
+                                   (now, now, claim["subscription_id"], claim["event_id"], claim["lease_token"], now)).rowcount
+            return "admitted" if admitted == 1 else "stale"
+
+    @staticmethod
+    def _same_delivery_generation(current: dict[str, Any], expected: dict[str, Any]) -> bool:
+        """Metadata may refresh, but never let a cancelled/replaced authorization resume."""
+        fields = ("id", "run_id", "profile", "owner_key_id", "key_fingerprint", "revocation_generation")
+        return all(current[field] == expected[field] for field in fields)
+
+    def finish_delivery(self, claim: dict[str, Any], *, now: float, outcome: str,
+                        response_code: int | None = None, retry_at: float | None = None,
+                        retry_authorize: Callable[[dict[str, Any], float], bool] | None = None,
+                        expected: dict[str, Any] | None = None,
+                        retry_clock: Callable[[], float] | None = None) -> bool:
+        """Record a terminal receipt or schedule retry, exclusively under the leased token."""
+        if outcome not in ("delivered", "failed", "cancelled", "retry"):
+            raise ValueError("Invalid delivery outcome")
+        with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if outcome == "retry" and retry_clock is not None:
+                # Time spent waiting for the SQLite writer must not extend authorization.
+                delay = retry_at - now if retry_at is not None else None
+                now = retry_clock()
+                if delay is not None:
+                    retry_at = now + delay
+            row = db.execute("""SELECT attempts FROM event_outbox WHERE subscription_id=? AND event_id=?
+                AND state='pending' AND lease_token=? AND lease_until>?""", (claim["subscription_id"], claim["event_id"], claim["lease_token"], now)).fetchone()
+            if row is None:
+                return False
+            if outcome == "retry" and retry_authorize is not None:
+                # The caller holds the KeyStore guard. A still-authorized same-generation refresh
+                # may retry, but the next claim must read and sign fresh metadata. Revocation,
+                # replacement, unsubscribe/re-subscribe and expiration invalidate the old generation.
+                fresh = self._eligible_delivery_subscription(db, claim, now, retry_authorize)
+                if fresh is None or (expected is not None and not self._same_delivery_generation(fresh, expected)):
+                    outcome = "cancelled"
+            if outcome == "retry":
+                if retry_at is None or retry_at <= now:
+                    raise ValueError("Retry time must be in the future")
+                db.execute("""UPDATE event_outbox SET next_attempt_at=?,updated_at=?,admitted_at=NULL,lease_token=NULL,lease_until=NULL
+                    WHERE subscription_id=? AND event_id=?""", (retry_at, now, claim["subscription_id"], claim["event_id"]))
+            else:
+                db.execute("""INSERT OR IGNORE INTO delivery_receipts
+                    (subscription_id,event_id,outcome,attempts,delivered_at,response_code) VALUES(?,?,?,?,?,?)""",
+                    (claim["subscription_id"], claim["event_id"], outcome, row["attempts"], now, response_code))
+                db.execute("""UPDATE event_outbox SET state=?,updated_at=?,lease_token=NULL,lease_until=NULL
+                    WHERE subscription_id=? AND event_id=?""", (outcome, now, claim["subscription_id"], claim["event_id"]))
+            return True
+
+    def prune_deliveries(self, *, now: float) -> None:
+        """Discard closed delivery history only after subscription and source watch retention."""
+        with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""DELETE FROM subscriptions WHERE expires_at<=? AND
+                NOT EXISTS (SELECT 1 FROM watches w WHERE w.run_id=subscriptions.run_id) AND
+                NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.subscription_id=subscriptions.id AND o.state='pending')""",
+                (now,))
+            db.execute("""DELETE FROM event_outbox WHERE state<>'pending' AND
+                NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.id=event_outbox.subscription_id)""")
+            db.execute("""DELETE FROM delivery_receipts WHERE NOT EXISTS (SELECT 1 FROM event_outbox o
+                WHERE o.subscription_id=delivery_receipts.subscription_id AND o.event_id=delivery_receipts.event_id)""")
+
     def settle_watches(self, now: float | None = None) -> int:
         """Watch housekeeping: close watches past their TTL, drop done ones past their retention.
 
@@ -788,12 +1056,37 @@ class Inbox:
         time-determined -- the same `now` settles the same rows whoever calls. Returns the number of
         rows it changed (expired + deleted).
         """
-        now = now or time.time()
+        now = time.time() if now is None else now
         with self._session() as db:
-            expired = db.execute("UPDATE watches SET done=1, done_at=?, last_status='expired' "
-                                 "WHERE done=0 AND expires_at<=?", (now, now)).rowcount
+            db.execute("BEGIN IMMEDIATE")
+            watches = db.execute("SELECT * FROM watches WHERE done=0 AND expires_at<=?", (now,)).fetchall()
+            for watch in watches:
+                run_id = watch["run_id"]
+                terminal = db.execute("SELECT kind FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
+                                      "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted') "
+                                      "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
+                active_sub = db.execute("SELECT 1 FROM subscriptions WHERE run_id=? AND profile=? "
+                                        "AND owner_key_id=? AND expires_at>? AND unsubscribed_at IS NULL",
+                                        (run_id, watch["profile"], watch["key_id"], now)).fetchone()
+                # An unsubscribed legacy inbox watch still expires silently. An authorized active
+                # events subscriber gets a scoped lost signal; never claim the actual run failed.
+                if terminal is None and active_sub is not None:
+                    ts = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    db.execute("INSERT INTO events(ts,source,kind,summary,ref,severity,pushed_by,run_id,session_id,"
+                               "profile,requester,origin,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (ts, "hermes", "run_lost", "Watch expired before a terminal state was observed.",
+                                run_id, "warning", "hermcp:watcher", run_id, watch["session_id"], watch["profile"],
+                                watch["key_name"], "watcher", f"{run_id}:run_lost"))
+                # If an actual terminal observation won the race, keep it rather than inventing a loss.
+                status = {"run_finished": "completed", "run_failed": "failed", "run_cancelled": "cancelled",
+                          "run_lost": "lost", "run_interrupted": "interrupted"}[terminal["kind"]] if terminal else "expired"
+                self._enqueue_watch_terminal(db, run_id, now)
+                db.execute("UPDATE watches SET done=1, done_at=?, last_status=? WHERE run_id=? AND done=0",
+                           (now, status, run_id))
+            if watches:
+                self._rotate(db)
             dropped = db.execute("DELETE FROM watches WHERE done=1 AND done_at<?", (now - 7 * 86400,)).rowcount
-        return expired + dropped
+        return len(watches) + dropped
 
     def active_watches(self) -> list[dict[str, Any]]:
         """Open watches, oldest first -- a pure read. Overdue rows are settled by `settle_watches()`."""
@@ -804,11 +1097,37 @@ class Inbox:
                      done: bool = False) -> None:
         with self._session() as db:
             if last_status is not None:
-                db.execute("UPDATE watches SET last_status=? WHERE run_id=?", (last_status, run_id))
+                db.execute("UPDATE watches SET last_status=? WHERE run_id=? AND done=0", (last_status, run_id))
             if session_id:
-                db.execute("UPDATE watches SET session_id=? WHERE run_id=?", (session_id, run_id))
+                db.execute("UPDATE watches SET session_id=? WHERE run_id=? AND done=0", (session_id, run_id))
+            changed = 0
             if done:
-                db.execute("UPDATE watches SET done=1, done_at=? WHERE run_id=?", (time.time(), run_id))
+                changed = db.execute("UPDATE watches SET done=1, done_at=? WHERE run_id=? AND done=0",
+                                     (time.time(), run_id)).rowcount
+            if changed:
+                self._enqueue_watch_terminal(db, run_id, time.time())
+
+    @staticmethod
+    def _enqueue_watch_terminal(db: sqlite3.Connection, run_id: str, now: float) -> int:
+        event = db.execute("SELECT id,run_id,profile,kind FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
+                           "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted') "
+                           "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
+        if event is None:
+            return 0
+        payload = json.dumps({"run_id": run_id, "profile": event["profile"],
+                              "status": {"run_finished": "completed", "run_failed": "failed",
+                                        "run_cancelled": "cancelled", "run_lost": "lost",
+                                        "run_interrupted": "interrupted"}[event["kind"]]}, separators=(",", ":"))
+        rows = db.execute("""SELECT s.id,s.revocation_generation FROM subscriptions AS s
+            JOIN watches AS w ON w.run_id=s.run_id
+            WHERE s.run_id=? AND s.profile=? AND s.expires_at>? AND s.unsubscribed_at IS NULL
+              AND w.profile=s.profile AND w.key_id=s.owner_key_id""",
+                          (run_id, event["profile"], now)).fetchall()
+        for r in rows:
+            db.execute("INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,state,attempts,"
+                       "next_attempt_at,created_at,updated_at,revocation_generation) VALUES(?,?,?,'pending',0,?,?,?,?)",
+                       (r["id"], event["id"], payload, now, now, now, r["revocation_generation"]))
+        return len(rows)
 
     def set_activity(self, run_id: str, activity: str, at: float | None) -> None:
         with self._session() as db:
@@ -974,6 +1293,13 @@ class Inbox:
                 f"WHERE w.run_id IN ({marks})" + (" AND s.key_id=?" if key_id else ""),
                 (*ids, *([key_id] if key_id else []))).fetchall()
         return {r["run_id"]: session_brief(dict(r)) for r in rows}
+
+    def terminal_event(self, run_id: str) -> dict[str, Any] | None:
+        with self._session() as db:
+            row = db.execute("SELECT id,run_id,profile,kind FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
+                             "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted') "
+                             "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
+            return dict(row) if row else None
 
     def get_watch(self, run_id: str) -> dict[str, Any] | None:
         with self._session() as db:

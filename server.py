@@ -33,6 +33,8 @@ from .registry import Principal, Registry, render
 from .ratelimit import RateLimited, RateLimiter
 from .scopes import Scopes
 from .settings import Settings
+from .adapters.mcp_events_service import CallbackVerificationError
+from .adapters.subscriptions import owner_fingerprint
 
 # The guidance string an MCP client receives on `initialize`. Single source of truth: the
 # server sends it and docs/tools.html renders it, so what you review is what models read.
@@ -136,8 +138,11 @@ def rpc_error(id_: Any, code: int, message: str) -> dict[str, Any]:
 
 class HermcpApp:
     def __init__(self, settings: Settings, keystore: KeyStore, registry: Registry, audit: AuditLog,
-                 extra_auth: Authenticator | None = None, extra_routes: list[Route] | None = None):
+                 extra_auth: Authenticator | None = None, extra_routes: list[Route] | None = None,
+                 events_service=None, delivery_worker=None):
         self.settings, self.keystore, self.registry, self.audit = settings, keystore, registry, audit
+        self.events_service = events_service
+        self.delivery_worker = delivery_worker
         self.extra_auth = extra_auth
         self.limiter = FailLimiter(settings.auth_fail_limit, settings.auth_fail_window)
         # Per-key call budget (#108): 120 calls/min overall, read 60 / write 20 / admin 5 when the
@@ -185,9 +190,15 @@ class HermcpApp:
     @contextlib.asynccontextmanager
     async def _lifespan(self, _app):
         task = asyncio.create_task(self.watcher.run(), name="hermcp-run-watcher") if self.watcher else None
+        stop_events = asyncio.Event()
+        delivery_task = (asyncio.create_task(self.delivery_worker.run(stop_events), name="hermcp-mcp-events")
+                         if self.delivery_worker else None)
         try:
             yield
         finally:
+            stop_events.set()
+            if delivery_task is not None:
+                await delivery_task
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -220,7 +231,7 @@ class HermcpApp:
             return None
         token = token.strip()
         rec = self.keystore.authenticate(token)
-        principal = Principal(rec.id, rec.name, rec.scopes) if rec is not None else (
+        principal = Principal(rec.id, rec.name, rec.scopes, key_fingerprint=owner_fingerprint(rec.hash)) if rec is not None else (
             self.extra_auth(token) if self.extra_auth else None)
         if principal is not None:
             principal.client = derive_client(req.headers)
@@ -602,7 +613,11 @@ class HermcpApp:
 
     def _capture(self, req: Request, principal: Principal, messages: list) -> None:
         if self.capture.active:     # discovery aid, see capture.py; never affects the request
-            self.capture.record(method=req.method, path=req.url.path, headers=dict(req.headers), messages=messages,
+            # Callback URLs may contain private tokens. Do not retain any Events parameters.
+            safe_messages = [{"jsonrpc": m.get("jsonrpc"), "method": m["method"]}
+                             if isinstance(m, dict) and isinstance(m.get("method"), str) and m["method"].startswith("events/")
+                             else m for m in messages]
+            self.capture.record(method=req.method, path=req.url.path, headers=dict(req.headers), messages=safe_messages,
                                 key_name=principal.name, key_id=principal.id,
                                 auth_kind="oauth" if principal.name.endswith(" (oauth)") else "key")
 
@@ -652,18 +667,40 @@ class HermcpApp:
                 result = {"protocolVersion": ver, "capabilities": {"tools": {"listChanged": False}},
                           "serverInfo": {"name": "hermcp", "version": __version__},
                           "instructions": INSTRUCTIONS}
+                if self.events_service is not None and self.delivery_worker is not None and self.events_service.list(principal) is not None:
+                    result["capabilities"]["events"] = {}
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
                 result = {"tools": [t.descriptor() for t in self.registry.advertised(principal.scopes)]}
             elif method == "tools/call":
                 result = await self.call_tool(params, principal)
+            elif method in ("events/list", "events/subscribe", "events/unsubscribe"):
+                if self.events_service is None:
+                    return rpc_error(id_, -32601, f"method not found: {method}")
+                if self.events_service.list(principal) is None:
+                    raise PermissionError("events scope required")
+                self.ratelimit.check(principal.id, "read" if method == "events/list" else "write", method)
+                if method == "events/list":
+                    result = self.events_service.list(principal)
+                elif method == "events/subscribe":
+                    result = await asyncio.to_thread(self.events_service.subscribe, principal, params)
+                else:
+                    result = await asyncio.to_thread(self.events_service.unsubscribe, principal, params)
             elif method in ("resources/list", "resources/templates/list"):
                 result = {"resources": []} if method == "resources/list" else {"resourceTemplates": []}
             elif method == "prompts/list":
                 result = {"prompts": []}
             else:
                 return rpc_error(id_, -32601, f"method not found: {method}")
+        except PermissionError as exc:
+            return rpc_error(id_, -32003, str(exc))
+        except RateLimited as exc:
+            return {"jsonrpc": "2.0", "id": id_, "error": {"code": -32000,
+                    "message": "Event request rate limit reached", "data": {"retry_after": exc.retry_after}}}
+        except CallbackVerificationError as exc:
+            return {"jsonrpc": "2.0", "id": id_, "error": {"code": -32015,
+                    "message": "Callback endpoint verification failed", "data": {"reason": exc.reason}}}
         except ValueError as exc:
             return rpc_error(id_, -32602, str(exc))
         return {"jsonrpc": "2.0", "id": id_, "result": result}

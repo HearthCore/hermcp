@@ -1,0 +1,99 @@
+"""Single durable outbox worker; bounded, at-least-once delivery of signals only."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from datetime import datetime
+from typing import Callable
+
+from . import mcp_events, mcp_events_transport
+from .subscriptions import revalidate_key, revalidate_subscription
+
+log = logging.getLogger("hermcp.events")
+MAX_ATTEMPTS = 5
+RETRY_DELAYS_S = (5, 15, 60, 300)
+
+
+class DeliveryWorker:
+    def __init__(self, inbox, keystore, *, post: Callable = mcp_events_transport.post,
+                 clock: Callable = time.time):
+        self.inbox, self.keystore, self.post, self.clock = inbox, keystore, post, clock
+
+    def tick(self) -> bool:
+        """Process at most one claim without holding a SQLite transaction across HTTP."""
+        now = self.clock()
+        claim = self.inbox.claim_delivery(now=now)
+        if claim is None:
+            self.inbox.prune_deliveries(now=now)
+            return False
+        if claim["attempts"] > MAX_ATTEMPTS:
+            self.inbox.finish_delivery(claim, now=now, outcome="failed")
+            return True
+        sub = self.inbox.get_subscription(claim["subscription_id"], owner_key_id=claim["owner_key_id"], now=now)
+        if (sub is None or sub["revocation_generation"] != claim["revocation_generation"]
+                or not revalidate_subscription(sub, self.keystore, self.inbox, now=now)):
+            self.inbox.finish_delivery(claim, now=now, outcome="cancelled")
+            return True
+        try:
+            payload = json.loads(claim["payload"])
+            if (set(payload) != {"run_id", "profile", "status"} or payload["run_id"] != sub["run_id"]
+                    or payload["profile"] != sub["profile"]):
+                raise ValueError("Invalid outbox payload")
+            observed_at = datetime.fromisoformat(claim["event_timestamp"].replace("Z", "+00:00")).timestamp()
+            event = mcp_events.run_settled(payload["run_id"], payload["profile"], payload["status"], observed_at)
+            body, headers = mcp_events.signed_delivery(sub["id"], sub["signing_secret"], event, int(self.clock()))
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            self.inbox.finish_delivery(claim, now=self.clock(), outcome="failed")
+            return True
+        # Key mutations and subscription updates are serialized with a durable admission.
+        # The guard is released before HTTP: admitted attempts may complete, never new ones.
+        def authorize(candidate, at):
+            return revalidate_key(candidate, self.keystore, now=at) is not None
+        with self.keystore.delivery_admission_guard():
+            admission = self.inbox.admit_delivery(claim, sub, authorize=authorize, clock=self.clock)
+            if admission == "retry":
+                now = self.clock()
+                self.inbox.finish_delivery(claim, now=now, outcome="retry", retry_at=now + 5,
+                                           retry_authorize=authorize, expected=sub, retry_clock=self.clock)
+            elif admission == "cancelled":
+                self.inbox.finish_delivery(claim, now=self.clock(), outcome="cancelled")
+        if admission != "admitted":
+            return True
+        status = None
+        try:
+            status, _ = self.post(sub["callback_url"], body, headers, timeout=5.0, max_response=4096)
+        except Exception:  # noqa: BLE001 - never emit network exception details or response bodies
+            pass
+        now = self.clock()
+        if type(status) is int and 200 <= status < 300:
+            self.inbox.finish_delivery(claim, now=now, outcome="delivered", response_code=status)
+        elif (claim["attempts"] < MAX_ATTEMPTS and
+              (status is None or status in (408, 429) or (type(status) is int and 500 <= status < 600))):
+            with self.keystore.delivery_admission_guard():
+                now = self.clock()
+                self.inbox.finish_delivery(claim, now=now, outcome="retry",
+                                           retry_at=now + RETRY_DELAYS_S[claim["attempts"] - 1],
+                                           retry_authorize=authorize, expected=sub, retry_clock=self.clock)
+        else:
+            self.inbox.finish_delivery(claim, now=now, outcome="failed",
+                                       response_code=status if type(status) is int else None)
+        return True
+
+    async def run(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                processed = await asyncio.to_thread(self.tick)
+            except Exception:  # noqa: BLE001 - let the lease expire; no raw exception or secret in log
+                log.warning("MCP event worker tick failed; will retry")
+                processed = False
+            if processed:
+                # Single worker with a bounded dispatch rate, even with a large backlog.
+                delay = 0.1
+            else:
+                delay = 2.0
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
