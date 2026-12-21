@@ -82,6 +82,26 @@ def validated_selector(kind, keys, event_types) -> SelectorDefinition:
     return definition
 
 
+_APPROVAL_KINDS = {("profile", "session_id"): "approval_session", ("approval_id",): "approval_id"}
+# The catalog-shaped ``name`` + ``arguments`` form: per typed event, the exact argument names and the
+# one selector kind each set means. Explicit on purpose -- some selector validators also accept the
+# keys of a sibling variant, so deriving the kind from them would be ambiguous.
+FLAT_SELECTORS: dict[str, dict[tuple[str, ...], str]] = {
+    "hermes.session.turn.settled": {("profile", "session_id"): "session_turn"},
+    **{f"hermes.approval.{state}": _APPROVAL_KINDS for state in ("requested", "decided", "cancelled", "expired")},
+    "hermes.kanban.task.status_changed": {("board", "card_id"): "kanban_card",
+                                          ("board", "card_id", "to_status"): "kanban_card:to_status"},
+    "hermes.kanban.task.comment_added": {("board", "card_id"): "kanban_card"},
+}
+
+
+def flat_selector_kind(name, arguments) -> str | None:
+    """The selector kind a flat typed-event request means, or None when it is not an exact match."""
+    if not isinstance(name, str) or not isinstance(arguments, dict):
+        return None
+    return FLAT_SELECTORS.get(name, {}).get(tuple(sorted(arguments)))
+
+
 def authorized(check: Callable[..., bool], *args) -> bool:
     try:
         return check(*args) is True
