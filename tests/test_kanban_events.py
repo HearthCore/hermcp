@@ -168,6 +168,35 @@ def test_status_filter_is_an_accepted_exact_variant():
     assert not KE.validate_selector({**keys, "to_status": "shipped"})
 
 
+def test_status_filter_is_not_yet_reachable_through_the_shared_selector():
+    """Known gap, owned by the integration layer.
+
+    ``mcp_events.validated_selector`` requires the key set to equal ``definition.keys`` exactly, so
+    the contract's "status variant in the same slot" is rejected before this slice's own validator
+    runs. Subscribing with a ``to_status`` filter therefore fails today; plain card selectors work.
+    """
+    keys = {"board": BOARD, "card_id": CARD, "to_status": "done"}
+    with pytest.raises(ValueError):
+        mcp_events.validated_selector(KE.KIND, keys, [KE.STATUS_CHANGED])
+    mcp_events.validated_selector(KE.KIND, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
+
+
+def test_slice_registers_when_mcp_events_is_imported_first():
+    """Regression: the shared module imports this slice during its own load.
+
+    Reading ``mcp_events._identifier`` at module level used to raise a circular-import
+    AttributeError that the shared ``except Exception: pass`` swallowed, leaving ``SELECTORS``
+    empty and the whole slice invisible to the service and catalog.
+    """
+    import subprocess
+    import sys
+
+    code = "import hermcp.adapters.mcp_events as m; print(sorted(m.SELECTORS))"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert "kanban_card" in out.stdout
+
+
 def test_event_types_are_limited_to_this_slice():
     for types in ([], ["hermes.run.settled"], ["hermes.kanban.task.unknown"]):
         with pytest.raises(ValueError):

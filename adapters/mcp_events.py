@@ -2,6 +2,7 @@
 
 Event definitions and wire helpers; no persistence or network I/O.
 """
+
 from __future__ import annotations
 
 import base64
@@ -42,6 +43,7 @@ def _kanban_registration() -> None:
     """Kanban card slice (#132): its own producer module fills this slot."""
     try:
         from . import kanban_events
+
         kanban_events.register()
     except Exception:  # noqa: BLE001 - an unavailable slice must not break the shared catalog
         pass
@@ -63,11 +65,16 @@ def _identifier(value: str) -> str:
 
 def validated_selector(kind, keys, event_types) -> SelectorDefinition:
     definition = SELECTORS.get(kind) if isinstance(kind, str) and kind != "run" else None
-    if (definition is None or not isinstance(keys, dict) or keys.keys() != definition.keys
-            or not all(isinstance(v, str) and 0 < len(v) <= 256 and "*" not in v for v in keys.values())
-            or not isinstance(event_types, (list, tuple)) or not event_types
-            or not all(isinstance(t, str) and t != RUN_SETTLED and t in definition.events for t in event_types)
-            or not definition.validate_selector(keys)):
+    if (
+        definition is None
+        or not isinstance(keys, dict)
+        or keys.keys() != definition.keys
+        or not all(isinstance(v, str) and 0 < len(v) <= 256 and "*" not in v for v in keys.values())
+        or not isinstance(event_types, (list, tuple))
+        or not event_types
+        or not all(isinstance(t, str) and t != RUN_SETTLED and t in definition.events for t in event_types)
+        or not definition.validate_selector(keys)
+    ):
         raise ValueError("unsupported selector or event types")
     return definition
 
@@ -87,22 +94,30 @@ def typed_identity(name: str, source_id: str) -> str:
 
 
 def typed_event(name: str, identity: str, timestamp: str, payload: dict) -> dict:
-    return {"eventId": _identifier(identity), "name": name, "timestamp": timestamp,
-            "data": payload, "cursor": None}
+    return {"eventId": _identifier(identity), "name": name, "timestamp": timestamp, "data": payload, "cursor": None}
 
 
 def catalog() -> dict:
     identifier = {"type": "string", "minLength": 1, "maxLength": 256}
-    events = [{
-        "name": RUN_SETTLED,
-        "description": "A watched Hermes run reached a terminal or lost state.",
-        "delivery": ["webhook"],
-        "inputSchema": {"type": "object", "properties": {"run_id": identifier, "profile": identifier},
-                        "required": ["run_id", "profile"], "additionalProperties": False},
-        "payloadSchema": {"type": "object", "properties": {
-            "run_id": identifier, "profile": identifier, "status": {"type": "string", "enum": list(TERMINAL)}},
-            "required": ["run_id", "profile", "status"], "additionalProperties": False},
-    }]
+    events = [
+        {
+            "name": RUN_SETTLED,
+            "description": "A watched Hermes run reached a terminal or lost state.",
+            "delivery": ["webhook"],
+            "inputSchema": {
+                "type": "object",
+                "properties": {"run_id": identifier, "profile": identifier},
+                "required": ["run_id", "profile"],
+                "additionalProperties": False,
+            },
+            "payloadSchema": {
+                "type": "object",
+                "properties": {"run_id": identifier, "profile": identifier, "status": {"type": "string", "enum": list(TERMINAL)}},
+                "required": ["run_id", "profile", "status"],
+                "additionalProperties": False,
+            },
+        }
+    ]
     typed = {}
     for kind, selector in SELECTORS.items():
         for name, event in selector.events.items():
@@ -125,8 +140,13 @@ def run_settled(run_id: str, profile: str, status: str, observed_at: float) -> d
     identity = json.dumps([RUN_SETTLED, profile, run_id, status], separators=(",", ":"))
     event_id = "evt_" + hashlib.sha256(identity.encode()).hexdigest()
     timestamp = datetime.fromtimestamp(observed_at, timezone.utc).isoformat().replace("+00:00", "Z")
-    return {"eventId": event_id, "name": RUN_SETTLED, "timestamp": timestamp,
-            "data": {"run_id": run_id, "profile": profile, "status": status}, "cursor": None}
+    return {
+        "eventId": event_id,
+        "name": RUN_SETTLED,
+        "timestamp": timestamp,
+        "data": {"run_id": run_id, "profile": profile, "status": status},
+        "cursor": None,
+    }
 
 
 def decode_secret(secret: str) -> bytes:
@@ -141,7 +161,9 @@ def decode_secret(secret: str) -> bytes:
     return key
 
 
-def signed_delivery(subscription_id: str, secret: str, event: dict, signed_at: int, *, verification_id: str | None = None) -> tuple[bytes, dict[str, str]]:
+def signed_delivery(
+    subscription_id: str, secret: str, event: dict, signed_at: int, *, verification_id: str | None = None
+) -> tuple[bytes, dict[str, str]]:
     """Produce the exact serialized body and Standard Webhooks headers, without sending."""
     event_id = _identifier(verification_id if verification_id is not None else event.get("eventId"))
     if verification_id is not None and (set(event) != {"type", "challenge"} or event.get("type") != "verification"):
@@ -156,6 +178,10 @@ def signed_delivery(subscription_id: str, secret: str, event: dict, signed_at: i
     stamp = str(signed_at)
     signed = b".".join((event_id.encode(), stamp.encode(), body))
     signature = base64.b64encode(hmac.digest(key, signed, "sha256")).decode("ascii")
-    return body, {"Content-Type": "application/json", "webhook-id": event_id,
-                  "webhook-timestamp": stamp, "webhook-signature": f"v1,{signature}",
-                  "X-MCP-Subscription-Id": subscription_id}
+    return body, {
+        "Content-Type": "application/json",
+        "webhook-id": event_id,
+        "webhook-timestamp": stamp,
+        "webhook-signature": f"v1,{signature}",
+        "X-MCP-Subscription-Id": subscription_id,
+    }

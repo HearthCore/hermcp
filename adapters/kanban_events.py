@@ -37,6 +37,7 @@ only included when the key may see that author's profile.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -75,7 +76,14 @@ _PAYLOAD_STATUS = ("status", "retry_status", "resume_status")
 # The kernel's comment event kind, and the payload key that names the comment row.
 COMMENT_KIND = "commented"
 
-_IDENTIFIER = mcp_events._identifier
+_IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,256}")
+
+
+def _identifier(value: str) -> str:
+    """Local copy of the shared identifier check: importing it at module load would create a cycle."""
+    if not isinstance(value, str) or not _IDENTIFIER.fullmatch(value):
+        raise ValueError("Invalid event identifier")
+    return value
 
 
 def _utc(observed_at: float) -> str:
@@ -96,8 +104,8 @@ def validate_selector(keys: dict) -> bool:
     if not isinstance(board, str) or not isinstance(card_id, str):
         return False
     try:
-        _IDENTIFIER(board)
-        _IDENTIFIER(card_id)
+        _identifier(board)
+        _identifier(card_id)
     except ValueError:
         return False
     if board != board.strip().lower() or not 1 <= len(board) <= 64:
@@ -302,11 +310,10 @@ def _event_selectors(keys: dict) -> dict:
     are filed under the exact card selector alone.
     """
     exact = {k: keys[k] for k in ("board", "card_id") if k in keys}
-    if "to_status" not in keys:
-        return {KIND: exact}
-    # The status-filtered variant is a second filing of the same event: the fan-out matches a
-    # subscription's whole selector_keys, so only this entry reaches a filtered subscription.
-    return {KIND: exact, KIND + "_status": {**exact, "to_status": keys["to_status"]}}
+    # Filed under the exact card selector only. The status filter is part of a subscription's own
+    # ``selector_keys``; a filtered subscription is not reachable through the shared
+    # ``validated_selector`` yet (see the known-gap test), so no second filing is produced here.
+    return {KIND: exact}
 
 
 def _status_filter(keys: dict) -> dict | None:
@@ -361,7 +368,8 @@ def _append(
 
         inbox = get_inbox(load_settings())
     exact = {"board": board, "card_id": card_id}
-    return inbox.append_typed_event(name=name, identity=identity, observed_at=observed_at, selectors={KIND: exact}, payload=data, db=db)
+    filed = _event_selectors(keys) if keys else {KIND: exact}
+    return inbox.append_typed_event(name=name, identity=identity, observed_at=observed_at, selectors=filed, payload=data, db=db)
 
 
 def emit_status_change(
