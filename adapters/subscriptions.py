@@ -38,10 +38,13 @@ def revalidate_subscription(subscription: dict[str, Any], keys: KeyStore, inbox,
         return None
     watch = inbox.get_watch(run_id)
     if (not watch or watch.get("run_id") != run_id or watch.get("profile") != profile or
-            watch.get("key_id") != key_id or watch.get("done") or watch.get("expires_at", 0) <= now or
-            subscription.get("expires_at", 0) <= now):
+            watch.get("key_id") != key_id or watch.get("expires_at", 0) <= now or
+            subscription.get("expires_at", 0) <= now or subscription.get("unsubscribed_at")):
         return None
-    return record
+    if not watch.get("done"):
+        return record
+    terminal = inbox.terminal_event(run_id)
+    return record if terminal else None
 
 
 def bind_subscription(store, record, *, run_id: str, profile: str, callback_url: str,

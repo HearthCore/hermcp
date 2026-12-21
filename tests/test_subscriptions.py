@@ -50,6 +50,50 @@ def test_upsert_durable_stable_id_and_owner_scoped_unsubscribe(tmp_path):
     assert reopened.get_subscription("sub_stable", owner_key_id=key.id) is None
 
 
+def test_terminal_watch_accepts_retained_event_and_outbox_is_durable_deduped(tmp_path):
+    box = Inbox(tmp_path / "inbox.db")
+    keys, key = _key(tmp_path)
+    _watch(box, key)
+    sub = dict(subscription_id="sub_terminal", run_id="run_A", profile="default", owner_key_id=key.id,
+               key_fingerprint=owner_fingerprint(key.hash), callback_url="https://callback.invalid/hook",
+               signing_secret="whsec_fake", expires_at=time.time() + 600)
+    event = box.push_system(kind="run_finished", summary="private output must not enter payload", run_id="run_A",
+                            profile="default", requester=key.name, dedupe_key="run_A:done")
+    box.update_watch("run_A", last_status="completed", done=True)
+    assert bind_subscription(box, key, run_id="run_A", profile="default", callback_url=sub["callback_url"],
+                              signing_secret=sub["signing_secret"], expires_at=sub["expires_at"],
+                              subscription_id=sub["subscription_id"])
+    row = box.get_subscription("sub_terminal", owner_key_id=key.id)
+    assert revalidate_subscription(row, keys, box)
+    assert box.enqueue_terminal_deliveries(event["id"]) == 1
+    assert box.enqueue_terminal_deliveries(event["id"]) == 0
+    reopened = Inbox(tmp_path / "inbox.db")
+    with reopened._session() as db:
+        out = db.execute("SELECT payload,state,attempts FROM event_outbox WHERE subscription_id=? AND event_id=?",
+                         ("sub_terminal", event["id"])).fetchone()
+    assert out["state"] == "pending" and out["attempts"] == 0
+    assert "private output" not in out["payload"]
+    assert not revalidate_subscription({**row, "expires_at": 0}, keys, reopened, now=time.time())
+    keys.revoke(key.id)
+    assert not revalidate_subscription(row, keys, reopened)
+
+
+def test_pending_outbox_survives_unsubscribe_and_cascades_no_pending_loss(tmp_path):
+    box, key = Inbox(tmp_path / "inbox.db"), _key(tmp_path)[1]
+    _watch(box, key)
+    box.upsert_subscription(subscription_id="sub_keep", run_id="run_A", profile="default", owner_key_id=key.id,
+                            key_fingerprint="a" * 64, callback_url="https://callback.invalid/hook",
+                            signing_secret="whsec_fake", expires_at=time.time() + 600)
+    event = box.push_system(kind="run_finished", summary="done", run_id="run_A", profile="default",
+                            requester=key.name, dedupe_key="run_A:done")
+    box.update_watch("run_A", last_status="completed", done=True)
+    assert box.enqueue_terminal_deliveries(event["id"]) == 0
+    assert box.unsubscribe("sub_keep", owner_key_id=key.id)
+    with box._session() as db:
+        assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id='sub_keep'").fetchone()
+
+
+
 def test_exact_watch_owner_profile_and_alias_rejection(tmp_path):
     box = Inbox(tmp_path / "inbox.db")
     keys, key = _key(tmp_path)

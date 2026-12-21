@@ -7,6 +7,9 @@ request, where there is one). `CONTRIBUTING.md` explains how to keep this file c
 
 ## [Unreleased]
 
+- Add durable MCP Events terminal-delivery outbox and retained-watch authorization primitives for PR #125.
+
+
 - Add an internal one-run MCP event subscription ledger with owner-scoped refresh/unsubscribe and current-key revalidation; no RPC or callback delivery is enabled.
 
 ### Added
