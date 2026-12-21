@@ -77,21 +77,30 @@ FILTER = "to_status"
 # card status and is never emitted.
 STATUSES = ("triage", "todo", "scheduled", "ready", "running", "blocked", "done", "review", "archived")
 # Kernel event kinds that carry a status landing, mapped to the status they land in. ``None`` means
-# the payload names it (``status`` / ``retry_status`` / ``resume_status``).
+# the payload names it (``status`` / ``retry_status`` / ``resume_status``); ``""`` means the kind
+# lands in a status the payload does not name, so the card's own row decides.
+#
+# Every entry is the status the kernel actually writes for that kind (hermes_cli/kanban_db.py), not
+# the status the kind sounds like: ``created`` lands in ``ready``/``todo``/``triage``/``blocked``
+# depending on parents and flags, and a claim lands in ``running`` while its payload only names the
+# lock and the run.
 _KIND_STATUS: dict[str, str | None] = {
     "status": None,  # dashboard direct move: payload carries the landed status
     "promoted": "ready",  # dependency promotion
     "promoted_manual": "ready",
-    "unblocked": None,  # payload carries the landed status
+    "unblocked": None,  # payload carries the landed status (``resume_status`` when it differs)
     "reclaimed": None,  # payload carries the retry status
+    "claimed": "running",  # claim_task: the payload names lock/expires/run_id, never a status
     "completed": "done",
     "review_requested": "review",
-    "review_reopened": "ready",
-    "changes_requested": "ready",
-    "blocked": "blocked",
+    "review_reopened": None,  # payload carries the landed status (``ready`` when it is the default)
+    "changes_requested": None,  # payload carries the landed status (``ready``/``running``)
+    "blocked": None,  # payload carries the landed status (``blocked``/``todo``/``triage``)
+    "block_loop_detected": "triage",
+    "dependency_wait": "todo",
     "scheduled": "scheduled",
     "archived": "archived",
-    "created": "triage",
+    "created": "",  # lands in ready/todo/triage/blocked: the payload's ``status`` decides
 }
 _PAYLOAD_STATUS = ("status", "retry_status", "resume_status")
 # The kernel's comment event kind, and the payload key that names the comment row.
@@ -311,6 +320,11 @@ def _previous_status(board: str, card_id: str, landed: str, event_id: int | str 
     return None
 
 
+def previous_status(board: str, card_id: str, landed: str, event_id: int | str | None = None) -> str | None:
+    """Public entry for the shared call site: the status a card held before ``event_id`` landed it."""
+    return _previous_status(board, card_id, landed, event_id)
+
+
 # -- comment authors ----------------------------------------------------------------------------
 def _author_profile(author: str | None) -> str | None:
     """The profile a comment author belongs to, when the author names one (``hermcp:<profile>``)."""
@@ -349,10 +363,12 @@ def author_profile(author: str | None, keystore=None, key=None) -> str | None:
     if _known_profile(named):
         return named
     if keystore is None:
-        return named
+        return None  # an unknown name is not a profile: inventing one would grant or deny wrongly
     try:
         record = keystore.get(named)
     except Exception:  # noqa: BLE001 - an unreadable key store resolves nothing
+        return None
+    if record is None:
         return None
     return record.scopes.bound_profile()
 
@@ -370,18 +386,6 @@ def _may_see_author(key, author: str | None, keystore=None) -> bool:
 def _owns_card(key, assignee: str | None) -> bool:
     """A card without an assignee belongs to nobody in particular: only an unrestricted key sees it."""
     return key.scopes.profile_allowed(assignee) if assignee else key.scopes.all_profiles
-
-
-def _delivery_keystore(key):
-    """The key store the delivery path uses, so a key-named author resolves without one on the key.
-
-    The shared worker hands ``authorize_delivery`` only the key record, never its own ``KeyStore``,
-    and re-reading the store from process settings would be wrong (an embedded server or a test
-    points at its own home). So nothing is re-read here: :func:`author_profile` resolves the author
-    through the key record's own id, which the worker's key already carries. ``None`` therefore means
-    "no store needed", never "guess one".
-    """
-    return None
 
 
 # -- authorization ------------------------------------------------------------------------------
@@ -424,7 +428,7 @@ def authorize_delivery(inbox, key, keys: dict, event_name: str, payload: dict, n
     # payload narrowing, so this slice refuses instead. The event stays in the ledger (source data)
     # and the subscription keeps receiving events it is allowed to see in full. The key store is the
     # one the delivery worker holds, so a key named author resolves even without a keystore on the key.
-    if "author_id" in payload and not _may_see_author(key, payload["author_id"], getattr(key, "keystore", None) or _delivery_keystore(key)):
+    if "author_id" in payload and not _may_see_author(key, payload["author_id"], getattr(key, "keystore", None)):
         return False
     return True
 
@@ -436,6 +440,23 @@ def definition() -> mcp_events.SelectorDefinition:
     ``to_status`` variant is checked by :func:`validate_selector` and matched by the fan-out.
     """
     return mcp_events.SelectorDefinition(KEYS, validate_selector, authorize_subscribe, authorize_delivery, EVENTS)
+
+
+def filtered_definition() -> mcp_events.SelectorDefinition:
+    """The status-filtered variant kind: the same card selector, narrowed to one target status.
+
+    It is a separate kind because the shared fan-out joins on the kind *and* its keys. Its filter
+    only means something for a status subscription, so the catalog advertises it for that event type
+    alone — a comment subscription with a status filter is refused at subscribe.
+    """
+    return mcp_events.SelectorDefinition(
+        KEYS,
+        validate_selector,
+        authorize_subscribe,
+        authorize_delivery,
+        EVENTS,
+        accepts_event=lambda name: name == STATUS_CHANGED,
+    )
 
 
 def registrations() -> dict[str, mcp_events.SelectorDefinition]:
@@ -467,7 +488,7 @@ def _install_filtered_variant() -> None:
     with the same definition. It is installed next to the plain kind and nowhere else.
     """
     shared = mcp_events._shared("hermcp.adapters.mcp_events")
-    shared.SELECTORS[KIND + ":" + FILTER] = definition()
+    shared.SELECTORS[KIND + ":" + FILTER] = filtered_definition()
 
 
 def _install_selector_kinds() -> None:
@@ -477,22 +498,55 @@ def _install_selector_kinds() -> None:
     _install_filtered_variant()
 
 
-def _status_of(kind: str, payload: dict | None) -> str | None:
-    landed = _KIND_STATUS.get(kind)
-    if landed is not None:
-        return landed
-    if not isinstance(payload, dict):
+def _status_of(kind: str, payload: dict | None, board: str | None = None, card_id: str | None = None) -> str | None:
+    """The status one kernel row lands the card in, or None when it lands in no status.
+
+    The kind's own landing wins (a claim always lands in ``running``), then the payload's status
+    field. A kind whose landing the payload does not name (``created``) falls back to the card's own
+    row, which already holds the status the write committed.
+    """
+    if kind not in _KIND_STATUS:
         return None
-    for field in _PAYLOAD_STATUS:
-        value = payload.get(field)
-        if isinstance(value, str) and value in STATUSES:
-            return value
+    landed = _KIND_STATUS[kind]
+    if landed:
+        return landed
+    if isinstance(payload, dict):
+        for field in _PAYLOAD_STATUS:
+            value = payload.get(field)
+            if isinstance(value, str) and value in STATUSES:
+                return value
+    if landed == "" and board and card_id:
+        return card_status(board, card_id)
     return None
 
 
-def status_of_event(kind: str, payload: dict | None) -> str | None:
+def status_of_event(kind: str, payload: dict | None, board: str | None = None, card_id: str | None = None) -> str | None:
     """The status one kernel ``task_events`` row lands in, or None when it carries no status."""
-    return _status_of(kind, payload)
+    return _status_of(kind, payload, board, card_id)
+
+
+def newest_comment(board: str, card_id: str) -> tuple[str, str | None] | None:
+    """``(comment_id, author)`` of the card's newest comment row, read-only and bounded.
+
+    The kernel's ``commented`` event row carries only ``{"author", "len"}`` — no comment id — so the
+    id is read from the ``task_comments`` row the same write inserted. None when the board or the
+    comment is gone.
+    """
+    db = board_db_path(board)
+    if db is None:
+        return None
+    try:
+        con = _connect(db)
+        try:
+            row = con.execute(
+                "SELECT id, author FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                (card_id,),
+            ).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    return (str(row["id"]), row["author"]) if row is not None else None
 
 
 def _payload(raw: Any) -> dict | None:
@@ -565,21 +619,30 @@ def emit_comment(
     *,
     board: str,
     card_id: str,
-    comment_id: int | str,
+    comment_id: int | str | None = None,
     event_id: int | str,
     author: str | None = None,
+    keystore=None,
     observed_at: float | None = None,
     db: sqlite3.Connection | None = None,
     inbox: Inbox | None = None,
 ) -> str | None:
     """Append one newly written comment of one card: its id, never its text.
 
-    ``author_id`` is only added when the author names a profile or a key that is bound to one;
+    ``comment_id`` may be omitted: the kernel's ``commented`` row does not carry it, so the id is
+    then read from the card's newest ``task_comments`` row. ``author_id`` is only added when the
+    author names a profile or a key that is bound to one (``keystore`` resolves a key name);
     delivery drops it again for any key that may not see that profile.
     """
+    if comment_id is None:
+        newest = newest_comment(board, card_id)
+        if newest is None:
+            return None
+        comment_id, newest_author = newest
+        author = author or newest_author
     stamp = time.time() if observed_at is None else observed_at
     data = {"board": board, "card_id": card_id, "comment_id": str(comment_id), "timestamp": _utc(stamp)}
-    if author_profile(author) is not None:
+    if author_profile(author, keystore) is not None:
         data["author_id"] = author
     return _append(COMMENT_ADDED, f"{board}/{card_id}/comment/{event_id}", stamp, board, card_id, data, db, inbox)
 
@@ -607,20 +670,22 @@ def hermes_kanban_hook(
     try:
         data = _payload(payload)
         if kind == COMMENT_KIND:
-            comment_id = (data or {}).get("comment_id")
-            if comment_id is None:
+            # The kernel's ``commented`` row carries the author and the body length, never the id.
+            newest = newest_comment(board, card_id)
+            if newest is None:
                 return
+            comment_id, author = newest
             emit_comment(
                 board=board,
                 card_id=card_id,
                 comment_id=comment_id,
                 event_id=event_id,
-                author=(data or {}).get("author"),
+                author=author or (data or {}).get("author"),
                 observed_at=observed_at,
                 inbox=inbox,
             )
             return
-        landed = _status_of(kind, data) or status
+        landed = _status_of(kind, data, board, card_id) or status
         if landed is None:
             return
         if previous_status is not None:

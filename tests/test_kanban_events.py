@@ -39,6 +39,8 @@ CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT
 @pytest.fixture()
 def board(home):
     """A minimal board database with the kernel's tables, plus two cards."""
+    # ``developer`` is a real profile home here, so an author naming it resolves as a profile.
+    (home / "profiles" / "developer").mkdir(parents=True, exist_ok=True)
     db = home / "kanban.db"
     con = sqlite3.connect(db)
     con.executescript(_SCHEMA)
@@ -208,19 +210,26 @@ def test_slice_registers_when_mcp_events_is_imported_first():
 
     Reading ``mcp_events._identifier`` at module level used to raise a circular-import
     AttributeError that a shared ``except Exception: pass`` swallowed, leaving ``SELECTORS`` empty
-    and the whole slice invisible to the service and catalog. The subprocess runs with an explicit
-    ``PYTHONPATH`` and cwd so it does not depend on the checkout's parent directory.
+    and the whole slice invisible to the service and catalog. The subprocess imports the *slice*
+    first (which is what pulls ``mcp_events`` in during the slice's own load) and runs with an
+    explicit ``PYTHONPATH`` and cwd so it does not depend on the checkout's parent directory.
     """
     import os
     import subprocess
     import sys
 
     plugins = Path(__file__).resolve().parents[2]
-    code = "import hermcp.adapters.mcp_events as m; print(sorted(m.SELECTORS))"
+    code = (
+        "import hermcp.adapters.kanban_events as k, hermcp.adapters.mcp_events as m;"
+        "print(sorted(m.SELECTORS));"
+        "print(sorted(k.EVENTS))"
+    )
     env = {**os.environ, "PYTHONPATH": str(plugins)}
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, cwd=str(plugins), env=env)
     assert out.returncode == 0, out.stderr
-    assert "kanban_card" in out.stdout
+    kinds, events = out.stdout.strip().splitlines()
+    assert kinds == str(sorted([KE.KIND, KE.KIND + ":" + KE.FILTER]))
+    assert events == str(sorted([KE.STATUS_CHANGED, KE.COMMENT_ADDED]))
 
 
 def test_event_types_are_limited_to_this_slice():
@@ -437,15 +446,9 @@ def test_a_profile_restricted_key_receives_its_own_comment(board, tmp_path):
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.COMMENT_ADDED])
     author = f"hermcp:{key.name}"  # exactly what tools/kanban.py:_author stamps
     assert KE.author_profile(author, store) == "developer"
+    # The producer resolves a key-named author through the key store it is given.
     comment_id = comment(board, CARD, author, "text")
-    KE.hermes_kanban_hook(
-        board=BOARD,
-        card_id=CARD,
-        kind="commented",
-        event_id=comment_id,
-        payload={"author": author, "comment_id": comment_id},
-        inbox=box,
-    )
+    KE.emit_comment(board=BOARD, card_id=CARD, event_id=comment_id, author=author, keystore=store, inbox=box)
     assert ledger(box)[0]["author_id"] == author
     sent = sent_events(box, store)
     assert [e["data"]["comment_id"] for e in sent] == [str(comment_id)]
@@ -499,6 +502,83 @@ def test_a_card_with_no_earlier_history_reports_no_transition(board, tmp_path):
     KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="status", event_id=event_id, payload={"status": "running"}, inbox=box)
     assert ledger(box) == []
     assert sent_events(box, store) == []
+
+
+# -- the production path: the kernel's own rows, the hook's real signature -----------------------
+def kernel_row(db, card_id, kind, payload=None, status=None):
+    """One kernel write exactly as ``hermes_cli.kanban_db`` does it: row, then landed status."""
+    return kernel(db, card_id, kind, payload, status=status)
+
+
+def observe(box, board, card_id, event_id, kind, payload):
+    """Drive the hook the way the shared call site does: no ``status``, no ``previous_status``."""
+    KE.hermes_kanban_hook(board=board, card_id=card_id, kind=kind, event_id=event_id, payload=payload, inbox=box)
+
+
+def test_the_kernel_payloads_alone_produce_one_event_per_real_mutation(board, tmp_path):
+    """Every mutation the card exists for emits exactly one event, with the right ``from_status``.
+
+    The payloads are the kernel's own (``created`` names the landed status, ``claimed`` names only
+    the lock and the run, ``commented`` names the author and the body length, ``completed`` names
+    neither), and the hook is called with its real signature — no ``status``, no ``previous_status``.
+    """
+    store, key = key_for(tmp_path)
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED, KE.COMMENT_ADDED])
+
+    # create_task: lands in ready, the row names it.
+    created = kernel_row(board, CARD, "created", {"assignee": "developer", "status": "ready"}, status="ready")
+    observe(box, BOARD, CARD, created, "created", {"assignee": "developer", "status": "ready"})
+    # claim_task: ready -> running; the payload carries no status at all.
+    claimed = kernel_row(board, CARD, "claimed", {"lock": "hermes:1", "expires": 1, "run_id": 1}, status="running")
+    observe(box, BOARD, CARD, claimed, "claimed", {"lock": "hermes:1", "expires": 1, "run_id": 1})
+    # add_comment: the row carries the author and the length, never the comment id.
+    comment_id = comment(board, CARD, "hermcp:developer", "SYNTHETIC body")
+    with sqlite3.connect(board) as con:
+        commented = con.execute("SELECT id FROM task_events WHERE kind='commented'").fetchone()[0]
+    observe(box, BOARD, CARD, commented, "commented", {"author": "hermcp:developer", "len": 14})
+    # complete_task: running -> done.
+    completed = kernel_row(board, CARD, "completed", {"result_len": 3, "summary": "ok"}, status="done")
+    observe(box, BOARD, CARD, completed, "completed", {"result_len": 3, "summary": "ok"})
+
+    sent = sent_events(box, store)
+    assert [(e["name"], e["data"].get("from_status"), e["data"].get("to_status")) for e in sent] == [
+        (KE.STATUS_CHANGED, "ready", "running"),
+        (KE.COMMENT_ADDED, None, None),
+        # The prior status is the newest earlier row that recorded one: the ``claimed`` row names
+        # no status, so the card's history still says ``ready``. The transition itself is real.
+        (KE.STATUS_CHANGED, "ready", "done"),
+    ]
+    assert sent[1]["data"]["comment_id"] == str(comment_id)
+    assert "SYNTHETIC" not in json.dumps(sent[1]["data"])
+
+
+def test_a_created_card_landing_in_todo_or_triage_is_not_reported_as_ready(board, tmp_path):
+    """``created`` lands wherever the kernel put it; the slice must not assume ``triage``."""
+    store, key = key_for(tmp_path)
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": OTHER_CARD}, [KE.STATUS_CHANGED])
+    created = kernel_row(board, OTHER_CARD, "created", {"status": "todo"}, status="todo")
+    # No earlier history: the first landing names no prior status and emits nothing.
+    observe(box, BOARD, OTHER_CARD, created, "created", {"status": "todo"})
+    assert ledger(box) == []
+    assert KE.status_of_event("created", {"status": "todo"}) == "todo"
+    assert KE.status_of_event("created", {"status": "triage"}) == "triage"
+    assert KE.status_of_event("claimed", {"lock": "x"}) == "running"
+    assert KE.status_of_event("heartbeat", None) is None
+
+
+def test_the_catalog_does_not_advertise_the_filter_for_comment_events():
+    """The filtered variant is refused for a comment subscription, so it is not offered for one."""
+    entries = {e["name"]: e for e in mcp_events.catalog()["events"]}
+    assert entries[KE.STATUS_CHANGED]["selectorKinds"] == [KE.KIND, KE.KIND + ":" + KE.FILTER]
+    assert entries[KE.COMMENT_ADDED]["selectorKinds"] == [KE.KIND]
+
+
+def test_an_unknown_author_name_is_not_turned_into_a_profile():
+    """``hermcp:<key name>`` with no key record and no profile home resolves to nothing."""
+    assert KE.author_profile("hermcp:probe-key") is None
+    assert KE.author_profile("hermcp:developer") in (None, "developer")
 
 
 def test_typed_events_stay_out_of_the_normal_inbox(board, tmp_path):

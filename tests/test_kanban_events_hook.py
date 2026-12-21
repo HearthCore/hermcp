@@ -21,6 +21,8 @@ CARD = "t_abc12345"
 
 _SCHEMA = """
 CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT);
+CREATE TABLE task_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
+                            author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, run_id INTEGER,
                           kind TEXT NOT NULL, payload TEXT, created_at INTEGER NOT NULL);
 """
@@ -57,7 +59,10 @@ def ledger(home):
 
 
 def test_status_transition_is_emitted_once_per_kernel_row(board, home):
-    row = kernel(board, "status", {"status": "ready", "from_status": "todo"}, status="ready")
+    # The kernel's ``status`` row names only the landed status; the prior one comes from the card's
+    # own earlier history, so the card starts in ``todo`` and the row lands it in ``ready``.
+    kernel(board, "created", {"status": "todo"}, status="todo")
+    row = kernel(board, "status", {"status": "ready", "requested_status": "ready"}, status="ready")
     hook.handle_task_updated(task_id=CARD, board=BOARD, assignee="developer", run_id=None,
                              changed_fields=["status"])
     rows = ledger(home)
@@ -77,13 +82,22 @@ def test_a_row_that_did_not_move_the_card_emits_nothing(board, home):
 
 
 def test_comment_row_emits_the_id_and_never_the_body(board, home):
-    kernel(board, "commented", {"comment_id": 42, "author": "hermcp:developer"})
+    # The kernel's ``commented`` row carries the author and the body length, never the comment id;
+    # the id comes from the ``task_comments`` row the same write inserted.
+    con = sqlite3.connect(board)
+    con.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+                (CARD, "hermcp:developer", "SYNTHETIC body", int(time.time())))
+    con.commit()
+    comment_id = con.execute("SELECT id FROM task_comments").fetchone()[0]
+    con.close()
+    kernel(board, "commented", {"author": "hermcp:developer", "len": 14})
     hook.handle_task_updated(task_id=CARD, board=BOARD, changed_fields=["comment"])
     rows = ledger(home)
     assert [r["kind"] for r in rows] == [KE.COMMENT_ADDED]
     data = json.loads(rows[0]["event_payload"])
-    assert data["comment_id"] == "42"
+    assert data["comment_id"] == str(comment_id)
     assert "body" not in data and "text" not in data
+    assert "SYNTHETIC" not in json.dumps(data)
 
 
 def test_unknown_card_or_board_is_quiet(board, home):

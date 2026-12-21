@@ -16,10 +16,10 @@ What the hook carries, and what it does not:
 * No status value, no previous status, no ``task_events`` row id, no comment id.
 
 So the call site reads the two facts the kernel does not hand over from the board's own database,
-read-only and bounded: the card's current status and the newest ``task_events`` row. A status event is
-emitted only when the card's status differs from the newest row's recorded ``from_status`` (the
-producer's own duplicate guard is the ``task_events`` id), and a comment event only for a ``commented``
-row. Nothing here writes to the board.
+read-only and bounded: the newest ``task_events`` row, and — for a comment — the ``task_comments``
+row that carries the id. The producer decides which status a kind lands in and reads the prior
+status from the card's own earlier rows; the producer's own duplicate guard is the ``task_events``
+id. Nothing here writes to the board.
 
 Best effort by construction: Hermes swallows observer exceptions, and this module swallows its own as
 well, so a ledger problem can never fail a card write. Disable with ``HERMCP_KANBAN_EVENTS=0``.
@@ -75,18 +75,6 @@ def _newest_row(db: Path, task_id: str) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def _card_status(db: Path, task_id: str) -> str | None:
-    try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
-        try:
-            row = con.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return None
-    return row[0] if row is not None else None
-
-
 def _payload(raw: Any) -> dict[str, Any] | None:
     if isinstance(raw, dict):
         return raw
@@ -119,21 +107,20 @@ def handle_task_updated(**payload: Any) -> None:
         data = _payload(row.get("payload"))
         kind = row.get("kind")
         if kind == COMMENT_KIND:
-            comment_id = (data or {}).get("comment_id")
-            if comment_id is None:
-                return
+            # The kernel's ``commented`` row carries only the author and the body length; the
+            # producer reads the comment id from the ``task_comments`` row itself.
             kanban_events.emit_comment(
-                board=board, card_id=task_id, comment_id=comment_id, event_id=row["id"],
+                board=board, card_id=task_id, event_id=row["id"],
                 author=(data or {}).get("author"),
             )
             return
-        landed = _card_status(db, task_id)
+        landed = kanban_events.status_of_event(kind, data, board, task_id)
         if landed is None:
             return
-        # The newest row records the status the card had before it landed; a row that did not move
-        # the card carries no transition and is not emitted.
-        prior = (data or {}).get("from_status")
-        if not isinstance(prior, str) or prior == landed:
+        # The kernel writes no prior-status field, so the producer reads the prior status from the
+        # card's own earlier rows. A row that did not move the card emits nothing.
+        prior = kanban_events.previous_status(board, task_id, landed, row["id"])
+        if prior is None or prior == landed:
             return
         kanban_events.emit_status_change(
             board=board, card_id=task_id, from_status=prior, to_status=landed, event_id=row["id"],
