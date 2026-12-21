@@ -7,6 +7,7 @@ board database, so nothing here touches a live board.
 import json
 import sqlite3
 import time
+from pathlib import Path
 
 import pytest
 
@@ -166,33 +167,58 @@ def test_status_filter_is_an_accepted_exact_variant():
     assert KE.validate_selector(keys)
     assert mcp_events.SELECTORS[KE.KIND].validate_selector(keys)
     assert not KE.validate_selector({**keys, "to_status": "shipped"})
+    # Reachable through the shared selector: the slice's own validator decides the optional variant.
+    assert mcp_events.validated_selector(KE.KIND, keys, [KE.STATUS_CHANGED]).keys == KE.KEYS
 
 
-def test_status_filter_is_not_yet_reachable_through_the_shared_selector():
-    """Known gap, owned by the integration layer.
-
-    ``mcp_events.validated_selector`` requires the key set to equal ``definition.keys`` exactly, so
-    the contract's "status variant in the same slot" is rejected before this slice's own validator
-    runs. Subscribing with a ``to_status`` filter therefore fails today; plain card selectors work.
-    """
+def test_status_filter_is_refused_for_a_comment_subscription(board, tmp_path):
     keys = {"board": BOARD, "card_id": CARD, "to_status": "done"}
-    with pytest.raises(ValueError):
-        mcp_events.validated_selector(KE.KIND, keys, [KE.STATUS_CHANGED])
-    mcp_events.validated_selector(KE.KIND, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
+    store, key = key_for(tmp_path, profiles=["developer"])
+    box = Inbox(tmp_path / "inbox.db")
+    assert not KE.authorize_subscribe(box, key, keys, [KE.COMMENT_ADDED], time.time())
+
+
+def test_a_filtered_status_subscription_receives_only_that_target_status(board, tmp_path):
+    store, key = key_for(tmp_path, profiles=["developer"])
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD, "to_status": "done"}, [KE.STATUS_CHANGED], sub_id="sub_done")
+    move(box, board, CARD, "status", {"status": "ready"}, "ready", "todo")
+    move(box, board, CARD, "completed", {"summary": "done"}, "done", "ready")
+    sent = sent_events(box, store)
+    assert [(e["data"]["from_status"], e["data"]["to_status"]) for e in sent] == [("ready", "done")]
+
+
+def test_an_unfiltered_card_subscription_still_gets_every_transition(board, tmp_path):
+    store, key = key_for(tmp_path, profiles=["developer"])
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED], sub_id="sub_plain")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD, "to_status": "done"}, [KE.STATUS_CHANGED], sub_id="sub_done")
+    move(box, board, CARD, "status", {"status": "ready"}, "ready", "todo")
+    move(box, board, CARD, "completed", {"summary": "done"}, "done", "ready")
+    sent = sent_events(box, store)
+    # One delivery per (subscription, event): the plain one gets both, the filtered one only "done".
+    assert sorted(e["data"]["to_status"] for e in sent) == ["done", "done", "ready"]
+    with box._session() as db:
+        outcomes = [r[0] for r in db.execute("SELECT outcome FROM delivery_receipts ORDER BY rowid")]
+    assert outcomes == ["delivered"] * 3
 
 
 def test_slice_registers_when_mcp_events_is_imported_first():
-    """Regression: the shared module imports this slice during its own load.
+    """Regression: the shared module imports this slice at its end, during its own load.
 
     Reading ``mcp_events._identifier`` at module level used to raise a circular-import
-    AttributeError that the shared ``except Exception: pass`` swallowed, leaving ``SELECTORS``
-    empty and the whole slice invisible to the service and catalog.
+    AttributeError that a shared ``except Exception: pass`` swallowed, leaving ``SELECTORS`` empty
+    and the whole slice invisible to the service and catalog. The subprocess runs with an explicit
+    ``PYTHONPATH`` and cwd so it does not depend on the checkout's parent directory.
     """
+    import os
     import subprocess
     import sys
 
+    plugins = Path(__file__).resolve().parents[2]
     code = "import hermcp.adapters.mcp_events as m; print(sorted(m.SELECTORS))"
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    env = {**os.environ, "PYTHONPATH": str(plugins)}
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, cwd=str(plugins), env=env)
     assert out.returncode == 0, out.stderr
     assert "kanban_card" in out.stdout
 
@@ -398,6 +424,67 @@ def test_comment_with_foreign_author_is_not_delivered(board, tmp_path):
     # may not see the author's profile (the worker has no payload-narrowing hook).
     assert ledger(box)[0]["comment_id"] == str(comment_id)
     assert sent_events(box, store) == []
+
+
+def test_a_profile_restricted_key_receives_its_own_comment(board, tmp_path):
+    """The MCP write tools stamp ``hermcp:<key name>``, not ``hermcp:<profile>``.
+
+    A key bound to one profile must still be told about the comment it wrote itself: the author is
+    resolved through the key record to the profile the key acts in.
+    """
+    store, key = key_for(tmp_path, profiles=["developer"])
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.COMMENT_ADDED])
+    author = f"hermcp:{key.name}"  # exactly what tools/kanban.py:_author stamps
+    assert KE.author_profile(author, store) == "developer"
+    comment_id = comment(board, CARD, author, "text")
+    KE.hermes_kanban_hook(
+        board=BOARD,
+        card_id=CARD,
+        kind="commented",
+        event_id=comment_id,
+        payload={"author": author, "comment_id": comment_id},
+        inbox=box,
+    )
+    assert ledger(box)[0]["author_id"] == author
+    sent = sent_events(box, store)
+    assert [e["data"]["comment_id"] for e in sent] == [str(comment_id)]
+    assert sent[0]["data"]["author_id"] == author
+    with box._session() as db:
+        assert [r[0] for r in db.execute("SELECT outcome FROM delivery_receipts ORDER BY rowid")] == ["delivered"]
+
+
+def test_an_author_that_names_no_profile_is_left_out_of_the_payload(board, tmp_path):
+    """``hermes``/``default`` authors name no profile; no key is told who wrote the comment."""
+    store, key = key_for(tmp_path)
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.COMMENT_ADDED])
+    comment_id = comment(board, CARD, "hermes", "text")
+    KE.hermes_kanban_hook(
+        board=BOARD,
+        card_id=CARD,
+        kind="commented",
+        event_id=comment_id,
+        payload={"author": "hermes", "comment_id": comment_id},
+        inbox=box,
+    )
+    payload = ledger(box)[0]
+    assert "author_id" not in payload
+    assert len(sent_events(box, store)) == 1
+
+
+def test_the_hook_reads_the_prior_status_when_the_kernel_row_does_not_carry_it(board, tmp_path):
+    """A dashboard-style move: the kernel's ``status`` row names only the landed status.
+
+    The hook must still emit a real transition, with the prior status read from the board database.
+    """
+    store, key = key_for(tmp_path)
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
+    event_id = kernel(board, CARD, "status", {"status": "running"}, status="running")
+    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="status", event_id=event_id, payload={"status": "running"}, inbox=box)
+    sent = sent_events(box, store)
+    assert [(e["data"]["from_status"], e["data"]["to_status"]) for e in sent] == [("todo", "running")]
 
 
 def test_typed_events_stay_out_of_the_normal_inbox(board, tmp_path):

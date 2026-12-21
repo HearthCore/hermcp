@@ -15,14 +15,15 @@ Two event names, one exact selector kind (``kanban_card`` with the keys ``board`
 
 Where the events come from: Hermes' Kanban kernel already records every status landing and every
 comment in the card's own ``task_events`` table. This slice does not poll that table. It reads the
-rows a write just created, at the write itself, and appends them to the ledger:
+row a write just created, at the write itself, and appends it to the ledger:
 
 * :func:`emit_status_change` / :func:`emit_comment` are the two producer calls. They take the
   kernel's own ``task_events`` id (and, for a comment, the comment id), so retrying the same write
   produces the same ledger identity and nothing is emitted twice.
 * :func:`hermes_kanban_hook` is the one adapter call the integration owner places at the native
   Kanban ingestion boundary. It is best effort and never raises, so a ledger problem cannot fail a
-  card write.
+  card write. The status before the write is read from the board database, because the kernel's
+  ``status`` event row does not carry it.
 
 A write hermcp itself makes (``kanban_comment``) goes through the same producer call, so an MCP
 comment and a native comment look identical to a subscriber.
@@ -37,6 +38,7 @@ only included when the key may see that author's profile.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -47,10 +49,13 @@ from typing import Any
 from . import mcp_events
 from .inbox_store import Inbox
 
+log = logging.getLogger("hermcp.events")
+
 STATUS_CHANGED = "hermes.kanban.task.status_changed"
 COMMENT_ADDED = "hermes.kanban.task.comment_added"
 KIND = "kanban_card"
 KEYS = frozenset({"board", "card_id"})
+FILTER = "to_status"
 
 # The board's own status vocabulary (hermes_cli.kanban_db); a transition to anything else is not a
 # card status and is never emitted.
@@ -98,7 +103,7 @@ def validate_selector(keys: dict) -> bool:
     so it is validated here and enforced by the shared fan-out, which matches the whole selector
     mapping against the event's own selectors.
     """
-    if not isinstance(keys, dict) or not {"board", "card_id"} <= set(keys) <= {"board", "card_id", "to_status"}:
+    if not isinstance(keys, dict) or not {"board", "card_id"} <= set(keys) <= {"board", "card_id", FILTER}:
         return False
     board, card_id = keys["board"], keys["card_id"]
     if not isinstance(board, str) or not isinstance(card_id, str):
@@ -110,9 +115,14 @@ def validate_selector(keys: dict) -> bool:
         return False
     if board != board.strip().lower() or not 1 <= len(board) <= 64:
         return False
-    if "to_status" in keys:
-        return keys["to_status"] in STATUSES
+    if FILTER in keys:
+        return keys[FILTER] in STATUSES
     return True
+
+
+def filter_keys(keys: dict) -> dict:
+    """The exact card keys of a selector, without the optional status filter."""
+    return {k: keys[k] for k in ("board", "card_id")}
 
 
 # -- payload validators -------------------------------------------------------------------------
@@ -208,22 +218,34 @@ def _connect(db: Path) -> sqlite3.Connection:
     return con
 
 
-def card_assignee(board: str, card_id: str) -> tuple[str | None, bool]:
-    """``(assignee, found)`` of one card, read live from its board database."""
+def _card_row(board: str, card_id: str, columns: str = "assignee") -> sqlite3.Row | None:
+    """One card row (read-only, bounded), or None when the board or the card is gone."""
     db = board_db_path(board)
     if db is None:
-        return None, False
+        return None
     try:
         con = _connect(db)
         try:
-            row = con.execute("SELECT assignee FROM tasks WHERE id = ?", (card_id,)).fetchone()
+            return con.execute(f"SELECT {columns} FROM tasks WHERE id = ?", (card_id,)).fetchone()  # noqa: S608
         finally:
             con.close()
     except sqlite3.Error:
-        return None, False
+        return None
+
+
+def card_assignee(board: str, card_id: str) -> tuple[str | None, bool]:
+    """``(assignee, found)`` of one card, read live from its board database."""
+    row = _card_row(board, card_id)
     return (row["assignee"], True) if row is not None else (None, False)
 
 
+def card_status(board: str, card_id: str) -> str | None:
+    """The card's current status, read live from its board database (None when it is gone)."""
+    row = _card_row(board, card_id, "status")
+    return row["status"] if row is not None else None
+
+
+# -- comment authors ----------------------------------------------------------------------------
 def _author_profile(author: str | None) -> str | None:
     """The profile a comment author belongs to, when the author names one (``hermcp:<profile>``)."""
     if not isinstance(author, str):
@@ -232,8 +254,27 @@ def _author_profile(author: str | None) -> str | None:
     return author[len(prefix) :] if author.startswith(prefix) and len(author) > len(prefix) else None
 
 
-def _may_see_author(scopes, author: str | None) -> bool:
-    profile = _author_profile(author)
+def author_profile(author: str | None, keystore=None) -> str | None:
+    """The profile a comment author acts in.
+
+    ``hermcp:<profile>`` names the profile directly. ``hermcp:<key name>`` (what the MCP write tools
+    stamp) is resolved through the key store: a key restricted to profiles acts in the one profile it
+    is bound to. An author that names neither stays unresolved, and then no key is told who wrote it.
+    """
+    named = _author_profile(author)
+    if named is not None:
+        return named
+    if keystore is None or not isinstance(author, str) or not author.startswith("hermcp:"):
+        return None
+    try:
+        record = keystore.get(author[len("hermcp:") :])
+    except Exception:  # noqa: BLE001 - an unreadable key store resolves nothing
+        return None
+    return record.scopes.bound_profile()
+
+
+def _may_see_author(scopes, author: str | None, keystore=None) -> bool:
+    profile = author_profile(author, keystore)
     return bool(profile) and scopes.profile_allowed(profile)
 
 
@@ -249,6 +290,10 @@ def authorize_subscribe(inbox, key, keys: dict, event_types, now: float) -> bool
         return False
     if any(t not in EVENTS for t in event_types):
         return False
+    if not validate_selector(keys):
+        return False
+    if FILTER in keys and STATUS_CHANGED not in event_types:
+        return False  # a target-status filter only means something for a status subscription
     assignee, found = card_assignee(keys["board"], keys["card_id"])
     if not found:
         return False
@@ -264,9 +309,11 @@ def authorize_delivery(inbox, key, keys: dict, event_name: str, payload: dict, n
     """
     if event_name not in EVENTS or not EVENTS[event_name].validate_payload(payload):
         return False
-    if payload.get("board") != keys.get("board") or payload.get("card_id") != keys.get("card_id"):
+    if not validate_selector(keys):
         return False
-    if "to_status" in keys and (event_name != STATUS_CHANGED or payload.get("to_status") != keys["to_status"]):
+    if any(payload.get(k) != v for k, v in filter_keys(keys).items()):
+        return False
+    if FILTER in keys and (event_name != STATUS_CHANGED or payload.get("to_status") != keys[FILTER]):
         return False
     assignee, found = card_assignee(keys["board"], keys["card_id"])
     if not found or not _owns_card(key, assignee):
@@ -275,7 +322,7 @@ def authorize_delivery(inbox, key, keys: dict, event_name: str, payload: dict, n
     # may not see the author's profile or refusing the delivery; the shared worker has no hook for
     # payload narrowing, so this slice refuses instead. The event stays in the ledger (source data)
     # and the subscription keeps receiving events it is allowed to see in full.
-    if "author_id" in payload and not _may_see_author(key.scopes, f"hermcp:{payload['author_id']}"):
+    if "author_id" in payload and not _may_see_author(key.scopes, payload["author_id"], getattr(key, "keystore", None)):
         return False
     return True
 
@@ -289,38 +336,24 @@ def definition() -> mcp_events.SelectorDefinition:
     return mcp_events.SelectorDefinition(KEYS, validate_selector, authorize_subscribe, authorize_delivery, EVENTS)
 
 
-def register() -> None:
-    """Fill this slice's slot in the shared selector table (idempotent)."""
-    mcp_events.SELECTORS[KIND] = definition()
-
-
-# Fill the shared slot at import: the catalog and the RPC service read it, and a slice that is
-# imported must be visible without a separate registration call.
-register()
+def registrations() -> dict[str, mcp_events.SelectorDefinition]:
+    """The entries the shared module installs at its end (``SELECTORS.update(...)``)."""
+    return {KIND: definition()}
 
 
 # -- producer -----------------------------------------------------------------------------------
-def _event_selectors(keys: dict) -> dict:
+def _event_selectors(board: str, card_id: str, to_status: str | None = None) -> dict[str, dict]:
     """The selector mapping an event is filed under.
 
-    The shared fan-out matches a subscription's whole ``selector_keys`` against this mapping, so an
-    event that carries a target status is filed under both the exact card selector and its
-    status-filtered variant: a subscription narrowed to one target status only matches the latter,
-    and a plain card subscription still matches the former. Comment events carry no target status and
-    are filed under the exact card selector alone.
+    The shared fan-out matches a subscription's whole ``selector_keys`` against this mapping, so a
+    status event is filed under both the exact card selector and its status-filtered variant: a
+    subscription narrowed to one target status matches the latter, a plain card subscription the
+    former. Comment events carry no target status and are filed under the exact card selector alone.
     """
-    exact = {k: keys[k] for k in ("board", "card_id") if k in keys}
-    # Filed under the exact card selector only. The status filter is part of a subscription's own
-    # ``selector_keys``; a filtered subscription is not reachable through the shared
-    # ``validated_selector`` yet (see the known-gap test), so no second filing is produced here.
-    return {KIND: exact}
-
-
-def _status_filter(keys: dict) -> dict | None:
-    """The status-filtered selector variant of a card, or None when no filter applies."""
-    if "to_status" not in keys:
-        return None
-    return {"board": keys["board"], "card_id": keys["card_id"], "to_status": keys["to_status"]}
+    filed = {KIND: {"board": board, "card_id": card_id}}
+    if to_status is not None:
+        filed[KIND + ":" + FILTER] = {"board": board, "card_id": card_id, FILTER: to_status}
+    return filed
 
 
 def _status_of(kind: str, payload: dict | None) -> str | None:
@@ -360,16 +393,21 @@ def _append(
     data: dict,
     db: sqlite3.Connection | None,
     inbox: Inbox | None,
-    keys: dict | None = None,
+    to_status: str | None = None,
 ) -> str | None:
     if inbox is None:
         from ..settings import load_settings
         from .inbox_store import get_inbox
 
         inbox = get_inbox(load_settings())
-    exact = {"board": board, "card_id": card_id}
-    filed = _event_selectors(keys) if keys else {KIND: exact}
-    return inbox.append_typed_event(name=name, identity=identity, observed_at=observed_at, selectors=filed, payload=data, db=db)
+    return inbox.append_typed_event(
+        name=name,
+        identity=identity,
+        observed_at=observed_at,
+        selectors=_event_selectors(board, card_id, to_status),
+        payload=data,
+        db=db,
+    )
 
 
 def emit_status_change(
@@ -391,24 +429,15 @@ def emit_status_change(
     """
     if from_status == to_status or from_status not in STATUSES or to_status not in STATUSES:
         return None
+    stamp = time.time() if observed_at is None else observed_at
     data = {
         "board": board,
         "card_id": card_id,
         "from_status": from_status,
         "to_status": to_status,
-        "timestamp": _utc(time.time() if observed_at is None else observed_at),
+        "timestamp": _utc(stamp),
     }
-    return _append(
-        STATUS_CHANGED,
-        f"{board}/{card_id}/status/{event_id}",
-        time.time() if observed_at is None else observed_at,
-        board,
-        card_id,
-        data,
-        db,
-        inbox,
-        keys={"board": board, "card_id": card_id, "to_status": to_status},
-    )
+    return _append(STATUS_CHANGED, f"{board}/{card_id}/status/{event_id}", stamp, board, card_id, data, db, inbox, to_status)
 
 
 def emit_comment(
@@ -424,20 +453,14 @@ def emit_comment(
 ) -> str | None:
     """Append one newly written comment of one card: its id, never its text.
 
-    ``author_id`` is only added when the author names a profile (``hermcp:<profile>``); delivery
-    drops it again for any key that may not see that profile.
+    ``author_id`` is only added when the author names a profile or a key that is bound to one;
+    delivery drops it again for any key that may not see that profile.
     """
     stamp = time.time() if observed_at is None else observed_at
     data = {"board": board, "card_id": card_id, "comment_id": str(comment_id), "timestamp": _utc(stamp)}
-    if _author_profile(author):
+    if author_profile(author) is not None:
         data["author_id"] = author
     return _append(COMMENT_ADDED, f"{board}/{card_id}/comment/{event_id}", stamp, board, card_id, data, db, inbox)
-
-
-def _may_see_author_in(payload: dict, key) -> bool:
-    """Whether the current key may see the author named in this payload (no author = nothing to hide)."""
-    author = payload.get("author_id")
-    return author is None or _may_see_author(key.scopes, author)
 
 
 def hermes_kanban_hook(
@@ -456,8 +479,9 @@ def hermes_kanban_hook(
 
     ``kind``/``event_id``/``payload`` are the kernel ``task_events`` row that was just written;
     ``status`` is the card's status after the write and ``previous_status`` its status before it.
-    A comment row emits its comment id; any other row emits a transition only when the status
-    actually moved. Nothing here can fail the card write.
+    The kernel's ``status`` row does not carry the prior status, so when the caller does not know it
+    the board database is read instead. A comment row emits its comment id; any other row emits a
+    transition only when the status actually moved. Nothing here can fail the card write.
     """
     try:
         data = _payload(payload)
@@ -476,12 +500,19 @@ def hermes_kanban_hook(
             )
             return
         landed = _status_of(kind, data) or status
-        prior = previous_status
-        if landed is None or prior is None or landed == prior:
+        if landed is None:
+            return
+        prior = previous_status if previous_status is not None else card_status(board, card_id)
+        if prior is None or landed == prior:
             return
         emit_status_change(
-            board=board, card_id=card_id, from_status=prior, to_status=landed, event_id=event_id, observed_at=observed_at, inbox=inbox
+            board=board,
+            card_id=card_id,
+            from_status=prior,
+            to_status=landed,
+            event_id=event_id,
+            observed_at=observed_at,
+            inbox=inbox,
         )
-    except Exception as exc:  # noqa: BLE001 - a ledger problem must never fail a card write
-        print("DEBUG hook", repr(exc), file=__import__("sys").stderr)
-        return
+    except Exception:  # noqa: BLE001 - a ledger problem must never fail a card write
+        log.warning("Kanban event emission failed for board=%s kind=%s", board, kind)

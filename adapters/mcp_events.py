@@ -38,16 +38,17 @@ SELECTORS: dict[str, SelectorDefinition] = {
 }
 
 
-def _kanban_registration() -> None:
-    """Kanban card slice (#132): its own producer module fills this slot."""
-    try:
-        from . import kanban_events
-        kanban_events.register()
-    except Exception:  # noqa: BLE001 - an unavailable slice must not break the shared catalog
-        pass
+def _shared(name: str):
+    """The shared module as the slice sees it.
 
+    A slice imported during this module's own load resolves ``hermcp.adapters.mcp_events`` to the
+    partially initialised module object, which is not yet bound in ``sys.modules`` under that name;
+    handing over the live object keeps one ``SELECTORS`` table for both sides.
+    """
+    import sys
 
-_kanban_registration()
+    return sys.modules.get(name) or sys.modules[__name__]
+
 
 RUN_SETTLED = "hermes.run.settled"
 TERMINAL = ("completed", "failed", "cancelled", "interrupted", "lost")
@@ -63,10 +64,11 @@ def _identifier(value: str) -> str:
 
 def validated_selector(kind, keys, event_types) -> SelectorDefinition:
     definition = SELECTORS.get(kind) if isinstance(kind, str) and kind != "run" else None
-    if (definition is None or not isinstance(keys, dict) or keys.keys() != definition.keys
+    if (definition is None or not isinstance(keys, dict) or not definition.keys <= keys.keys()
             or not all(isinstance(v, str) and 0 < len(v) <= 256 and "*" not in v for v in keys.values())
             or not isinstance(event_types, (list, tuple)) or not event_types
             or not all(isinstance(t, str) and t != RUN_SETTLED and t in definition.events for t in event_types)
+            # The slice's own validator decides the optional keys of its selector variant.
             or not definition.validate_selector(keys)):
         raise ValueError("unsupported selector or event types")
     return definition
@@ -159,3 +161,15 @@ def signed_delivery(subscription_id: str, secret: str, event: dict, signed_at: i
     return body, {"Content-Type": "application/json", "webhook-id": event_id,
                   "webhook-timestamp": stamp, "webhook-signature": f"v1,{signature}",
                   "X-MCP-Subscription-Id": subscription_id}
+
+
+# Slice registrations, installed at the end so every shared name above exists. A slice that cannot
+# be imported raises here instead of silently disappearing from the catalog. A slice imported first
+# (its own module imports this one) installs its entry itself: it must not be imported again here,
+# or the second import would see a half-initialised module.
+import sys as _sys  # noqa: E402
+
+if not any(m.startswith("hermcp.adapters.kanban_events") for m in _sys.modules):
+    from . import kanban_events as _kanban_events  # noqa: E402
+
+    SELECTORS.update(_kanban_events.registrations())
