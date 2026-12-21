@@ -27,7 +27,8 @@ def _shared():
     module top would race a half-initialised module whenever this one is imported first, so the
     already-loaded module is looked up instead of imported.
     """
-    return sys.modules["hermcp.adapters.mcp_events"]
+    # Relative to this package: Hermes' plugin loader imports it as ``hermes_plugins.hermcp``, not ``hermcp``.
+    return sys.modules[f"{__package__}.mcp_events"]
 
 REQUESTED = "hermes.approval.requested"
 DECIDED = "hermes.approval.decided"
