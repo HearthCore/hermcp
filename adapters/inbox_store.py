@@ -206,6 +206,13 @@ class Inbox:
             run_id TEXT PRIMARY KEY, profile TEXT NOT NULL, session_id TEXT, key_id TEXT NOT NULL,
             key_name TEXT NOT NULL, started_at REAL NOT NULL, expires_at REAL NOT NULL,
             done INTEGER NOT NULL DEFAULT 0, done_at REAL, last_status TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
+            id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES watches(run_id) ON DELETE CASCADE,
+            profile TEXT NOT NULL, owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL,
+            callback_url TEXT NOT NULL, signing_secret TEXT NOT NULL, expires_at REAL NOT NULL,
+            created_at REAL NOT NULL, updated_at REAL NOT NULL,
+            UNIQUE(run_id, owner_key_id))""")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_expiry ON subscriptions(expires_at)")
         have_w = {r[1] for r in db.execute("PRAGMA table_info(watches)")}
         for name, decl in WATCH_NEW_COLUMNS:           # live activity of a run: ONE value per run, never events
             if name not in have_w:
@@ -778,6 +785,45 @@ class Inbox:
                        "client,client_session) VALUES(?,?,?,?,?,?,?,?,?)",
                        (run_id, profile, session_id, key_id, key_name, now, now + self.watch_ttl_s,
                         client or None, client_session or None))
+
+    def upsert_subscription(self, *, subscription_id: str, run_id: str, profile: str, owner_key_id: str,
+                            key_fingerprint: str, callback_url: str, signing_secret: str,
+                            expires_at: float, now: float | None = None) -> str:
+        """Create or refresh one run subscription; secret is stored only in this private ledger."""
+        now = time.time() if now is None else now
+        if not all(isinstance(v, str) and v for v in
+                   (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret)):
+            raise ToolError("invalid_subscription", "subscription fields must be non-empty")
+        if len(callback_url) > 2048 or len(key_fingerprint) != 64 or not now < expires_at <= now + 30 * 86400:
+            raise ToolError("invalid_subscription", "subscription expiry or field size is invalid")
+        with self._session() as db:
+            watch = db.execute("SELECT profile,key_id,done,expires_at FROM watches WHERE run_id=?", (run_id,)).fetchone()
+            if watch is None or watch["profile"] != profile or watch["key_id"] != owner_key_id or watch["done"] or watch["expires_at"] <= now:
+                raise ToolError("subscription_denied", "run is not an active watch owned by this key and profile")
+            old = db.execute("SELECT id FROM subscriptions WHERE run_id=? AND owner_key_id=?", (run_id, owner_key_id)).fetchone()
+            if old and old["id"] != subscription_id:
+                raise ToolError("subscription_conflict", "owner already has a subscription for this run")
+            db.execute("""INSERT INTO subscriptions
+                (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(run_id,owner_key_id) DO UPDATE SET
+                key_fingerprint=excluded.key_fingerprint,callback_url=excluded.callback_url,
+                signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,updated_at=excluded.updated_at""",
+                (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret,
+                 expires_at, now, now))
+        return subscription_id
+
+    def get_subscription(self, subscription_id: str, *, owner_key_id: str, now: float | None = None) -> dict[str, Any] | None:
+        """Return internal subscription credentials only to the caller that already holds this owner identity."""
+        now = time.time() if now is None else now
+        with self._session() as db:
+            row = db.execute("SELECT * FROM subscriptions WHERE id=? AND owner_key_id=? AND expires_at>?",
+                             (subscription_id, owner_key_id, now)).fetchone()
+            return dict(row) if row else None
+
+    def unsubscribe(self, subscription_id: str, *, owner_key_id: str) -> bool:
+        with self._session() as db:
+            return db.execute("DELETE FROM subscriptions WHERE id=? AND owner_key_id=?",
+                              (subscription_id, owner_key_id)).rowcount == 1
 
     def settle_watches(self, now: float | None = None) -> int:
         """Watch housekeeping: close watches past their TTL, drop done ones past their retention.
