@@ -137,7 +137,10 @@ def test_rpc_requires_exact_selector_and_explicit_types(tmp_path, monkeypatch):
     service = EventsService(box, store, post=post)
     params = {"selector": {"kind": "item", "keys": {"item": "item_a"}}, "eventTypes": [OTHER, NAME],
               "delivery": {"mode": "webhook", "url": "https://callback.invalid/hook", "secret": SECRET}}
-    assert service.list(principal)["events"][1]["selectorKinds"] == ["item"]
+    # Look the entry up by event name: the catalog's position depends on which slices are
+    # registered, so a positional index would silently assert about another slice's event.
+    catalog = {event["name"]: event for event in service.list(principal)["events"]}
+    assert catalog[NAME]["selectorKinds"] == ["item"]
     for overrides in ({"eventTypes": []}, {"eventTypes": [mcp_events.RUN_SETTLED]},
                       {"selector": {"kind": "item", "keys": {"item": "item_*"}}},
                       {"selector": {"kind": "item", "keys": {"item": "item_a", "extra": "x"}}},
