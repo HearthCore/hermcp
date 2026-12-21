@@ -126,6 +126,11 @@ def key_for(tmp_path, profiles=("*",), name="subscriber"):
     return store, key
 
 
+def seed(box, board, card_id, status):
+    """The card's first kernel row: ``create_task`` names the status it lands in."""
+    return kernel(board, card_id, "created", {"assignee": "developer", "status": status}, status=status)
+
+
 def move(box, board, card_id, kind, payload, status, previous=None):
     """The native ingestion boundary: one kernel row, then the producer hook for that row.
 
@@ -199,6 +204,7 @@ def test_an_unfiltered_card_subscription_still_gets_every_transition(board, tmp_
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED], sub_id="sub_plain")
     subscribe(box, key, {"board": BOARD, "card_id": CARD, "to_status": "done"}, [KE.STATUS_CHANGED], sub_id="sub_done")
+    seed(box, board, CARD, "todo")
     move(box, board, CARD, "status", {"status": "ready"}, "ready", "todo")
     move(box, board, CARD, "completed", {"summary": "done"}, "done", "ready")
     sent = sent_events(box, store)
@@ -346,6 +352,7 @@ def test_delivery_is_scoped_to_the_exact_card_and_rechecks_ownership(board, tmp_
     store, key = key_for(tmp_path, profiles=["developer"])
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
+    seed(box, board, CARD, "todo")
     move(box, board, CARD, "status", {"status": "ready"}, "ready", "todo")
     sent = sent_events(box, store)
     assert len(sent) == 1
@@ -549,12 +556,71 @@ def test_the_kernel_payloads_alone_produce_one_event_per_real_mutation(board, tm
     assert [(e["name"], e["data"].get("from_status"), e["data"].get("to_status")) for e in sent] == [
         (KE.STATUS_CHANGED, "ready", "running"),
         (KE.COMMENT_ADDED, None, None),
-        # The prior status is the newest earlier row that recorded one: the ``claimed`` row names
-        # no status, so the card's history still says ``ready``. The transition itself is real.
-        (KE.STATUS_CHANGED, "ready", "done"),
+        # The ``claimed`` row names no status, but it still *landed* the card in ``running``: the
+        # history replay keeps that landing, so the completion comes from ``running``, not ``ready``.
+        (KE.STATUS_CHANGED, "running", "done"),
     ]
     assert sent[1]["data"]["comment_id"] == str(comment_id)
     assert "SYNTHETIC" not in json.dumps(sent[1]["data"])
+
+
+def test_a_transition_after_a_claim_reports_the_claimed_status_as_its_prior(board, tmp_path):
+    """F14: ``ready -> running -> done`` must report ``running -> done``, not ``ready -> done``.
+
+    The kernel's ``claimed`` row carries ``{"lock", "expires", "run_id"}`` and no status field, so a
+    scan for a status field skips the real prior state. The history replay must keep the landing the
+    claim itself made.
+    """
+    store, key = key_for(tmp_path)
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
+    created = kernel_row(board, CARD, "created", {"assignee": "developer", "status": "ready"}, status="ready")
+    observe(box, BOARD, CARD, created, "created", {"assignee": "developer", "status": "ready"})
+    claimed = kernel_row(board, CARD, "claimed", {"lock": "hermes:1", "expires": 1, "run_id": 1}, status="running")
+    observe(box, BOARD, CARD, claimed, "claimed", {"lock": "hermes:1", "expires": 1, "run_id": 1})
+    completed = kernel_row(board, CARD, "completed", {"result_len": 3, "summary": "ok"}, status="done")
+    observe(box, BOARD, CARD, completed, "completed", {"result_len": 3, "summary": "ok"})
+    assert [(e["data"]["from_status"], e["data"]["to_status"]) for e in sent_events(box, store)] == [
+        ("ready", "running"),
+        ("running", "done"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "kind,payload,prior,landed",
+    [
+        # block_task: running -> blocked; the payload names reason/kind/recurrences/source_status.
+        ("blocked", {"reason": "needs a human", "kind": "needs_input", "recurrences": 1, "source_status": "running"}, "running", "blocked"),
+        # unblock_task: the kernel writes ``None`` when it lands in ready.
+        ("unblocked", None, "blocked", "ready"),
+        # reopen_review_task: also ``None`` when it lands in ready.
+        ("review_reopened", None, "review", "ready"),
+    ],
+)
+def test_block_unblock_and_review_reopen_emit_a_real_transition(board, tmp_path, kind, payload, prior, landed):
+    """F15: these three kinds name no status in their payload, so they must land from the kind.
+
+    Driven with the real hook signature — no ``status``, no ``previous_status`` — which is what the
+    shared call site supplies.
+    """
+    store, key = key_for(tmp_path)
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
+    # The card's history puts it in ``prior`` before the row under test.
+    kernel_row(board, CARD, "created", {"assignee": "developer", "status": prior}, status=prior)
+    event_id = kernel_row(board, CARD, kind, payload, status=landed)
+    observe(box, BOARD, CARD, event_id, kind, payload)
+    assert [(e["data"]["from_status"], e["data"]["to_status"]) for e in sent_events(box, store)] == [(prior, landed)]
+
+
+def test_status_of_gives_the_three_kinds_a_real_landing():
+    """The kind map must not defer to a payload status these payloads never carry."""
+    assert KE.status_of_event("blocked", {"reason": "x", "kind": "needs_input"}) == "blocked"
+    assert KE.status_of_event("unblocked", None) == "ready"
+    assert KE.status_of_event("review_reopened", None) == "ready"
+    # A payload that does name a different landing wins for the kinds that may resume elsewhere.
+    assert KE.status_of_event("unblocked", {"status": "review", "resume_status": "review"}) == "review"
+    assert KE.status_of_event("review_reopened", {"status": "todo"}) == "todo"
 
 
 def test_a_created_card_landing_in_todo_or_triage_is_not_reported_as_ready(board, tmp_path):
@@ -589,6 +655,7 @@ def test_typed_events_stay_out_of_the_normal_inbox(board, tmp_path):
     store, key = key_for(tmp_path)
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED, KE.COMMENT_ADDED])
+    seed(box, board, CARD, "todo")
     move(box, board, CARD, "status", {"status": "ready"}, "ready", "todo")
     comment_id = comment(board, CARD, "hermcp:developer", "text")
     KE.hermes_kanban_hook(

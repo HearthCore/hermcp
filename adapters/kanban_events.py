@@ -529,7 +529,7 @@ def _status_of(kind: str, payload: dict | None, board: str | None = None, card_i
     if kind not in _KIND_STATUS:
         return None
     landed = _KIND_STATUS[kind]
-    if isinstance(payload, dict) and (landed is None or kind in _PAYLOAD_OVERRIDES):
+    if isinstance(payload, dict) and (landed is None or kind in _PAYLOAD_OVERRIDES or landed == ""):
         for field in _PAYLOAD_STATUS:
             value = payload.get(field)
             if isinstance(value, str) and value in STATUSES:
@@ -537,6 +537,8 @@ def _status_of(kind: str, payload: dict | None, board: str | None = None, card_i
     if landed:
         return landed
     if landed == "" and board and card_id:
+        # ``created`` with no status in its payload: the card row is the only remaining source.
+        # It is the *current* status, so this is only correct for the newest row of a card.
         return card_status(board, card_id)
     return None
 
