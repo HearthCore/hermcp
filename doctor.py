@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import _yaml
 from .keys import KeyStore
-from .settings import hermes_home, ledger_warnings, load_settings, scope_errors
+from .settings import hermes_home, ledger_warnings, load_settings, oidc_error, scope_errors
 
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
@@ -125,6 +125,17 @@ def run() -> int:
         warn("no OAuth client", "Claude.ai connectors need: python -m hermcp oauth init")
     else:
         print("[info] OAuth not configured (bearer keys only)")
+
+    if s.oidc_enabled:
+        error = oidc_error(s)
+        if error:
+            warn("OIDC disabled", error)
+        elif not client:
+            warn("OIDC disabled", "initialize an OAuth client first")
+        else:
+            print("[info] OIDC identity mappings configured (provider compatibility checked on login)")
+    else:
+        print("[info] OIDC login disabled (opt-in)")
 
     # -- approvals bridge (agent half) per profile -----------------------------------------
     try:

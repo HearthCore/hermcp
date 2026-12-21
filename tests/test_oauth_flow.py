@@ -156,6 +156,30 @@ def test_registration_rejects_bad_metadata(env, body):
     assert r.status_code == 400 and r.json()["error"] in ("invalid_client_metadata", "invalid_redirect_uri")
 
 
+@pytest.mark.parametrize("grants", [
+    [{}], [[]], [None], [1], [True], ["authorization_code", {}],
+    "authorization_code", None, ["client_credentials"],
+])
+def test_registration_rejects_malformed_grant_types(env, grants):
+    from hermcp import oauth
+    c, app, *_ = env
+    before = oauth._load_dcr(app.settings.data)
+    r = c.post("/register", json={"redirect_uris": [CLAUDE_CB], "grant_types": grants})
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_client_metadata"
+    assert r.headers["Cache-Control"] == "no-store"
+    assert oauth._load_dcr(app.settings.data) == before
+
+
+@pytest.mark.parametrize("grants", [
+    ["authorization_code"], ["refresh_token"], ["authorization_code", "refresh_token"],
+])
+def test_registration_accepts_supported_grant_types(env, grants):
+    c, *_ = env
+    doc = _register(c, grant_types=grants)
+    assert doc["grant_types"] == ["authorization_code", "refresh_token"]
+
+
 def test_registration_store_is_bounded(env, monkeypatch):
     from hermcp import oauth
     monkeypatch.setattr(oauth, "MAX_DCR_CLIENTS", 2)
@@ -212,6 +236,38 @@ def test_authorization_code_is_single_use(env):
     assert _token(c, **form).status_code == 200
     r = _token(c, **form)
     assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+
+
+
+def test_pending_consent_is_single_use_even_after_stale_peek(env, monkeypatch):
+    from hermcp import oauth
+    from hermcp.scopes import Scopes
+
+    c, app, *_ = env
+    cid = _register(c)["client_id"]
+    _, key = app.keystore.create("single-use", Scopes(access="read", toolsets=["status"]))
+    r = c.get("/authorize", params={"client_id": cid, "redirect_uri": CLAUDE_CB,
+                                    "response_type": "code", "code_challenge": _pkce()[1],
+                                    "code_challenge_method": "S256", "state": "s", "resource": RESOURCE})
+    rid = parse_qs(urlsplit(r.headers["location"]).query)["rid"][0]
+    original = oauth.HermcpOAuthProvider._peek
+    stale = []
+
+    def peek(provider, request_id):
+        # Simulate a second request having read pending state before the first issued.
+        if request_id == rid and stale and not provider._pending.get(rid):
+            if not provider._lock._is_owned():
+                return stale[0]
+        result = original(provider, request_id)
+        if result is not None and not stale:
+            stale.append(result)
+        return result
+
+    monkeypatch.setattr(oauth.HermcpOAuthProvider, "_peek", peek)
+    assert c.post("/authorize/consent", data={"rid": rid, "key": key}).status_code == 302
+    replay = c.post("/authorize/consent", data={"rid": rid, "key": key})
+    assert replay.status_code == 400
+    assert "location" not in replay.headers
 
 
 def test_consent_rejects_wrong_key_and_expired_rid(env):

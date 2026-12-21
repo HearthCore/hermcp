@@ -402,3 +402,62 @@ hashes (access 1 h, refresh 30 d and rotating, code 60 s) so a restart does not 
 `hermes hermcp oauth init --rotate` replaces the client secret and invalidates every issued
 token; `oauth revoke-all` only drops the tokens.
 
+
+
+---
+
+## Optional Hermes self-hosted OIDC sign-in
+
+HermCP can offer OIDC as an additional sign-in button on the existing connector consent page.
+It uses Hermes' native self-hosted provider and configuration; it is **not** a replacement for
+HermCP's downstream OAuth server, existing `hmcp_` key consent or direct bearer authentication.
+
+1. Configure the Hermes Webapp self-hosted OIDC provider using its canonical
+   `dashboard.oauth.self_hosted` configuration or `HERMES_DASHBOARD_OIDC_ISSUER`,
+   `HERMES_DASHBOARD_OIDC_CLIENT_ID`, and optionally `HERMES_DASHBOARD_OIDC_CLIENT_SECRET`.
+   The HermCP process must resolve that same native configuration in its Hermes environment.
+   Use the provider's exact issuer claim, including any trailing slash. The scopes must contain
+   `openid`. Public upstream clients use PKCE; confidential upstream clients additionally use the
+   configured client secret. No upstream secret goes into a downstream MCP connector.
+2. In your IdP, add the exact HermCP HTTPS redirect URI:
+   `https://<hermcp-host>/authorize/oidc/auth/callback`. Keep the existing Webapp callback.
+   If your IdP allows only a single redirect URI, use a separate client and configure the native
+   provider in the HermCP service's environment explicitly. Do not use wildcard callbacks.
+3. Create a least-privilege HermCP key using the existing keys CLI. Obtain its **key ID**
+   (not name or bearer token) and the account's verified OIDC subject.
+4. Configure the optional feature in HermCP's own environment:
+
+   ```dotenv
+   HERMCP_PUBLIC_URL=https://hermcp.example/mcp
+   HERMCP_OIDC_ENABLED=1
+   HERMCP_OIDC_IDENTITIES='[{"issuer":"https://idp.example/application/o/hermcp/","subject":"example-subject","key_id":"example-key-id"}]'
+   ```
+
+   Use explicit entries for each allowed issuer/subject pair. Duplicate entries, malformed
+   JSON or missing mappings disable OIDC without disabling existing authentication. A mapping
+   is never inferred from username, email, display name or group. Do not map all users to an
+   administrative key. Protect the identity configuration like any authorization policy.
+5. The reverse proxy must expose the new start, callback and consent routes under
+   `/authorize/oidc/` on the configured HTTPS host, preserving the path and method. Do not log
+   callback query strings, cookies, form bodies or authorization headers at the proxy. The
+   built-in Uvicorn access logger redacts the OIDC callback's query string.
+6. Restart HermCP through the existing deployment procedure. Use `hermes hermcp doctor`
+   to inspect local configuration. Establish provider compatibility and complete a test
+   connector login before using it for production workflows.
+
+The two OAuth transactions have different states and PKCE verifiers. Upstream login uses
+a short-lived, HTTP-only, secure browser cookie plus single-use server-side state. Following
+a verified upstream login, the connector must be explicitly authorized using the displayed
+mapped key and current scopes. Only then is a HermCP authorization code issued. The IdP token
+cannot authorize `/mcp`, and no upstream session cookie is reused.
+
+The identity map is read at service startup; changing it requires a restart. Removing a
+mapping or disabling an IdP account prevents new grants after the change takes effect.
+Previously issued HermCP grants remain controlled by the bound HermCP key: revoke or rotate
+that key to invalidate its existing grants. Use `oauth revoke-all` only if all OAuth grants
+must be invalidated. To roll back the feature set `HERMCP_OIDC_ENABLED=0` and restart; legacy
+key-paste OAuth and bearer keys continue to work.
+
+Compatibility is conditional on the native Hermes provider API. CI checks the current upstream
+runtime; the pinned minimum runtime and independent end-to-end security review are required
+before this feature is considered release-ready (see issues #120 and #121).
