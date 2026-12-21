@@ -18,28 +18,30 @@ A subscription has one exact selector, a nonempty explicit event-type filter, an
 
 Use the existing MCP Events envelope (`eventId`, `name`, `timestamp`, `data`, `cursor`) and deterministic/stable event identity across retry/restart. `timestamp` is the persisted observation time in UTC. Session events describe each actual visible terminal turn, including automatic native Kanban return turns and resumed turns, not only runs initiated by `chat_send`. Status events require an actual transition; comment events identify a newly appended comment, never its body. Per-subscription filters select only the event names listed for that selector; Kanban may additionally filter exact target status values. No wildcard selector or implicit broadening.
 
-## Concrete extension points (current #125 base)
+## Shared registration and append API
 
-| Concern | Existing concrete seam | Slice rule |
-|---|---|---|
-| Event type registry/schema | `adapters/mcp_events.py`: `RUN_SETTLED`, `catalog()`, `run_settled()` | Add event definitions and payload validators here only if the implementation requires a shared catalog; preserve the existing run entry byte-for-byte in meaning and shape. Each slice owns its event-specific builder/validation module and tests; no generic schema framework is required. |
-| Selector registry/validation | `adapters/mcp_events_service.py`: event RPC subscribe path and selector validation; `adapters/subscriptions.py`: `bind_subscription()`, `revalidate_key()`, `revalidate_subscription()` | Existing persistence is one-run shaped (`run_id`). Do not silently overload it with non-run selectors. Slice implementation must add a narrowly typed selector-kind and exact selector fields/validation to these seams, with durable migration and fail-closed behavior, or provide an equivalent additive seam demonstrated by tests. Never change current run selector semantics. |
-| Ledger event emission | `adapters/inbox_store.py`: `Inbox` methods `terminal_event()` / `settle_watches()` and approval methods `open_approval()`, `settle_approval()`, `close_run_approvals()` | Emit/append from the existing transaction/state-transition path using the persisted ledger identity/time. Session/approval slices may add only their own event producer module and narrow call site. Kanban must use the existing Inbox/Ledger append path; no watcher or competing source. |
-| Durable outbox delivery filter / authz | `adapters/mcp_events_worker.py`: event selection, delivery admission, `revalidate_subscription()` call; `adapters/mcp_events_service.py`: subscribe-time auth | Filter by exact selector and event type before admission, then recheck authorization/generation and revocation immediately before delivery. Reuse signed delivery in `adapters/mcp_events.py:signed_delivery`; do not create a second worker or outbox. |
+For typed events, `events/subscribe` takes `selector: {kind, keys}`, a nonempty `eventTypes` array, and the same `delivery` and optional `ttlMs` fields as before. `events/unsubscribe` uses the same selector, event types and callback URL (no secret required). Filter order and duplicates do not change subscription identity. The legacy `name`/`arguments` path and run catalog entry are unchanged; do not mix the two forms.
 
-These are current-base inspection points, not a promise that a broad abstraction exists. #125 currently implements only run-ID subscriptions. The slice owners must extend shared persistence/service/worker seams additively and add migration/recovery tests where required; this integration prep intentionally adds no speculative hooks.
+In `adapters/mcp_events.py`, add to `SELECTORS` a `SelectorDefinition(keys, validate_selector, authorize_subscribe, authorize_delivery, events)` for each owned kind. `keys` is a `frozenset` of exact field names. The callbacks return `True` on success:
+
+- `validate_selector(keys)` checks source-specific identifier syntax; the shared layer checks the exact key set and rejects wildcards.
+- `authorize_subscribe(inbox, key, keys, event_types, now)` checks current source ownership and scopes before and after the callback challenge.
+- `authorize_delivery(inbox, key, keys, event_name, payload, now)` checks current source ownership, scopes and that the payload belongs to that selector. It runs under delivery admission locks: use bounded local reads, no network or writes. Omit optional payload fields unless every authorized receiver may see them, or reject delivery when the current key cannot see the full payload.
+- `events` maps exact names to `EventDefinition(schema, validate_payload)`. The schema supplies `description`, `inputSchema` and `payloadSchema` for discovery. The validator takes `payload` and must reject extra fields and non-redacted data. Define it once and reuse it across kinds that support the same event.
+
+Trusted producers call `Inbox.append_typed_event(*, name, identity, observed_at, selectors, payload, db=None)`. Supply the persisted source identity (unique within the event type), observation time in Unix seconds, and a mapping from each applicable selector kind to its exact keys. Pass the current SQLite writer transaction for Inbox-owned changes. The first retained append persists the timestamp and fans out atomically into the existing outbox; duplicate appends do not replay history. These rows are excluded from normal Inbox reads.
 
 ## File ownership and integration order
 
-| Paths | Ownership |
-|---|---|
-| `docs/mcp-events-slices.md` | This prep card only; canonical shared interface contract. |
-| Shared files `adapters/mcp_events.py`, `adapters/mcp_events_service.py`, `adapters/subscriptions.py`, `adapters/mcp_events_worker.py`, `adapters/inbox_store.py`, their existing shared tests and any required Inbox schema migration | Shared conflict hotspot: never parallel-edit. The integration owner (this prep-card implementer) owns reconciliation. Slice PRs must target `bot/hermcp-events-integration`, keep changes minimal, and list exact touched shared paths. |
-| New session-specific producer module/tests | #130 session slice only. |
-| New approval-specific producer module/tests | #131 approval slice only. |
-| New Kanban-specific producer module/tests | #132 Kanban slice only. |
+Each slice owns its new producer, registrations and tests. The only allowed edits to shared code are the slice's import and designated `SELECTORS` slot in `adapters/mcp_events.py`, plus the source wiring below. Keep implementations out of those shared files.
 
-Merge order on the integration branch is **session (#130) → approval (#131) → Kanban (#132)**. The integration owner rebases/reconciles each slice in that order, resolves shared seam conflicts once, then runs the integrated CI. If two slices need the same shared path, the later slice must build on the prior integrated head and make a minimal additive change; it must not independently choose a schema, selector representation or migration. No slice merges directly to main. No production deployment is part of this contract.
+| Slice | Registration slot / exact keys | Allowed shared source wiring |
+|---|---|---|
+| #130 session | `Session registration`: `session_turn` with `profile, session_id` | One hook registration in `__init__.py:register` for the existing visible-turn completion path (must cover native Kanban return turns); not the run watcher. |
+| #131 approval | `Approval registrations`: `approval_session` with `profile, session_id`, and `approval_id` with `approval_id` | Calls to the slice producer only on successful transitions in `adapters/inbox_store.py:open_approval`, `settle_approval` and `close_run_approvals`, inside their existing write transactions. |
+| #132 Kanban | `Kanban registration`: `kanban_card` with `board, card_id`; an exact status variant can add `to_status` in the same slot | One adapter call at the existing native Kanban event ingestion/commit boundary for persisted status and comment transitions. Do not substitute the MCP write wrappers: those would miss native transitions. If that boundary requires edits outside this repo or a new observer, stop and bring the source wiring back to the integration owner. |
+
+The integration owner owns this document and all other shared code, persistence/migration, and shared tests. Rebase slice branches on the updated `bot/hermcp-events-integration`; slice PRs target that branch and list their exact shared changes. Merge order is **session (#130) → approval (#131) → Kanban (#132)**. No merge to main or deploy.
 
 ## Compatibility and acceptance boundary
 
