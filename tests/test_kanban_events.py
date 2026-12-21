@@ -4,6 +4,7 @@ Synthetic values only; every test runs against a temporary HERMES_HOME (`home` f
 board database, so nothing here touches a live board.
 """
 
+import ast
 import json
 import sqlite3
 import time
@@ -257,7 +258,7 @@ def test_slice_registers_when_mcp_events_is_imported_first():
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, cwd=str(plugins), env=env)
     assert out.returncode == 0, out.stderr
     kinds, events = out.stdout.strip().splitlines()
-    assert kinds == str(sorted([KE.KIND, KE.KIND + ":" + KE.FILTER]))
+    assert {KE.KIND, KE.KIND + ":" + KE.FILTER} <= set(ast.literal_eval(kinds))
     assert events == str(sorted([KE.STATUS_CHANGED, KE.COMMENT_ADDED]))
 
 

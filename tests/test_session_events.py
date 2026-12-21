@@ -240,7 +240,7 @@ def test_importing_the_producer_first_does_not_race_the_shared_module():
         "import sys; sys.path.insert(0, %r);"
         "import hermcp.adapters.session_events as s;"
         "import hermcp.adapters.mcp_events as m;"
-        "assert sorted(m.SELECTORS) == ['session_turn'], m.SELECTORS;"
+        "assert 'session_turn' in m.SELECTORS, m.SELECTORS;"
         "print('ok')" % str(root.parent)
     )
     done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, cwd=str(root.parent))

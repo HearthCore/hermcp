@@ -55,8 +55,13 @@ def _identifier(value: Any, pattern: re.Pattern[str]) -> bool:
 
 
 def validate_session_selector(keys: dict) -> bool:
-    """Exact ``{profile, session_id}``; the shared layer already checked the key set and wildcards."""
-    return _identifier(keys.get("profile"), _PROFILE_ID) and _identifier(keys.get("session_id"), _SESSION_ID)
+    """Exact ``{profile, session_id}``; no optional key, so the key set must match exactly.
+
+    The shared ``validated_selector`` only requires the declared keys to be *present* (a kind may
+    add its own optional filter key), so this validator is the sole guard against an undeclared key.
+    """
+    return (isinstance(keys, dict) and set(keys) == {"profile", "session_id"}
+            and _identifier(keys["profile"], _PROFILE_ID) and _identifier(keys["session_id"], _SESSION_ID))
 
 
 def validate_payload(payload: dict) -> bool:
