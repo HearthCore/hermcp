@@ -590,6 +590,14 @@ class Inbox:
         ts = _now().strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._session() as db:
             db.execute("BEGIN IMMEDIATE")
+            if kind in TERMINAL_KINDS:
+                # A concurrent TTL settlement or earlier terminal observation already owns the event.
+                watch = db.execute("SELECT done,last_status FROM watches WHERE run_id=?", (run_id,)).fetchone()
+                if ((watch and watch["done"] and watch["last_status"] == "expired") or
+                        db.execute("SELECT 1 FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
+                                   "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')",
+                                   (run_id,)).fetchone()):
+                    return None
             n = db.execute("SELECT COUNT(*) FROM events WHERE run_id=? AND origin='watcher' "
                            "AND approval_key IS NULL", (run_id,)).fetchone()[0]
             # one slot of the per-run cap is reserved for the terminal event
@@ -621,7 +629,7 @@ class Inbox:
             if event is None:
                 return 0
             watch = db.execute("SELECT done,expires_at,profile FROM watches WHERE run_id=?", (event["run_id"],)).fetchone()
-            if watch is None or watch["profile"] != event["profile"] or watch["expires_at"] <= now:
+            if watch is None or watch["profile"] != event["profile"]:
                 return 0
             before = db.execute("SELECT COUNT(*) FROM event_outbox WHERE event_id=?", (event_id,)).fetchone()[0]
             self._enqueue_watch_terminal(db, event["run_id"], now)
@@ -982,12 +990,37 @@ class Inbox:
         time-determined -- the same `now` settles the same rows whoever calls. Returns the number of
         rows it changed (expired + deleted).
         """
-        now = now or time.time()
+        now = time.time() if now is None else now
         with self._session() as db:
-            expired = db.execute("UPDATE watches SET done=1, done_at=?, last_status='expired' "
-                                 "WHERE done=0 AND expires_at<=?", (now, now)).rowcount
+            db.execute("BEGIN IMMEDIATE")
+            watches = db.execute("SELECT * FROM watches WHERE done=0 AND expires_at<=?", (now,)).fetchall()
+            for watch in watches:
+                run_id = watch["run_id"]
+                terminal = db.execute("SELECT kind FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
+                                      "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted') "
+                                      "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
+                active_sub = db.execute("SELECT 1 FROM subscriptions WHERE run_id=? AND profile=? "
+                                        "AND owner_key_id=? AND expires_at>? AND unsubscribed_at IS NULL",
+                                        (run_id, watch["profile"], watch["key_id"], now)).fetchone()
+                # An unsubscribed legacy inbox watch still expires silently. An authorized active
+                # events subscriber gets a scoped lost signal; never claim the actual run failed.
+                if terminal is None and active_sub is not None:
+                    ts = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    db.execute("INSERT INTO events(ts,source,kind,summary,ref,severity,pushed_by,run_id,session_id,"
+                               "profile,requester,origin,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (ts, "hermes", "run_lost", "Watch expired before a terminal state was observed.",
+                                run_id, "warning", "hermcp:watcher", run_id, watch["session_id"], watch["profile"],
+                                watch["key_name"], "watcher", f"{run_id}:run_lost"))
+                # If an actual terminal observation won the race, keep it rather than inventing a loss.
+                status = {"run_finished": "completed", "run_failed": "failed", "run_cancelled": "cancelled",
+                          "run_lost": "lost", "run_interrupted": "interrupted"}[terminal["kind"]] if terminal else "expired"
+                self._enqueue_watch_terminal(db, run_id, now)
+                db.execute("UPDATE watches SET done=1, done_at=?, last_status=? WHERE run_id=? AND done=0",
+                           (now, status, run_id))
+            if watches:
+                self._rotate(db)
             dropped = db.execute("DELETE FROM watches WHERE done=1 AND done_at<?", (now - 7 * 86400,)).rowcount
-        return expired + dropped
+        return len(watches) + dropped
 
     def active_watches(self) -> list[dict[str, Any]]:
         """Open watches, oldest first -- a pure read. Overdue rows are settled by `settle_watches()`."""
@@ -998,12 +1031,13 @@ class Inbox:
                      done: bool = False) -> None:
         with self._session() as db:
             if last_status is not None:
-                db.execute("UPDATE watches SET last_status=? WHERE run_id=?", (last_status, run_id))
+                db.execute("UPDATE watches SET last_status=? WHERE run_id=? AND done=0", (last_status, run_id))
             if session_id:
-                db.execute("UPDATE watches SET session_id=? WHERE run_id=?", (session_id, run_id))
+                db.execute("UPDATE watches SET session_id=? WHERE run_id=? AND done=0", (session_id, run_id))
             changed = 0
             if done:
-                changed = db.execute("UPDATE watches SET done=1, done_at=? WHERE run_id=?", (time.time(), run_id)).rowcount
+                changed = db.execute("UPDATE watches SET done=1, done_at=? WHERE run_id=? AND done=0",
+                                     (time.time(), run_id)).rowcount
             if changed:
                 self._enqueue_watch_terminal(db, run_id, time.time())
 
@@ -1021,8 +1055,8 @@ class Inbox:
         rows = db.execute("""SELECT s.id FROM subscriptions AS s
             JOIN watches AS w ON w.run_id=s.run_id
             WHERE s.run_id=? AND s.profile=? AND s.expires_at>? AND s.unsubscribed_at IS NULL
-              AND w.profile=s.profile AND w.key_id=s.owner_key_id AND w.expires_at>?""",
-                          (run_id, event["profile"], now, now)).fetchall()
+              AND w.profile=s.profile AND w.key_id=s.owner_key_id""",
+                          (run_id, event["profile"], now)).fetchall()
         for r in rows:
             db.execute("INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,state,attempts,"
                        "next_attempt_at,created_at,updated_at) VALUES(?,?,?,'pending',0,?,?,?)",

@@ -115,3 +115,47 @@ def test_retries_bounded(tmp_path):
     assert receipt(box)["outcome"] == "failed"
     assert receipt(box)["attempts"] == MAX_ATTEMPTS
     assert not work.tick()
+
+
+def test_expiry_settles_and_enqueues_once_across_connections(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    box = Inbox(tmp_path / "inbox.db", watch_ttl_s=1)
+    keys = KeyStore(tmp_path / "keys.json")
+    key, _ = keys.create("test", Scopes(toolsets=["inbox"], profiles=["default"]))
+    now = time.time()
+    box.add_watch(run_id="run_expired", profile="default", session_id="session", key_id=key.id, key_name=key.name)
+    bind_subscription(box, key, run_id="run_expired", profile="default",
+                      callback_url="https://callback.invalid/hook", signing_secret=SECRET,
+                      subscription_id="sub_expired", now=now, expires_at=now + 100)
+    other = Inbox(box.path)
+    expired_at = now + 2
+    barrier = Barrier(2)
+
+    def settle(ledger):
+        barrier.wait(timeout=3)
+        return ledger.settle_watches(now=expired_at)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(settle, ledger) for ledger in (box, other)]
+        assert sorted(f.result(timeout=5) for f in futures) == [0, 1]
+    assert box.get_watch("run_expired")["last_status"] == "expired"
+    terminal = box.terminal_event("run_expired")
+    assert terminal["kind"] == "run_lost"
+    # A worker that had fetched a terminal response before settlement cannot create a second event.
+    assert other.push_system(kind="run_finished", summary="late", run_id="run_expired", profile="default",
+                             requester=key.name, dedupe_key="run_expired:run_finished") is None
+    other.update_watch("run_expired", last_status="completed", done=True)
+    assert box.get_watch("run_expired")["last_status"] == "expired"
+    with box._session() as db:
+        assert db.execute("SELECT COUNT(*) FROM event_outbox WHERE subscription_id='sub_expired'").fetchone()[0] == 1
+    sent = []
+
+    def post(_url, body, _headers, **_options):
+        sent.append(json.loads(body))
+        return 204, b""
+
+    assert DeliveryWorker(other, keys, post=post, clock=lambda: expired_at).tick()
+    assert sent[0]["data"] == {"run_id": "run_expired", "profile": "default", "status": "lost"}
+    assert receipt(box)["outcome"] == "delivered"

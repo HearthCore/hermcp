@@ -39,17 +39,19 @@ def revalidate_subscription(subscription: dict[str, Any], keys: KeyStore, inbox,
         return None
     watch = inbox.get_watch(run_id)
     if (not watch or watch.get("run_id") != run_id or watch.get("profile") != profile or
-            watch.get("key_id") != key_id or watch.get("expires_at", 0) <= now or
+            watch.get("key_id") != key_id or
             subscription.get("expires_at", 0) <= now or subscription.get("unsubscribed_at")):
         return None
     if not record.scopes.profile_allowed(profile):
         return None
     if "inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets:
         return None
-    if not watch.get("done"):
+    if not watch.get("done") and watch.get("expires_at", 0) > now:
         return record
+    # Beyond the watch TTL only a persisted terminal event may be delivered; the
+    # original owner/profile and independent subscription/key TTLs must still match.
     terminal = inbox.terminal_event(run_id)
-    return record if terminal else None
+    return record if terminal and terminal["profile"] == profile else None
 
 
 def bind_subscription(store, record, *, run_id: str, profile: str, callback_url: str,

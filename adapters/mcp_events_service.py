@@ -96,7 +96,9 @@ class EventsService:
             raise ValueError("ttlMs must be a positive integer or null")
         else:
             expires_at = now + min(ttl, int(self.max_ttl * 1000)) / 1000
-        expires_at = min(expires_at, now + self.max_ttl, watch["expires_at"])
+        # The independent subscription TTL must be able to outlive the watched run's TTL
+        # so a still-authorized client can receive the watch-expired terminal signal.
+        expires_at = min(expires_at, now + self.max_ttl)
         if record.expires is not None:
             expires_at = min(expires_at, record.expires)
         generation = owner_fingerprint(record.hash)
