@@ -31,10 +31,11 @@ def revalidate_key(subscription: dict[str, Any], keys: KeyStore, *, now: float |
     expected = subscription.get("key_fingerprint", "")
     if not isinstance(expected, str) or not hmac.compare_digest(owner_fingerprint(record.hash), expected):
         return None
-    profile, run_id = subscription.get("profile"), subscription.get("run_id")
-    if (not isinstance(profile, str) or not isinstance(run_id, str) or
-            not record.scopes.profile_allowed(profile) or
-            ("inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets) or
+    if subscription.get("selector_kind", "run") == "run":
+        profile, run_id = subscription.get("profile"), subscription.get("run_id")
+        if not isinstance(profile, str) or not isinstance(run_id, str) or not record.scopes.profile_allowed(profile):
+            return None
+    if (("inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets) or
             any(name in record.scopes.deny_tools for name in ("inbox_poll", "events/list", "events/subscribe"))):
         return None
     if subscription.get("expires_at", 0) <= now or subscription.get("unsubscribed_at"):

@@ -12,7 +12,32 @@ import hashlib
 import hmac
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Callable
+
+
+@dataclass(frozen=True)
+class EventDefinition:
+    schema: dict
+    validate_payload: Callable[[dict], bool]
+
+
+@dataclass(frozen=True)
+class SelectorDefinition:
+    keys: frozenset[str]
+    validate_selector: Callable[[dict], bool]
+    authorize_subscribe: Callable[..., bool]  # (inbox, key, keys, event_types, now)
+    authorize_delivery: Callable[..., bool]  # (inbox, key, keys, event_name, payload, now)
+    events: dict[str, EventDefinition]
+
+
+# Built-in extensions only; populate at module load, never from RPC data.
+SELECTORS: dict[str, SelectorDefinition] = {
+    # Session registration
+    # Approval registrations
+    # Kanban registration
+}
 
 RUN_SETTLED = "hermes.run.settled"
 TERMINAL = ("completed", "failed", "cancelled", "interrupted", "lost")
@@ -24,6 +49,29 @@ def _identifier(value: str) -> str:
     if not isinstance(value, str) or not _ID.fullmatch(value):
         raise ValueError("Invalid event identifier")
     return value
+
+
+def validated_selector(kind, keys, event_types) -> SelectorDefinition:
+    definition = SELECTORS.get(kind) if isinstance(kind, str) and kind != "run" else None
+    if (definition is None or not isinstance(keys, dict) or keys.keys() != definition.keys
+            or not all(isinstance(v, str) and 0 < len(v) <= 256 and "*" not in v for v in keys.values())
+            or not isinstance(event_types, (list, tuple)) or not event_types
+            or not all(isinstance(t, str) and t != RUN_SETTLED and t in definition.events for t in event_types)
+            or not definition.validate_selector(keys)):
+        raise ValueError("unsupported selector or event types")
+    return definition
+
+
+def authorized(check: Callable[..., bool], *args) -> bool:
+    try:
+        return check(*args) is True
+    except Exception:  # noqa: BLE001 - unavailable authorization fails closed
+        return False
+
+
+def typed_event(name: str, identity: str, timestamp: str, payload: dict) -> dict:
+    return {"eventId": _identifier(identity), "name": name, "timestamp": timestamp,
+            "data": payload, "cursor": None}
 
 
 def catalog() -> dict:

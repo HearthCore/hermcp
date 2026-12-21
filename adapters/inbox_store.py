@@ -205,6 +205,9 @@ class Inbox:
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_events_dedupe ON events(dedupe_key) "
                    "WHERE dedupe_key IS NOT NULL")
         db.execute("CREATE INDEX IF NOT EXISTS ix_events_run ON events(run_id)")
+        for name in ("event_identity", "event_selectors", "event_payload"):
+            if name not in have:
+                db.execute(f"ALTER TABLE events ADD COLUMN {name} TEXT")
         db.execute("""CREATE TABLE IF NOT EXISTS watches (
             run_id TEXT PRIMARY KEY, profile TEXT NOT NULL, session_id TEXT, key_id TEXT NOT NULL,
             key_name TEXT NOT NULL, started_at REAL NOT NULL, expires_at REAL NOT NULL,
@@ -642,6 +645,18 @@ class Inbox:
             after = db.execute("SELECT COUNT(*) FROM event_outbox WHERE event_id=?", (event_id,)).fetchone()[0]
             return after - before
 
+    @staticmethod
+    def _enqueue_typed_event(db: sqlite3.Connection, event_id: int, now: float) -> None:
+        db.execute("""INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,next_attempt_at,
+                       created_at,updated_at,revocation_generation)
+            SELECT s.id,e.id,e.event_payload,?,?,?,s.revocation_generation
+            FROM events e JOIN json_each(e.event_selectors) k
+            JOIN subscriptions s ON s.selector_kind=k.key AND s.selector_keys=k.value
+            WHERE e.id=? AND e.origin='mcp_event' AND s.selector_kind<>'run'
+              AND s.expires_at>? AND s.unsubscribed_at IS NULL
+              AND EXISTS (SELECT 1 FROM json_each(s.event_types) t WHERE t.value=e.kind)""",
+                   (now, now, now, event_id, now))
+
     def push_hook(self, *, kind: str, summary: str, profile: str | None, session_key: str | None,
                   dedupe_key: str, action: str | None = None, rationale: str | None = None,
                   severity: str = "info") -> dict[str, Any] | None:
@@ -954,7 +969,9 @@ class Inbox:
         token = secrets.token_hex(16)
         with self._session() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT o.*, s.owner_key_id, e.ts AS event_timestamp
+            row = db.execute("""SELECT o.*, s.owner_key_id, e.ts AS event_timestamp,
+                CASE WHEN e.origin='mcp_event' THEN e.kind ELSE 'hermes.run.settled' END AS event_type,
+                e.event_identity, e.event_selectors
                 FROM event_outbox o LEFT JOIN subscriptions s ON s.id=o.subscription_id
                 LEFT JOIN events e ON e.id=o.event_id
                 WHERE o.state='pending' AND o.next_attempt_at<=?
@@ -975,14 +992,22 @@ class Inbox:
     @staticmethod
     def _eligible_delivery_subscription(db, claim: dict[str, Any], now: float,
                                         authorize: Callable[[dict[str, Any], float], bool]) -> dict[str, Any] | None:
-        row = db.execute("""SELECT s.* FROM subscriptions s JOIN watches w ON w.run_id=s.run_id
-            JOIN events e ON e.id=? AND e.run_id=s.run_id AND e.profile=s.profile AND e.origin='watcher'
+        row = db.execute("""SELECT s.* FROM subscriptions s
+            JOIN events e ON e.id=?
+            LEFT JOIN watches w ON w.run_id=s.run_id
             WHERE s.id=? AND s.owner_key_id=? AND s.revocation_generation=?
               AND s.unsubscribed_at IS NULL AND s.expires_at>?
-              AND w.profile=s.profile AND w.key_id=s.owner_key_id AND e.kind IN
-              ('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')""",
+              AND ((s.selector_kind='run' AND e.origin='watcher' AND e.run_id=s.run_id AND e.profile=s.profile
+                    AND w.profile=s.profile AND w.key_id=s.owner_key_id
+                    AND s.selector_keys=json_object('profile',e.profile,'run_id',e.run_id)
+                    AND s.event_types='["hermes.run.settled"]'
+                    AND e.kind IN ('run_finished','run_failed','run_cancelled','run_lost','run_interrupted'))
+                OR (s.selector_kind<>'run' AND e.origin='mcp_event' AND e.event_payload=?
+                    AND EXISTS (SELECT 1 FROM json_each(e.event_selectors) k
+                                WHERE k.key=s.selector_kind AND k.value=s.selector_keys)
+                    AND EXISTS (SELECT 1 FROM json_each(s.event_types) t WHERE t.value=e.kind)))""",
                          (claim["event_id"], claim["subscription_id"], claim["owner_key_id"],
-                          claim["revocation_generation"], now)).fetchone()
+                          claim["revocation_generation"], now, claim["payload"])).fetchone()
         sub = dict(row) if row is not None else None
         return sub if sub is not None and authorize(sub, now) else None
 
@@ -1009,7 +1034,8 @@ class Inbox:
     @staticmethod
     def _same_delivery_generation(current: dict[str, Any], expected: dict[str, Any]) -> bool:
         """Metadata may refresh, but never let a cancelled/replaced authorization resume."""
-        fields = ("id", "run_id", "profile", "owner_key_id", "key_fingerprint", "revocation_generation")
+        fields = ("id", "run_id", "profile", "owner_key_id", "key_fingerprint", "revocation_generation",
+                  "selector_kind", "selector_keys", "event_types")
         return all(current[field] == expected[field] for field in fields)
 
     def finish_delivery(self, claim: dict[str, Any], *, now: float, outcome: str,
@@ -1139,6 +1165,8 @@ class Inbox:
         rows = db.execute("""SELECT s.id,s.revocation_generation FROM subscriptions AS s
             JOIN watches AS w ON w.run_id=s.run_id
             WHERE s.run_id=? AND s.profile=? AND s.expires_at>? AND s.unsubscribed_at IS NULL
+              AND s.selector_kind='run' AND s.selector_keys=json_object('profile',s.profile,'run_id',s.run_id)
+              AND s.event_types='["hermes.run.settled"]'
               AND w.profile=s.profile AND w.key_id=s.owner_key_id""",
                           (run_id, event["profile"], now)).fetchall()
         for r in rows:
@@ -1328,7 +1356,7 @@ class Inbox:
     def _scope_sql(profiles: list[str] | None) -> tuple[str, list[str]]:
         """Restrict events to plugin-written events (run watcher + approval hooks) of these profiles."""
         if profiles is None:
-            return "", []
+            return " AND origin IS NOT 'mcp_event'", []
         marks = ",".join("?" * len(profiles)) or "NULL"
         return f" AND origin IN ({','.join('?' * len(SYSTEM_ORIGINS))}) AND profile IN ({marks})", \
             [*SYSTEM_ORIGINS, *profiles]

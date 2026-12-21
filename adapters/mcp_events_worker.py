@@ -33,16 +33,29 @@ class DeliveryWorker:
             return True
         sub = self.inbox.get_subscription(claim["subscription_id"], owner_key_id=claim["owner_key_id"], now=now)
         if (sub is None or sub["revocation_generation"] != claim["revocation_generation"]
-                or not revalidate_subscription(sub, self.keystore, self.inbox, now=now)):
+                or not revalidate_key(sub, self.keystore, now=now)
+                or (sub["selector_kind"] == "run" and
+                    not revalidate_subscription(sub, self.keystore, self.inbox, now=now))):
             self.inbox.finish_delivery(claim, now=now, outcome="cancelled")
             return True
         try:
             payload = json.loads(claim["payload"])
-            if (set(payload) != {"run_id", "profile", "status"} or payload["run_id"] != sub["run_id"]
-                    or payload["profile"] != sub["profile"]):
-                raise ValueError("Invalid outbox payload")
-            observed_at = datetime.fromisoformat(claim["event_timestamp"].replace("Z", "+00:00")).timestamp()
-            event = mcp_events.run_settled(payload["run_id"], payload["profile"], payload["status"], observed_at)
+            kind, name = sub["selector_kind"], claim["event_type"]
+            definition = None
+            if kind == "run":
+                if (name != mcp_events.RUN_SETTLED or set(payload) != {"run_id", "profile", "status"}
+                        or payload["run_id"] != sub["run_id"] or payload["profile"] != sub["profile"]):
+                    raise ValueError("Invalid run payload")
+                observed_at = datetime.fromisoformat(claim["event_timestamp"].replace("Z", "+00:00")).timestamp()
+                event = mcp_events.run_settled(payload["run_id"], payload["profile"], payload["status"], observed_at)
+            else:
+                keys = json.loads(sub["selector_keys"])
+                types = json.loads(sub["event_types"])
+                definition = mcp_events.validated_selector(kind, keys, types)
+                if (name not in types or json.loads(claim["event_selectors"]).get(kind) != keys
+                        or not isinstance(payload, dict) or not definition.events[name].validate_payload(payload)):
+                    raise ValueError("Invalid typed event")
+                event = mcp_events.typed_event(name, claim["event_identity"], claim["event_timestamp"], payload)
             body, headers = mcp_events.signed_delivery(sub["id"], sub["signing_secret"], event, int(self.clock()))
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             self.inbox.finish_delivery(claim, now=self.clock(), outcome="failed")
@@ -50,7 +63,14 @@ class DeliveryWorker:
         # Key mutations and subscription updates are serialized with a durable admission.
         # The guard is released before HTTP: admitted attempts may complete, never new ones.
         def authorize(candidate, at):
-            return revalidate_key(candidate, self.keystore, now=at) is not None
+            key = revalidate_key(candidate, self.keystore, now=at)
+            if key is None:
+                return False
+            if definition is None:
+                return candidate["selector_kind"] == "run"
+            if any(candidate[f] != sub[f] for f in ("selector_kind", "selector_keys", "event_types")):
+                return False
+            return mcp_events.authorized(definition.authorize_delivery, self.inbox, key, keys, name, payload, at)
         with self.keystore.delivery_admission_guard():
             admission = self.inbox.admit_delivery(claim, sub, authorize=authorize, clock=self.clock)
             if admission == "retry":
