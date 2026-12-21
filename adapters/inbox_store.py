@@ -234,7 +234,9 @@ class Inbox:
         # a subscription invalidates every pending attempt from its old generation.
         if "revocation_generation" not in {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}:
             db.execute("ALTER TABLE subscriptions ADD COLUMN revocation_generation INTEGER NOT NULL DEFAULT 0")
-            db.execute("UPDATE subscriptions SET revocation_generation=1 WHERE unsubscribed_at IS NOT NULL")
+        # Idempotent repair if a previous process stopped after ALTER but before backfill.
+        db.execute("UPDATE subscriptions SET revocation_generation=1 "
+                   "WHERE unsubscribed_at IS NOT NULL AND revocation_generation=0")
         db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_expiry ON subscriptions(expires_at)")
         db.execute("""CREATE TABLE IF NOT EXISTS event_outbox (
             subscription_id TEXT NOT NULL, event_id INTEGER NOT NULL,

@@ -315,3 +315,23 @@ def test_continuous_refresh_does_not_reset_retry_budget(tmp_path):
     assert receipt(box)["outcome"] == "failed"
     assert receipt(box)["attempts"] == MAX_ATTEMPTS
     assert not work.tick()
+
+
+def test_resume_interrupted_revocation_generation_migration(tmp_path):
+    box, keys, key, now = setup_delivery(tmp_path)
+    assert box.unsubscribe("sub_test", owner_key_id=key.id)
+    # Simulate interruption between column creation and backfill on a legacy
+    # unsubscribed row, while an older generation's delivery is still pending.
+    with box._session() as db:
+        db.execute("UPDATE subscriptions SET revocation_generation=0 WHERE id='sub_test'")
+    reopened = Inbox(box.path)
+    unsubscribed = reopened.get_subscription("sub_test", owner_key_id=key.id, now=now[0],
+                                            include_unsubscribed=True)
+    assert unsubscribed["revocation_generation"] == 1
+    _refresh_delivery(reopened, key, now[0])
+
+    def post(*args, **kwargs):
+        pytest.fail("Interrupted migration revived an unsubscribed delivery")
+
+    assert DeliveryWorker(Inbox(box.path), keys, post=post, clock=lambda: now[0]).tick()
+    assert receipt(reopened)["outcome"] == "cancelled"
