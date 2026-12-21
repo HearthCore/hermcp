@@ -37,6 +37,18 @@ SELECTORS: dict[str, SelectorDefinition] = {
     # Kanban registration
 }
 
+
+def _kanban_registration() -> None:
+    """Kanban card slice (#132): its own producer module fills this slot."""
+    try:
+        from . import kanban_events
+        kanban_events.register()
+    except Exception:  # noqa: BLE001 - an unavailable slice must not break the shared catalog
+        pass
+
+
+_kanban_registration()
+
 RUN_SETTLED = "hermes.run.settled"
 TERMINAL = ("completed", "failed", "cancelled", "interrupted", "lost")
 MAX_PAYLOAD = 256 * 1024
