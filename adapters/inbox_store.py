@@ -775,6 +775,7 @@ class Inbox:
             row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
             if row is not None:                       # #131: a new waiting approval, inside this transaction
                 approval_events.emit_requested(self, db, row)
+                approval_events.pin_waiting(self, db, row)   # #131: keep it out of the sweep it triggers
             self._rotate(db)
             row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
         return self._row(row) if row else None
@@ -1032,6 +1033,7 @@ class Inbox:
                 LEFT JOIN events e ON e.id=o.event_id
                 WHERE o.state='pending' AND o.next_attempt_at<=?
                   AND (o.lease_until IS NULL OR o.lease_until<=?)
+                  AND s.id IS NOT NULL
                 ORDER BY o.next_attempt_at,o.event_id,o.subscription_id LIMIT 1""", (now, now)).fetchone()
             if row is None:
                 return None

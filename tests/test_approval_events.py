@@ -1,5 +1,7 @@
 """Approval event slice (#131): opt-in, scoped, notification-only events from the approval ledger."""
+import contextlib
 import json
+import logging
 import time
 
 import pytest
@@ -137,8 +139,13 @@ def test_delivery_time_authorization_and_revocation(tmp_path):
     worker = DeliveryWorker(box, store, post=lambda url, body, headers, **k: (sent.append(json.loads(body)), (200, b""))[1])
     _open(box)
     store.revoke(key.id)
-    assert worker.tick() and not worker.tick()
+    # The pin is not a delivery claim, so the revoked subscription's event is cancelled on the
+    # first tick that leases it; nothing is ever posted.
+    while worker.tick():
+        pass
     assert sent == []
+    with box._session() as db:
+        assert [r[0] for r in db.execute("SELECT outcome FROM delivery_receipts ORDER BY event_id")] == ["cancelled"]
 
 
 def test_delivery_rejects_payload_from_another_selector(tmp_path):
@@ -202,3 +209,125 @@ def test_run_settled_path_is_unchanged(tmp_path):
     assert sent[0]["name"] == mcp_events.RUN_SETTLED
     assert sent[0]["data"] == {"run_id": "run_A", "profile": "default", "status": "completed"}
     assert sub_id.startswith("sub_")
+
+
+def _challenge_post(sent):
+    """A callback that answers the subscribe challenge and records real deliveries."""
+    def post(url, body, headers, **kwargs):
+        data = json.loads(body)
+        if data.get("type") == "verification":
+            return 200, json.dumps({"challenge": data["challenge"]}).encode()
+        sent.append(data)
+        return 200, b""
+    return post
+
+
+@contextlib.contextmanager
+def caplog_at_warning():
+    """Capture this module's WARNING records (the drop of an unaddressable approval)."""
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = _Collect(level=logging.WARNING)
+    logger = logging.getLogger("hermcp.adapters.approval_events")
+    previous, logger.level = logger.level, logging.WARNING
+    logger.addHandler(handler)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(handler)
+        logger.level = previous
+
+
+def _fill(box, count):
+    for n in range(count):
+        box.push(source="synthetic", kind="noise", summary=f"fill {n}", ref=None, severity="info",
+                 pushed_by="synthetic")
+
+
+def test_waiting_approval_survives_the_retention_sweep_it_triggers(tmp_path):
+    """F1: a waiting approval row must not be evicted by the legacy sweep, so `decided` is emitted.
+
+    Without the pin the sweep takes the oldest legacy row -- the approval itself -- as soon as the
+    budget is exhausted, the answer then finds no row, and a subscriber sees `requested` that never
+    resolves. Both shapes matter: opened before the budget filled, and opened when it is already full.
+    """
+    box = Inbox(tmp_path / "inbox.db", max_events=10)
+    store = KeyStore(tmp_path / "keys.json")
+    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=["default"]))
+    principal = Principal(key.id, key.name, key.scopes)
+    sent = []
+    service = EventsService(box, store, post=_challenge_post(sent))
+    service.subscribe(principal, _params("approval_session", {"profile": "default", "session_id": "sess1"},
+                                         approval_events.EVENT_NAMES))
+    worker = DeliveryWorker(box, store, post=_challenge_post(sent))
+
+    _open(box, key="k1", approval_id="req1")     # opened first, the budget fills afterwards
+    _fill(box, 12)
+    _open(box, key="k2", approval_id="req2")     # opened when the budget is already exhausted
+    _fill(box, 3)
+
+    assert box.get_approval("k1") is not None and box.get_approval("k2") is not None
+    assert box.settle_approval(approval_key="k1", decision="approve", surface="cli")[1] is True
+    assert box.settle_approval(approval_key="k2", decision="deny", surface="cli")[1] is True
+
+    assert [kind for kind, _ in _typed(box)] == [
+        approval_events.REQUESTED, approval_events.REQUESTED,
+        approval_events.DECIDED, approval_events.DECIDED,
+    ]
+    while worker.tick():
+        pass
+    assert [(event["name"], event["data"].get("decision")) for event in sent] == [
+        (approval_events.REQUESTED, None), (approval_events.REQUESTED, None),
+        (approval_events.DECIDED, "approve"), (approval_events.DECIDED, "deny"),
+    ]
+
+
+def test_retention_pin_is_released_and_never_delivered(tmp_path):
+    """The pin is the ledger's "do not sweep" marker only: no subscription owns it, no worker leases it."""
+    box = Inbox(tmp_path / "inbox.db", max_events=10)
+    store = KeyStore(tmp_path / "keys.json")
+    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=["default"]))
+    sent = []
+    worker = DeliveryWorker(box, store, post=_challenge_post(sent))
+
+    _open(box, key="k1", approval_id="req1")
+    _fill(box, 12)
+    # The pin is not a delivery claim: the worker has nothing to lease, so the first tick is a no-op.
+    assert worker.tick() is False and sent == []
+    with box._session() as db:
+        pins = db.execute("SELECT subscription_id,state FROM event_outbox WHERE subscription_id=''").fetchall()
+        assert [tuple(p) for p in pins] == [("", "pending")]
+        assert db.execute("SELECT COUNT(*) FROM delivery_receipts").fetchone()[0] == 0
+    box.settle_approval(approval_key="k1", decision="approve", surface="cli")
+    with box._session() as db:
+        assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id=''").fetchone() is None
+
+
+def test_approval_id_selector_covers_the_ids_hermes_produces(tmp_path):
+    """F2: dashed uuids and ':' ids are addressable; a too-long id fails loudly instead of vanishing."""
+    for approval_id in ("a3f1c2d4-e5b6-4c7d-8e9f-0a1b2c3d4e5f", "sess:1", "req.1", "x" * 256):
+        box, store, key, principal = _setup(tmp_path / f"case{len(approval_id)}{approval_id[:3]}")
+        service = EventsService(box, store, post=lambda url, body, headers, **k: (200, body))
+        _open(box, key="k1", approval_id=approval_id, session_id=approval_id)
+        assert [kind for kind, _ in _typed(box)] == [approval_events.REQUESTED]
+        assert _typed(box)[0][1]["approval_id"] == approval_id
+        service.subscribe(principal, _params("approval_id", {"approval_id": approval_id},
+                                             [approval_events.REQUESTED]))
+        service.subscribe(principal, _params("approval_session",
+                                             {"profile": "default", "session_id": approval_id},
+                                             [approval_events.REQUESTED]))
+
+    # Beyond the selector bound the event is not addressable: no event, and the drop is logged.
+    box, store, key, principal = _setup(tmp_path / "toolong")
+    service = EventsService(box, store, post=lambda url, body, headers, **k: (200, body))
+    with caplog_at_warning() as records:
+        _open(box, key="k1", approval_id="y" * 300)
+    assert _typed(box) == []
+    assert any("not emitted" in r.message and "approval_id" in r.message for r in records)
+    with pytest.raises(ValueError):
+        service.subscribe(principal, _params("approval_id", {"approval_id": "y" * 300},
+                                             [approval_events.REQUESTED]))
