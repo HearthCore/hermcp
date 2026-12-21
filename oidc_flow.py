@@ -39,7 +39,8 @@ def _consent_headers(redirect_uri: str) -> dict[str, str] | None:
         port = parts.port
     except ValueError:
         return None
-    if parts.scheme not in {"https", "http"} or not host:
+    if (parts.scheme not in {"https", "http"} or not host
+            or parts.username is not None or parts.password is not None):
         return None
     if not re.fullmatch(r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?|[0-9.]+|::1", host):
         return None
