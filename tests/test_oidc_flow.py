@@ -115,6 +115,36 @@ def test_oidc_full_downstream_flow(env):
         "Accept": "application/json, text/event-stream", "Authorization": f"Bearer {access}"}).status_code == 200
 
 
+def test_oidc_consent_csp_allows_only_validated_client_origin(env):
+    c, *_ = env
+    _, state, _ = _begin(env)
+    response = _callback(c, state)
+    nonce = _nonce(response)
+    csp = response.headers["content-security-policy"]
+    assert "form-action 'self' https://claude.ai" in csp
+    assert "https://evil.example" not in csp
+    assert csp.startswith("default-src 'none';")
+    assert csp.endswith("frame-ancestors 'none'")
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    redirect = _consent(c, nonce)
+    assert redirect.status_code == 302
+    params = parse_qs(urlsplit(redirect.headers["location"]).query)
+    assert params["state"] == ["downstream-state"]
+    assert _consent(c, nonce).status_code == 400
+
+
+def test_consent_csp_origin_validation_rejects_malformed_values():
+    from hermcp.oidc_flow import _consent_headers
+
+    for uri in ("", " https://example.test/cb", "https://user@example.test/cb",
+                "https://example.test:bad/cb", "http://attacker.example/cb",
+                "https://example.test/cb#fragment", "https://example.test/\r\nX: y"):
+        assert _consent_headers(uri) is None
+    assert "http://127.0.0.1:53682" in _consent_headers("http://127.0.0.1:53682/callback")[
+        "Content-Security-Policy"]
+
+
 def test_wrong_browser_cannot_callback_or_consent(env):
     c, app, *_ = env
     _, state, _ = _begin(env)

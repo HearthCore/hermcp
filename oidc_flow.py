@@ -8,6 +8,7 @@ import logging
 import secrets
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -24,6 +25,31 @@ HEADERS = {
     "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
     "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
 }
+
+
+def _consent_headers(redirect_uri: str) -> dict[str, str] | None:
+    """Allow the validated OAuth client's origin for the consent POST redirect."""
+    if (not isinstance(redirect_uri, str) or not redirect_uri
+            or any(ord(c) < 0x21 or ord(c) == 0x7f for c in redirect_uri)):
+        return None
+    try:
+        parts = urlsplit(redirect_uri)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if (parts.scheme not in {"https", "http"} or not host or parts.username is not None
+            or parts.password is not None or parts.fragment):
+        return None
+    if parts.scheme == "http" and host.lower() not in {"localhost", "127.0.0.1", "::1"}:
+        return None
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority += f":{port}"
+    headers = dict(HEADERS)
+    headers["Content-Security-Policy"] = (
+        f"default-src 'none'; form-action 'self' {parts.scheme}://{authority}; frame-ancestors 'none'")
+    return headers
 
 
 @dataclass(frozen=True)
@@ -158,6 +184,11 @@ class OIDCFlow:
             client = html.escape(str(pending["client_id"]))
             key = html.escape(rec.name)
             authority = html.escape(json.dumps(scopes, sort_keys=True))
+            redirect_uri = pending["params"].redirect_uri
+            consent_headers = _consent_headers(redirect_uri)
+            if consent_headers is None:
+                self._consents.pop(nonce, None)
+                return _error(403)
         return HTMLResponse(
             f'<!doctype html><html lang="en"><meta charset="utf-8"><title>Authorize connector</title>'
             f'<h1>Authorize connector</h1><p>Client: {client}</p><p>Mapped key: {key}</p>'
@@ -165,7 +196,7 @@ class OIDCFlow:
             f'<input type="hidden" name="consent" value="{nonce}">'
             '<button name="decision" value="allow">Authorize</button>'
             '<button name="decision" value="deny">Deny</button></form></html>',
-            headers=HEADERS)
+            headers=consent_headers)
 
     async def consent(self, req: Request) -> Response:
         if not self.available:
