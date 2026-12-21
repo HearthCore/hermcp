@@ -31,11 +31,14 @@ class SelectorDefinition:
 
 
 # Built-in extensions only; populate at module load, never from RPC data.
+from . import session_events as _session_events  # noqa: E402 - the slice's own producer module
+
 SELECTORS: dict[str, SelectorDefinition] = {
     # Session registration
     # Approval registrations
     # Kanban registration
 }
+_session_events.register()
 
 RUN_SETTLED = "hermes.run.settled"
 TERMINAL = ("completed", "failed", "cancelled", "interrupted", "lost")

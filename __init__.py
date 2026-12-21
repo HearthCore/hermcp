@@ -86,6 +86,15 @@ def register(ctx) -> None:
     except Exception:  # noqa: BLE001 - a plugin must never break the agent
         import logging
         logging.getLogger("hermcp").exception("approval inbox hooks not registered")
+    # Session-turn events (#130): one observer on the visible-turn completion path. `post_llm_call`
+    # fires once per finished turn -- typed, API and native Kanban-return turns alike -- which is the
+    # only fire site that covers automatic follow-up turns; the run watcher cannot.
+    try:
+        from .adapters import session_events
+        session_events.register_hooks(ctx)
+    except Exception:  # noqa: BLE001
+        import logging
+        logging.getLogger("hermcp").exception("session turn events not registered")
     # `pre_gateway_dispatch` fires only inside a gateway process, so the CLI never opens the socket.
     # The first inbound message starts the bridge (idempotent, fail-open: returns None = "allow").
     try:
