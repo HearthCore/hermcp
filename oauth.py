@@ -265,7 +265,8 @@ class HermcpOAuthProvider:
         if method not in ("none", "client_secret_post"):
             return err("invalid_client_metadata", "token_endpoint_auth_method must be none or client_secret_post")
         grants = body.get("grant_types", ["authorization_code"])
-        if not isinstance(grants, list) or not set(grants) <= {"authorization_code", "refresh_token"}:
+        if (not isinstance(grants, list) or not all(isinstance(grant, str) for grant in grants)
+                or not set(grants) <= {"authorization_code", "refresh_token"}):
             return err("invalid_client_metadata", "grant_types must be authorization_code and/or refresh_token")
         if body.get("response_types", ["code"]) != ["code"]:
             return err("invalid_client_metadata", 'response_types must be ["code"]')

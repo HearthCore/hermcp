@@ -156,6 +156,30 @@ def test_registration_rejects_bad_metadata(env, body):
     assert r.status_code == 400 and r.json()["error"] in ("invalid_client_metadata", "invalid_redirect_uri")
 
 
+@pytest.mark.parametrize("grants", [
+    [{}], [[]], [None], [1], [True], ["authorization_code", {}],
+    "authorization_code", None, ["client_credentials"],
+])
+def test_registration_rejects_malformed_grant_types(env, grants):
+    from hermcp import oauth
+    c, app, *_ = env
+    before = oauth._load_dcr(app.settings.data)
+    r = c.post("/register", json={"redirect_uris": [CLAUDE_CB], "grant_types": grants})
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_client_metadata"
+    assert r.headers["Cache-Control"] == "no-store"
+    assert oauth._load_dcr(app.settings.data) == before
+
+
+@pytest.mark.parametrize("grants", [
+    ["authorization_code"], ["refresh_token"], ["authorization_code", "refresh_token"],
+])
+def test_registration_accepts_supported_grant_types(env, grants):
+    c, *_ = env
+    doc = _register(c, grant_types=grants)
+    assert doc["grant_types"] == ["authorization_code", "refresh_token"]
+
+
 def test_registration_store_is_bounded(env, monkeypatch):
     from hermcp import oauth
     monkeypatch.setattr(oauth, "MAX_DCR_CLIENTS", 2)
