@@ -126,6 +126,19 @@ def key_for(tmp_path, profiles=("*",), name="subscriber"):
     return store, key
 
 
+def key_at_process_store(home, profiles=("*",), name="subscriber"):
+    """A key in the store the *process* resolves (``<HERMES_HOME>/plugin-data/hermcp/keys.json``).
+
+    The producer resolves a comment author through its own process key store, so a test that drives
+    the real hook must put the key where that store looks.
+    """
+    path = home / "plugin-data" / "hermcp" / "keys.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    store = KeyStore(path)
+    key, _ = store.create(name, Scopes(toolsets=["inbox"], profiles=list(profiles)))
+    return store, key
+
+
 def seed(box, board, card_id, status):
     """The card's first kernel row: ``create_task`` names the status it lands in."""
     return kernel(board, card_id, "created", {"assignee": "developer", "status": status}, status=status)
@@ -343,16 +356,40 @@ def test_a_comment_without_a_comment_id_is_not_emitted(board, tmp_path):
 def test_the_hook_never_raises_into_the_card_write(board, tmp_path, monkeypatch):
     box = Inbox(tmp_path / "inbox.db")
 
-    def boom(**kwargs):
+    def boom(*args, **kwargs):
         raise RuntimeError("ledger unavailable")
 
-    monkeypatch.setattr(KE, "emit_status_change", boom)
+    # The status path resolves the landing through ``_status_of`` before it appends anything, so that
+    # is the seam a broken ledger shows up at; patching ``emit_status_change`` would never be reached.
+    monkeypatch.setattr(KE, "_status_of", boom)
     KE.hermes_kanban_hook(
         board=BOARD, card_id=CARD, kind="status", event_id=1, payload={"status": "ready"}, status="ready", previous_status="todo", inbox=box
     )
+    assert ledger(box) == []
 
 
 # -- delivery: exact selector, authorization, revocation ----------------------------------------
+def test_the_board_is_resolved_where_the_kernel_writes_it(board, tmp_path, home, monkeypatch):
+    """The slice must read the board from the kernel's root, not the active profile's home.
+
+    Boards are shared across profiles by design: ``kanban_home`` resolves ``HERMES_KANBAN_HOME`` when
+    it is pinned, and only then the default Hermes root. Resolving through the profile home found no
+    board whenever the two differ, so every delivery-time ownership check failed closed and nothing
+    was delivered.
+    """
+    # Unpinned: the kernel's default root is the Hermes root, which is where the fixture's board is.
+    assert KE.board_db_path(BOARD) == board
+    # Pinned elsewhere: the slice follows the pin, exactly as the kernel does.
+    pinned = tmp_path / "pinned"
+    pinned.mkdir()
+    (pinned / "kanban.db").write_bytes(board.read_bytes())
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(pinned))
+    assert KE.board_db_path(BOARD) == pinned / "kanban.db"
+    # A pin with no board resolves to nothing rather than falling back to the profile home.
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "empty"))
+    assert KE.board_db_path(BOARD) is None
+
+
 def test_delivery_is_scoped_to_the_exact_card_and_rechecks_ownership(board, tmp_path):
     store, key = key_for(tmp_path, profiles=["developer"])
     box = Inbox(tmp_path / "inbox.db")
@@ -432,8 +469,13 @@ def test_subscription_requires_the_card_to_exist(board, tmp_path):
         service.subscribe(principal, params)
 
 
-def test_comment_with_foreign_author_is_not_delivered(board, tmp_path):
-    store, key = key_for(tmp_path, profiles=["developer"])
+def test_comment_with_foreign_author_is_not_delivered(board, tmp_path, home):
+    """A key that may not see the author's profile is refused the comment, not handed the author.
+
+    The shared worker signs the envelope before the authorization check and has no payload-narrowing
+    hook, so the slice refuses instead of delivering an author the key may not see.
+    """
+    store, key = key_at_process_store(home, profiles=["developer"])
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.COMMENT_ADDED])
     comment_id = comment(board, CARD, "hermcp:researcher", "text")
@@ -445,32 +487,62 @@ def test_comment_with_foreign_author_is_not_delivered(board, tmp_path):
         payload={"author": "hermcp:researcher", "comment_id": comment_id},
         inbox=box,
     )
-    # The ledger row is source data and keeps the author; the delivery is refused because this key
-    # may not see the author's profile (the worker has no payload-narrowing hook).
-    assert ledger(box)[0]["comment_id"] == str(comment_id)
+    # The ledger row is source data and keeps the author; the delivery is refused.
+    assert ledger(box)[0]["author_id"] == "hermcp:researcher"
     assert sent_events(box, store) == []
+    with box._session() as db:
+        assert [r[0] for r in db.execute("SELECT outcome FROM delivery_receipts ORDER BY rowid")] == ["cancelled"]
 
 
-def test_a_profile_restricted_key_receives_its_own_comment(board, tmp_path):
+def test_a_profile_restricted_key_receives_its_own_comment(board, tmp_path, home):
     """The MCP write tools stamp ``hermcp:<key name>``, not ``hermcp:<profile>``.
 
-    A key bound to one profile must still be told about the comment it wrote itself: the author is
-    resolved through the key record to the profile the key acts in.
+    A key bound to one profile must still be told about the comment it wrote itself. The producer
+    resolves the author through the process key store; the delivery re-resolves it from the worker's
+    own key record, which is the only store the shared worker hands over.
     """
-    store, key = key_for(tmp_path, profiles=["developer"], name="dev-key")
+    store, key = key_at_process_store(home, profiles=["developer"], name="dev-key")
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.COMMENT_ADDED])
     author = f"hermcp:{key.name}"  # exactly what tools/kanban.py:_author stamps
     assert KE.author_profile(author, store) == "developer"
-    # The producer resolves a key-named author through the key store it is given.
     comment_id = comment(board, CARD, author, "text")
-    KE.emit_comment(board=BOARD, card_id=CARD, event_id=comment_id, author=author, keystore=store, inbox=box)
+    # The real production path: the hook, no keystore kwarg — the producer resolves the author itself.
+    KE.hermes_kanban_hook(
+        board=BOARD,
+        card_id=CARD,
+        kind="commented",
+        event_id=comment_id,
+        payload={"author": author, "comment_id": comment_id},
+        inbox=box,
+    )
     assert ledger(box)[0]["author_id"] == author
     sent = sent_events(box, store)
     assert [e["data"]["comment_id"] for e in sent] == [str(comment_id)]
     assert sent[0]["data"]["author_id"] == author
     with box._session() as db:
         assert [r[0] for r in db.execute("SELECT outcome FROM delivery_receipts ORDER BY rowid")] == ["delivered"]
+
+
+def test_a_multi_profile_key_receives_its_own_comment(board, tmp_path, home):
+    """A key restricted to several profiles acts in the profile its author name carries."""
+    store, key = key_at_process_store(home, profiles=["developer", "researcher"], name="devres-key")
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.COMMENT_ADDED])
+    author = f"hermcp:{key.name}"
+    assert KE.author_profile(author, store) == "developer"  # the first profile it may act in
+    comment_id = comment(board, CARD, author, "text")
+    KE.hermes_kanban_hook(
+        board=BOARD,
+        card_id=CARD,
+        kind="commented",
+        event_id=comment_id,
+        payload={"author": author, "comment_id": comment_id},
+        inbox=box,
+    )
+    sent = sent_events(box, store)
+    assert [e["data"]["comment_id"] for e in sent] == [str(comment_id)]
+    assert sent[0]["data"]["author_id"] == author
 
 
 def test_an_author_that_names_no_profile_is_left_out_of_the_payload(board, tmp_path):
@@ -634,6 +706,39 @@ def test_status_of_gives_the_three_kinds_a_real_landing():
     # A payload that does name a different landing wins for the kinds that may resume elsewhere.
     assert KE.status_of_event("unblocked", {"status": "review", "resume_status": "review"}) == "review"
     assert KE.status_of_event("review_reopened", {"status": "todo"}) == "todo"
+    # ``changes_requested`` has no default landing: ``request_changes`` names the new status.
+    assert KE.status_of_event("changes_requested", {"reason": "x", "status": "running"}) == "running"
+    assert KE.status_of_event("changes_requested", {"reason": "x", "status": "ready"}) == "ready"
+    assert KE.status_of_event("changes_requested", {"reason": "x"}) is None
+
+
+def test_a_changes_requested_row_delivers_the_rework_signal(board, tmp_path):
+    """F20: ``request_changes`` closes the reviewer's run and names the status it lands in.
+
+    The landing is ``running`` when a parent is still open and ``ready`` otherwise
+    (``_landing_status_after_parents``). This is the rework signal Dot subscribes to, and it must
+    reach the ledger through the real hook signature — no ``status``, no ``previous_status``. A
+    landing that equals the prior status is not a move and is correctly suppressed, so the case
+    worth asserting is the one the kernel actually produces for a card without open parents.
+    """
+    store, key = key_for(tmp_path)
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
+    kernel_row(board, CARD, "created", {"assignee": "developer", "status": "ready"}, status="ready")
+    kernel_row(board, CARD, "claimed", {"lock": "l", "expires": 1, "run_id": 2}, status="running")
+    kernel_row(board, CARD, "review_requested", None, status="review")
+    kernel_row(board, CARD, "claimed", {"lock": "r", "expires": 1, "run_id": 3, "source_status": "review"},
+               status="running")
+    changes = kernel_row(
+        board, CARD, "changes_requested",
+        {"reason": "fix it", "implementer": "developer", "reviewer": "qa-reviewer", "status": "ready"},
+        status="ready",
+    )
+    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="changes_requested", event_id=changes,
+                          payload={"reason": "fix it", "status": "ready"}, inbox=box)
+    sent = sent_events(box, store)
+    assert [(e["data"]["from_status"], e["data"]["to_status"]) for e in sent] == [("running", "ready")]
+    assert "fix it" not in json.dumps(sent[0]["data"])  # the reason text is never carried
 
 
 def test_a_created_card_landing_in_todo_or_triage_is_not_reported_as_ready(board, tmp_path):
