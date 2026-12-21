@@ -143,6 +143,9 @@ def test_consent_csp_origin_validation_rejects_malformed_values():
         assert _consent_headers(uri) is None
     assert "http://127.0.0.1:53682" in _consent_headers("http://127.0.0.1:53682/callback")[
         "Content-Security-Policy"]
+    for uri in ("https://*.example.test/cb", "https://bad;script-src.example/cb",
+                "https://bad_host.example/cb", "https://bad-.example/cb"):
+        assert _consent_headers(uri) is None
 
 
 def test_wrong_browser_cannot_callback_or_consent(env):

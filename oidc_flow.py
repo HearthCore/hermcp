@@ -5,6 +5,7 @@ import hashlib
 import html
 import json
 import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -38,8 +39,9 @@ def _consent_headers(redirect_uri: str) -> dict[str, str] | None:
         port = parts.port
     except ValueError:
         return None
-    if (parts.scheme not in {"https", "http"} or not host or parts.username is not None
-            or parts.password is not None or parts.fragment):
+    if (parts.scheme not in {"https", "http"} or not host):
+        return None
+    if not re.fullmatch(r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?|[0-9.]+|::1", host):
         return None
     if parts.scheme == "http" and host.lower() not in {"localhost", "127.0.0.1", "::1"}:
         return None
@@ -184,7 +186,7 @@ class OIDCFlow:
             client = html.escape(str(pending["client_id"]))
             key = html.escape(rec.name)
             authority = html.escape(json.dumps(scopes, sort_keys=True))
-            redirect_uri = pending["params"].redirect_uri
+            redirect_uri = str(pending["params"].redirect_uri)
             consent_headers = _consent_headers(redirect_uri)
             if consent_headers is None:
                 self._consents.pop(nonce, None)
