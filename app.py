@@ -28,4 +28,5 @@ def create_app(settings: Settings | None = None) -> HermcpApp:
     except ModuleNotFoundError as exc:
         if exc.name != f"{__package__}.oauth":
             raise
+    # Event RPCs remain closed in production until the durable delivery worker is integrated.
     return HermcpApp(s, keystore, reg, audit, extra_auth=extra_auth, extra_routes=extra_routes)

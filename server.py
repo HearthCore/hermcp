@@ -33,6 +33,7 @@ from .registry import Principal, Registry, render
 from .ratelimit import RateLimited, RateLimiter
 from .scopes import Scopes
 from .settings import Settings
+from .adapters.mcp_events_service import CallbackVerificationError
 
 # The guidance string an MCP client receives on `initialize`. Single source of truth: the
 # server sends it and docs/tools.html renders it, so what you review is what models read.
@@ -136,8 +137,10 @@ def rpc_error(id_: Any, code: int, message: str) -> dict[str, Any]:
 
 class HermcpApp:
     def __init__(self, settings: Settings, keystore: KeyStore, registry: Registry, audit: AuditLog,
-                 extra_auth: Authenticator | None = None, extra_routes: list[Route] | None = None):
+                 extra_auth: Authenticator | None = None, extra_routes: list[Route] | None = None,
+                 events_service=None):
         self.settings, self.keystore, self.registry, self.audit = settings, keystore, registry, audit
+        self.events_service = events_service
         self.extra_auth = extra_auth
         self.limiter = FailLimiter(settings.auth_fail_limit, settings.auth_fail_window)
         # Per-key call budget (#108): 120 calls/min overall, read 60 / write 20 / admin 5 when the
@@ -658,12 +661,28 @@ class HermcpApp:
                 result = {"tools": [t.descriptor() for t in self.registry.advertised(principal.scopes)]}
             elif method == "tools/call":
                 result = await self.call_tool(params, principal)
+            elif method in ("events/list", "events/subscribe", "events/unsubscribe"):
+                if self.events_service is None:
+                    return rpc_error(id_, -32601, f"method not found: {method}")
+                if method == "events/list":
+                    result = self.events_service.list(principal)
+                    if result is None:
+                        raise PermissionError("events scope required")
+                elif method == "events/subscribe":
+                    result = self.events_service.subscribe(principal, params)
+                else:
+                    result = self.events_service.unsubscribe(principal, params)
             elif method in ("resources/list", "resources/templates/list"):
                 result = {"resources": []} if method == "resources/list" else {"resourceTemplates": []}
             elif method == "prompts/list":
                 result = {"prompts": []}
             else:
                 return rpc_error(id_, -32601, f"method not found: {method}")
+        except PermissionError as exc:
+            return rpc_error(id_, -32003, str(exc))
+        except CallbackVerificationError as exc:
+            return {"jsonrpc": "2.0", "id": id_, "error": {"code": -32015,
+                    "message": "Callback endpoint verification failed", "data": {"reason": exc.reason}}}
         except ValueError as exc:
             return rpc_error(id_, -32602, str(exc))
         return {"jsonrpc": "2.0", "id": id_, "result": result}
