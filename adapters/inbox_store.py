@@ -25,6 +25,7 @@ from typing import Any, Callable, Iterator
 
 from ..redact import redact_text
 from ..registry import ToolError
+from . import approval_events
 
 MAX_SOURCE, MAX_KIND, MAX_SUMMARY, MAX_REF = 64, 48, 500, 200
 SEVERITIES = ("info", "warning", "error", "critical")
@@ -776,6 +777,10 @@ class Inbox:
                      f"approval:{approval_key}", approval_key, "waiting", surface))
             except sqlite3.IntegrityError:
                 return None
+            row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
+            if row is not None:                       # #131: a new waiting approval, inside this transaction
+                approval_events.emit_requested(self, db, row)
+                approval_events.pin_waiting(self, db, row)   # #131: keep it out of the sweep it triggers
             self._rotate(db)
             row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
         return self._row(row) if row else None
@@ -810,6 +815,8 @@ class Inbox:
                         clean_text(summary_for_state(state, decision, surface))[:MAX_SUMMARY], row["id"]))
             self._log_decision(db, approval_key, surface, decision, "applied", actor, note, run_id)
             row = db.execute("SELECT * FROM events WHERE id=?", (row["id"],)).fetchone()
+            if row is not None:                       # #131: one event per real transition, in this transaction
+                approval_events.emit_settled(self, db, row)
         return (self._row(row) if row else None), True
 
     def _log_decision(self, db: sqlite3.Connection, approval_key: str, surface: str | None, decision: str | None,
@@ -911,6 +918,9 @@ class Inbox:
                 self._log_decision(db, row["approval_key"], None, decision, "expired", "hermcp:watcher",
                                    note or f"run no longer waiting ({run_id})", run_id)
                 closed.append(row["approval_key"])
+                # #131: the run ended while this approval was still waiting.
+                approval_events.emit_run_closed(self, db, db.execute(
+                    "SELECT * FROM events WHERE id=?", (row["id"],)).fetchone(), state)
         return closed
 
     def open_approvals(self, profiles: list[str] | None = None) -> list[dict[str, Any]]:
@@ -1028,6 +1038,7 @@ class Inbox:
                 LEFT JOIN events e ON e.id=o.event_id
                 WHERE o.state='pending' AND o.next_attempt_at<=?
                   AND (o.lease_until IS NULL OR o.lease_until<=?)
+                  AND s.id IS NOT NULL
                 ORDER BY o.next_attempt_at,o.event_id,o.subscription_id LIMIT 1""", (now, now)).fetchone()
             if row is None:
                 return None
