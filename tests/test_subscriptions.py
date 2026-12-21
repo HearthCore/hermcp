@@ -1,9 +1,11 @@
 """Subscription ledger tests: migration, durability, ownership and current-key revalidation."""
+import json
 import time
 
 import pytest
 
 from hermcp.adapters.inbox_store import Inbox
+from hermcp.adapters.mcp_events_worker import DeliveryWorker
 from hermcp.adapters.subscriptions import bind_subscription, owner_fingerprint, revalidate_subscription
 from hermcp.keys import KeyStore
 from hermcp.scopes import Scopes
@@ -100,13 +102,14 @@ def test_pending_outbox_survives_unsubscribe_and_cascades_no_pending_loss(tmp_pa
 
 
 
-def test_existing_cascade_schema_migrates_without_losing_pending_delivery(tmp_path):
+@pytest.mark.parametrize("cascade", [True, False], ids=["slice-1-cascade", "pre-selector"])
+def test_legacy_schema_migrates_and_delivers_pending_run_event(tmp_path, cascade):
     import sqlite3
 
     path = tmp_path / "legacy.db"
     keys, key = _key(tmp_path)
     now = time.time()
-    # Build the actual bd73a659 Slice-1 table definitions (including the old cascade FK).
+    # Exercise both the Slice-1 cascade schema and the last run-only schema before selectors.
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, source TEXT NOT NULL, "
                    "kind TEXT NOT NULL, summary TEXT NOT NULL, ref TEXT, severity TEXT NOT NULL DEFAULT 'info', "
@@ -115,12 +118,15 @@ def test_existing_cascade_schema_migrates_without_losing_pending_delivery(tmp_pa
         db.execute("CREATE TABLE watches (run_id TEXT PRIMARY KEY, profile TEXT NOT NULL, session_id TEXT, "
                    "key_id TEXT NOT NULL, key_name TEXT NOT NULL, started_at REAL NOT NULL, expires_at REAL NOT NULL, "
                    "done INTEGER NOT NULL DEFAULT 0, done_at REAL, last_status TEXT)")
-        db.execute("CREATE TABLE subscriptions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES watches(run_id) "
-                   "ON DELETE CASCADE, profile TEXT NOT NULL, owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL, "
+        watch_fk = " REFERENCES watches(run_id) ON DELETE CASCADE" if cascade else ""
+        sub_fk = " REFERENCES subscriptions(id) ON DELETE CASCADE" if cascade else ""
+        event_fk = " REFERENCES events(id) ON DELETE CASCADE" if cascade else ""
+        db.execute(f"CREATE TABLE subscriptions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL{watch_fk}, "  # noqa: S608
+                   "profile TEXT NOT NULL, owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL, "
                    "callback_url TEXT NOT NULL, signing_secret TEXT NOT NULL, expires_at REAL NOT NULL, "
                    "created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(run_id, owner_key_id))")
-        db.execute("CREATE TABLE event_outbox (subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE, "
-                   "event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE, payload TEXT NOT NULL, "
+        db.execute(f"CREATE TABLE event_outbox (subscription_id TEXT NOT NULL{sub_fk}, "  # noqa: S608
+                   f"event_id INTEGER NOT NULL{event_fk}, payload TEXT NOT NULL, "
                    "state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL, "
                    "created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(subscription_id,event_id))")
         db.execute("INSERT INTO watches VALUES('run_A','default','session',?,?,?, ?,1,?, 'completed')",
@@ -129,18 +135,44 @@ def test_existing_cascade_schema_migrates_without_losing_pending_delivery(tmp_pa
                    "VALUES('2026-01-01T00:00:00Z','hermes','run_finished','done','run_A','default','watcher','done')")
         event_id = db.execute("SELECT id FROM events").fetchone()[0]
         db.execute("INSERT INTO subscriptions VALUES('sub_legacy','run_A','default',?,?,?, ?,?, ?,?)",
-                   (key.id, owner_fingerprint(key.hash), "https://callback.invalid/hook", "whsec_fake", now + 600, now, now))
-        db.execute("INSERT INTO event_outbox VALUES('sub_legacy',?,'{}','pending',0,?,?,?)", (event_id, now, now, now))
+                   (key.id, owner_fingerprint(key.hash), "https://callback.invalid/hook", "whsec_" + "YWFh" * 8,
+                    now + 600, now, now))
+        db.execute("INSERT INTO event_outbox VALUES('sub_legacy',?,?,'pending',0,?,?,?)",
+                   (event_id, '{"run_id":"run_A","profile":"default","status":"completed"}', now, now, now))
+        if not cascade:
+            db.execute("ALTER TABLE subscriptions ADD COLUMN unsubscribed_at REAL")
+            db.execute("ALTER TABLE subscriptions ADD COLUMN revocation_generation INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE event_outbox ADD COLUMN lease_token TEXT")
+            db.execute("ALTER TABLE event_outbox ADD COLUMN lease_until REAL")
+            db.execute("ALTER TABLE event_outbox ADD COLUMN admitted_at REAL")
+            db.execute("ALTER TABLE event_outbox ADD COLUMN revocation_generation INTEGER NOT NULL DEFAULT 0")
+            db.execute("UPDATE subscriptions SET revocation_generation=2")
+            db.execute("UPDATE event_outbox SET revocation_generation=2")
         db.commit()
     migrated = Inbox(path)
     with migrated._session() as db:
         assert db.execute("PRAGMA foreign_key_list(subscriptions)").fetchall() == []
-        assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id='sub_legacy'").fetchone()
+        assert db.execute("SELECT state FROM event_outbox WHERE subscription_id='sub_legacy'").fetchone()[0] == "pending"
     row = migrated.get_subscription("sub_legacy", owner_key_id=key.id, now=now)
     assert (row["selector_kind"], row["selector_keys"], row["event_types"]) == (
         "run", '{"profile":"default","run_id":"run_A"}', '["hermes.run.settled"]')
-    claim = migrated.claim_delivery(now=now)
-    assert claim["event_id"] == event_id and claim["subscription_id"] == "sub_legacy"
+    sent = []
+
+    def post(url, body, headers, **kwargs):
+        sent.append((url, headers["X-MCP-Subscription-Id"], json.loads(body)))
+        return 200, b""
+
+    worker = DeliveryWorker(Inbox(path), keys, clock=lambda: now, post=post)
+    assert worker.tick() and not worker.tick()
+    assert sent == [("https://callback.invalid/hook", "sub_legacy", {
+        "eventId": "evt_b697741ca47bfdadb716ada4e1ce10adaf61ce541c64ac50bf7610b9da6261d4",
+        "name": "hermes.run.settled", "timestamp": "2026-01-01T00:00:00Z",
+        "data": {"run_id": "run_A", "profile": "default", "status": "completed"}, "cursor": None,
+    })]
+    with migrated._session() as db:
+        receipt = db.execute("SELECT outcome,attempts,response_code FROM delivery_receipts "
+                             "WHERE subscription_id='sub_legacy' AND event_id=?", (event_id,)).fetchone()
+        assert receipt is not None and tuple(receipt) == ("delivered", 1, 200)
     migrated.settle_watches(now=now + 9 * 86400)
     reopened = Inbox(path)
     with reopened._session() as db:

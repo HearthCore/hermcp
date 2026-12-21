@@ -558,19 +558,24 @@ class Inbox:
             row = db.execute("SELECT * FROM events WHERE id=?", (eid,)).fetchone()
         return self._row(row) if row else {"id": eid, "ts": ts, "rotated_out": True}
 
-    def _rotate(self, db: sqlite3.Connection) -> None:
+    def _rotate(self, db: sqlite3.Connection, *, typed: bool = False) -> None:
         cutoff = (_now().timestamp() - self.retention_days * 86400)
         old = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        # A terminal event is the durable source for a pending callback; never rotate it away.
+        # Typed events are hidden from Inbox readers and must not consume the legacy retention budget.
+        # IS NOT also includes legacy rows with a NULL origin.
+        partition = "origin IS 'mcp_event'" if typed else "origin IS NOT 'mcp_event'"
+        # Both event families are durable sources for pending callbacks, even above the soft cap.
         pending_guard = "NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.event_id=events.id AND o.state='pending')"
-        db.execute(f"DELETE FROM events WHERE ts < ? AND {pending_guard}", (old,))  # noqa: S608
-        over = db.execute("SELECT COUNT(*) FROM events").fetchone()[0] - self.max_events
-        if over > 0:   # preserve pending terminal payloads even when the soft size cap is exceeded
-            db.execute("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE " + pending_guard +
-                       " ORDER BY (acked=1 OR EXISTS (SELECT 1 FROM reads r WHERE r.event_id=events.id)) "
-                       "DESC, id ASC LIMIT ?)", (over,))
-        db.execute("DELETE FROM reads WHERE event_id NOT IN (SELECT id FROM events)")
-        db.execute("DELETE FROM consumers WHERE last_seen < ?", (old,))   # a consumer back after a long gap starts fresh
+        db.execute(f"DELETE FROM events WHERE {partition} AND ts < ? AND {pending_guard}", (old,))  # noqa: S608
+        over = db.execute(f"SELECT COUNT(*) FROM events WHERE {partition}").fetchone()[0] - self.max_events  # noqa: S608
+        if over > 0:
+            order = ("id ASC" if typed else
+                     "(acked=1 OR EXISTS (SELECT 1 FROM reads r WHERE r.event_id=events.id)) DESC, id ASC")
+            db.execute(f"DELETE FROM events WHERE id IN (SELECT id FROM events WHERE {partition} "  # noqa: S608
+                       f"AND {pending_guard} ORDER BY {order} LIMIT ?)", (over,))
+        if not typed:
+            db.execute("DELETE FROM reads WHERE event_id NOT IN (SELECT id FROM events)")
+            db.execute("DELETE FROM consumers WHERE last_seen < ?", (old,))  # a consumer back after a long gap starts fresh
 
     def push_ledger(self, *, kind: str, summary: str, ref: str, profile: str | None = None,
                     severity: str = "warning") -> dict[str, Any] | None:
@@ -677,7 +682,7 @@ class Inbox:
                                (stamp, name, "mcp:" + event_id, event_id, selectors_json, payload_json))
             if cur.rowcount:
                 self._enqueue_typed_event(conn, cur.lastrowid, time.time())
-                self._rotate(conn)
+                self._rotate(conn, typed=True)
 
         if db is None:
             with self._session() as conn:

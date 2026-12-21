@@ -69,6 +69,51 @@ def test_exact_fanout_and_delivery_authorization(tmp_path, monkeypatch):
             "delivered", "cancelled"]
 
 
+def test_typed_retention_does_not_shorten_run_subscription_renewal(tmp_path, monkeypatch):
+    box = Inbox(tmp_path / "inbox.db", max_events=2)
+    store = KeyStore(tmp_path / "keys.json")
+    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=["default"]))
+    principal = Principal(key.id, key.name, key.scopes)
+    sent = []
+
+    def post(url, body, headers, **kwargs):
+        sent.append(json.loads(body))
+        return 200, body
+
+    service = EventsService(box, store, post=post)
+    box.add_watch(run_id="run_A", profile="default", session_id="session", key_id=key.id, key_name=key.name)
+    params = {"name": mcp_events.RUN_SETTLED, "arguments": {"run_id": "run_A", "profile": "default"},
+              "delivery": {"mode": "webhook", "url": "https://callback.invalid/hook", "secret": SECRET}}
+    sub_id = service.subscribe(principal, params)["id"]
+    terminal = box.push_system(kind="run_finished", summary="done", run_id="run_A", profile="default",
+                               requester=key.name, dedupe_key="run_A:done")
+    box.update_watch("run_A", last_status="completed", done=True)
+    worker = DeliveryWorker(box, store, post=post)
+    assert worker.tick()
+    assert sent[-1]["name"] == mcp_events.RUN_SETTLED
+
+    monkeypatch.setitem(mcp_events.SELECTORS, "item", mcp_events.SelectorDefinition(
+        frozenset({"item"}), lambda _: True, lambda *_: True, lambda *_: True,
+        {NAME: mcp_events.EventDefinition({}, lambda data: data == {"status": "ok"})},
+    ))
+    typed_params = {"selector": {"kind": "item", "keys": {"item": "item_a"}}, "eventTypes": [NAME],
+                    "delivery": params["delivery"]}
+    service.subscribe(principal, typed_params)
+    now = time.time()
+    typed_ids = [box.append_typed_event(name=NAME, identity=item, observed_at=now,
+                                        selectors={"item": {"item": item}}, payload={"status": "ok"})
+                 for item in ("item_a", "item_b", "item_c", "item_d")]
+
+    assert service.subscribe(principal, params)["id"] == sub_id
+    assert [event["id"] for event in box.poll(include_older=True)["events"]] == [terminal["id"]]
+    with box._session() as db:
+        assert [row[0] for row in db.execute(
+            "SELECT event_identity FROM events WHERE origin='mcp_event' ORDER BY id"
+        )] == [typed_ids[0], typed_ids[-1]]
+    assert worker.tick() and not worker.tick()
+    assert sent[-1]["eventId"] == typed_ids[0]
+
+
 def test_rpc_requires_exact_selector_and_explicit_types(tmp_path, monkeypatch):
     box = Inbox(tmp_path / "inbox.db")
     store = KeyStore(tmp_path / "keys.json")
