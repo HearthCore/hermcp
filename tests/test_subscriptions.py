@@ -136,6 +136,11 @@ def test_existing_cascade_schema_migrates_without_losing_pending_delivery(tmp_pa
     with migrated._session() as db:
         assert db.execute("PRAGMA foreign_key_list(subscriptions)").fetchall() == []
         assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id='sub_legacy'").fetchone()
+    row = migrated.get_subscription("sub_legacy", owner_key_id=key.id, now=now)
+    assert (row["selector_kind"], row["selector_keys"], row["event_types"]) == (
+        "run", '{"profile":"default","run_id":"run_A"}', '["hermes.run.settled"]')
+    claim = migrated.claim_delivery(now=now)
+    assert claim["event_id"] == event_id and claim["subscription_id"] == "sub_legacy"
     migrated.settle_watches(now=now + 9 * 86400)
     reopened = Inbox(path)
     with reopened._session() as db:

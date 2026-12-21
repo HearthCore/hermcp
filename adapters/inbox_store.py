@@ -183,6 +183,7 @@ class Inbox:
         self.run_max_events, self.watch_max_per_key, self.watch_ttl_s = run_max_events, watch_max_per_key, watch_ttl_s
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, source TEXT NOT NULL,
                 kind TEXT NOT NULL, summary TEXT NOT NULL, ref TEXT, severity TEXT NOT NULL DEFAULT 'info',
@@ -208,32 +209,29 @@ class Inbox:
             run_id TEXT PRIMARY KEY, profile TEXT NOT NULL, session_id TEXT, key_id TEXT NOT NULL,
             key_name TEXT NOT NULL, started_at REAL NOT NULL, expires_at REAL NOT NULL,
             done INTEGER NOT NULL DEFAULT 0, done_at REAL, last_status TEXT)""")
+        sub_cols = {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}
+        legacy_subscriptions = bool(sub_cols and "selector_kind" not in sub_cols)
+        if legacy_subscriptions:
+            db.execute("ALTER TABLE subscriptions RENAME TO subscriptions_run_legacy")
         db.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
-            id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
-            profile TEXT NOT NULL, owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL,
+            id TEXT PRIMARY KEY, run_id TEXT, profile TEXT,
+            owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL,
             callback_url TEXT NOT NULL, signing_secret TEXT NOT NULL, expires_at REAL NOT NULL,
             created_at REAL NOT NULL, updated_at REAL NOT NULL, unsubscribed_at REAL,
+            revocation_generation INTEGER NOT NULL DEFAULT 0,
+            selector_kind TEXT NOT NULL, selector_keys TEXT NOT NULL, event_types TEXT NOT NULL,
             UNIQUE(run_id, owner_key_id))""")
-        sub_cols = {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}
-        if "unsubscribed_at" not in sub_cols:
-            db.execute("ALTER TABLE subscriptions ADD COLUMN unsubscribed_at REAL")
-        # Slice-1 databases had a cascading watch FK; rebuild in-place so cleanup cannot erase subscriptions.
-        if db.execute("PRAGMA foreign_key_list(subscriptions)").fetchall():
-            db.execute("ALTER TABLE subscriptions RENAME TO subscriptions_cascade_legacy")
-            db.execute("""CREATE TABLE subscriptions (
-                id TEXT PRIMARY KEY, run_id TEXT NOT NULL, profile TEXT NOT NULL,
-                owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL, callback_url TEXT NOT NULL,
-                signing_secret TEXT NOT NULL, expires_at REAL NOT NULL, created_at REAL NOT NULL,
-                updated_at REAL NOT NULL, unsubscribed_at REAL,
-                UNIQUE(run_id, owner_key_id))""")
+        if legacy_subscriptions:
+            # Keep IDs and generations so existing outbox leases and receipts remain linked.
+            unsubscribed = "unsubscribed_at" if "unsubscribed_at" in sub_cols else "NULL"
+            generation = "revocation_generation" if "revocation_generation" in sub_cols else "0"
             db.execute("INSERT INTO subscriptions SELECT id,run_id,profile,owner_key_id,key_fingerprint,"
-                       "callback_url,signing_secret,expires_at,created_at,updated_at,unsubscribed_at "
-                       "FROM subscriptions_cascade_legacy")
-            db.execute("DROP TABLE subscriptions_cascade_legacy")
-        # A regular refresh preserves authorization generation; ending or replacing
-        # a subscription invalidates every pending attempt from its old generation.
-        if "revocation_generation" not in {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}:
-            db.execute("ALTER TABLE subscriptions ADD COLUMN revocation_generation INTEGER NOT NULL DEFAULT 0")
+                       "callback_url,signing_secret,expires_at,created_at,updated_at," + unsubscribed + "," + generation + ","
+                       "'run',json_object('profile',profile,'run_id',run_id),'[\"hermes.run.settled\"]' "
+                       "FROM subscriptions_run_legacy")
+            db.execute("DROP TABLE subscriptions_run_legacy")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_selector "
+                   "ON subscriptions(selector_kind,selector_keys)")
         # Idempotent repair if a previous process stopped after ALTER but before backfill.
         db.execute("UPDATE subscriptions SET revocation_generation=1 "
                    "WHERE unsubscribed_at IS NOT NULL AND revocation_generation=0")
@@ -871,31 +869,50 @@ class Inbox:
                        (run_id, profile, session_id, key_id, key_name, now, now + self.watch_ttl_s,
                         client or None, client_session or None))
 
-    def upsert_subscription(self, *, subscription_id: str, run_id: str, profile: str, owner_key_id: str,
-                            key_fingerprint: str, callback_url: str, signing_secret: str,
-                            expires_at: float, now: float | None = None) -> str:
-        """Create or refresh one run subscription; secret is stored only in this private ledger."""
+    def upsert_subscription(self, *, subscription_id: str, owner_key_id: str, key_fingerprint: str,
+                            callback_url: str, signing_secret: str, expires_at: float, now: float | None = None,
+                            run_id: str | None = None, profile: str | None = None,
+                            selector_kind: str = "run", selector_keys: dict | None = None,
+                            event_types: tuple[str, ...] = ("hermes.run.settled",)) -> str:
+        """Persist an exact subscription; the legacy run API keeps its watch and uniqueness checks."""
         now = time.time() if now is None else now
-        if not all(isinstance(v, str) and v for v in
-                   (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret)):
+        if selector_kind == "run":
+            selector_keys = {"profile": profile, "run_id": run_id}
+            if tuple(event_types) != ("hermes.run.settled",):
+                raise ToolError("invalid_subscription", "invalid run event filter")
+        elif run_id is not None or profile is not None or "hermes.run.settled" in event_types:
+            raise ToolError("invalid_subscription", "run fields are reserved")
+        if (not isinstance(selector_keys, dict) or not selector_keys or not event_types or
+                not all(isinstance(v, str) and v for v in
+                        (subscription_id, owner_key_id, key_fingerprint, callback_url, signing_secret,
+                         selector_kind, *selector_keys, *selector_keys.values(), *event_types))):
             raise ToolError("invalid_subscription", "subscription fields must be non-empty")
+        keys_json = json.dumps(selector_keys, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        types_json = json.dumps(sorted(set(event_types)), separators=(",", ":"))
         if len(callback_url) > 2048 or len(key_fingerprint) != 64 or not now < expires_at <= now + 30 * 86400:
             raise ToolError("invalid_subscription", "subscription expiry or field size is invalid")
         with self._session() as db:
             db.execute("BEGIN IMMEDIATE")
-            watch = db.execute("SELECT profile,key_id,done,expires_at FROM watches WHERE run_id=?", (run_id,)).fetchone()
-            if watch is None or watch["profile"] != profile or watch["key_id"] != owner_key_id or watch["expires_at"] <= now:
-                raise ToolError("subscription_denied", "run is not an owned watch with valid retention")
-            if watch["done"] and not db.execute("SELECT 1 FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
-                                                "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')",
-                                                (run_id,)).fetchone():
-                raise ToolError("subscription_denied", "terminal event is unavailable")
-            old = db.execute("SELECT id FROM subscriptions WHERE run_id=? AND owner_key_id=?", (run_id, owner_key_id)).fetchone()
-            if old and old["id"] != subscription_id:
-                raise ToolError("subscription_conflict", "owner already has a subscription for this run")
+            if selector_kind == "run":
+                watch = db.execute("SELECT profile,key_id,done,expires_at FROM watches WHERE run_id=?", (run_id,)).fetchone()
+                if watch is None or watch["profile"] != profile or watch["key_id"] != owner_key_id or watch["expires_at"] <= now:
+                    raise ToolError("subscription_denied", "run is not an owned watch with valid retention")
+                if watch["done"] and not db.execute("SELECT 1 FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
+                                                    "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')",
+                                                    (run_id,)).fetchone():
+                    raise ToolError("subscription_denied", "terminal event is unavailable")
+                old = db.execute("SELECT id FROM subscriptions WHERE run_id=? AND owner_key_id=?",
+                                 (run_id, owner_key_id)).fetchone()
+                if old and old["id"] != subscription_id:
+                    raise ToolError("subscription_conflict", "owner already has a subscription for this run")
+            old = db.execute("SELECT owner_key_id,selector_kind,selector_keys,event_types FROM subscriptions WHERE id=?",
+                             (subscription_id,)).fetchone()
+            if old and tuple(old) != (owner_key_id, selector_kind, keys_json, types_json):
+                raise ToolError("subscription_conflict", "subscription identity is already in use")
             db.execute("""INSERT INTO subscriptions
-                (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at,unsubscribed_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(run_id,owner_key_id) DO UPDATE SET
+                (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at,
+                 selector_kind,selector_keys,event_types)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 revocation_generation=subscriptions.revocation_generation + CASE
                     WHEN subscriptions.unsubscribed_at IS NULL AND
                         (subscriptions.key_fingerprint<>excluded.key_fingerprint OR subscriptions.expires_at<=excluded.updated_at)
@@ -904,8 +921,9 @@ class Inbox:
                 signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,updated_at=excluded.updated_at,
                 unsubscribed_at=NULL""",
                 (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret,
-                 expires_at, now, now))
-            self._enqueue_watch_terminal(db, run_id, now)
+                 expires_at, now, now, selector_kind, keys_json, types_json))
+            if run_id is not None:
+                self._enqueue_watch_terminal(db, run_id, now)
         return subscription_id
 
     def get_subscription(self, subscription_id: str, *, owner_key_id: str, now: float | None = None,
