@@ -62,7 +62,7 @@ def _schema(description: str, *, decision: bool = False) -> dict:
     return {"description": description, "inputSchema": {"type": "object",
         "description": "Pass either approval_id alone, or profile and session_id together; never all three.",
         "properties": {"approval_id": _IDENTIFIER, "profile": _IDENTIFIER, "session_id": _IDENTIFIER},
-        "minProperties": 1, "dependentRequired": {"profile": ["session_id"], "session_id": ["profile"]},
+        "minProperties": 1, "maxProperties": 2, "dependentRequired": {"profile": ["session_id"], "session_id": ["profile"]},
         "additionalProperties": False},
         "payloadSchema": {"type": "object", "properties": properties, "required": required,
                           "additionalProperties": False}}

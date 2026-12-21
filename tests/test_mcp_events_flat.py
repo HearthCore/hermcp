@@ -158,3 +158,22 @@ def test_approval_schema_advertises_the_selectable_key_sets(env):
         schema = events[name]["inputSchema"]
         assert "required" not in schema and schema["additionalProperties"] is False
         assert "approval_id alone" in schema["description"]
+
+
+@pytest.mark.parametrize("arguments,valid", [
+    ({"approval_id": "req1"}, True),
+    ({"profile": "default", "session_id": "sess1"}, True),
+    ({"approval_id": "req1", "profile": "default", "session_id": "sess1"}, False),
+    ({"approval_id": "req1", "profile": "default"}, False),
+    ({"approval_id": "req1", "session_id": "sess1"}, False),
+    ({"profile": "default"}, False),
+    ({"session_id": "sess1"}, False),
+    ({}, False),
+])
+def test_published_approval_schema_matches_the_server(env, arguments, valid):
+    jsonschema = pytest.importorskip("jsonschema")  # ships with Hermes' mcp dependency
+    rpc, *_ = env
+    events = {e["name"]: e for e in rpc("events/list", {})["result"]["events"]}
+    for name in APPROVALS:
+        assert jsonschema.Draft202012Validator(events[name]["inputSchema"]).is_valid(arguments) is valid
+        assert ("result" in rpc("events/subscribe", flat(name, arguments))) is valid
