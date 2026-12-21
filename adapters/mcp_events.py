@@ -1,8 +1,6 @@
 """MCP Events protocol primitives (#124).
 
-Pure functions only. This module does not advertise any server capability, register a
-subscription, or send network requests. Authorization, persistence and safe delivery are
-separate integration gates.
+Event definitions and wire helpers; no persistence or network I/O.
 """
 from __future__ import annotations
 
@@ -12,7 +10,46 @@ import hashlib
 import hmac
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Callable
+
+
+@dataclass(frozen=True)
+class EventDefinition:
+    schema: dict
+    validate_payload: Callable[[dict], bool]
+
+
+@dataclass(frozen=True)
+class SelectorDefinition:
+    keys: frozenset[str]
+    validate_selector: Callable[[dict], bool]
+    authorize_subscribe: Callable[..., bool]  # (inbox, key, keys, event_types, now)
+    authorize_delivery: Callable[..., bool]  # (inbox, key, keys, event_name, payload, now)
+    events: dict[str, EventDefinition]
+    # Optional: (event_name) -> whether this kind may be used to subscribe that event type. A slice
+    # registers a variant kind whose extra key only means something for some of its events (the
+    # Kanban status filter is refused for a comment subscription); the catalog advertises the kind
+    # only for the event types it accepts. Absent means "every event of this kind".
+    accepts_event: Callable[[str], bool] | None = None
+
+
+# Built-in extensions only; populate at module load, never from RPC data.
+SELECTORS: dict[str, SelectorDefinition] = {}
+
+
+def _shared(name: str):
+    """The shared module as the slice sees it.
+
+    A slice imported during this module's own load resolves ``hermcp.adapters.mcp_events`` to the
+    partially initialised module object, which is not yet bound in ``sys.modules`` under that name;
+    handing over the live object keeps one ``SELECTORS`` table for both sides.
+    """
+    import sys
+
+    return sys.modules.get(name) or sys.modules[__name__]
+
 
 RUN_SETTLED = "hermes.run.settled"
 TERMINAL = ("completed", "failed", "cancelled", "interrupted", "lost")
@@ -26,9 +63,47 @@ def _identifier(value: str) -> str:
     return value
 
 
+def validated_selector(kind, keys, event_types) -> SelectorDefinition:
+    """The registered definition for an exact selector, or ValueError.
+
+    The required keys must be present exactly; a kind may additionally accept its own optional
+    filter keys (the contract's "status variant in the same slot"). ``definition.keys`` stays the
+    required set, the slice's ``validate_selector`` decides which extra keys are legal and whether
+    their values are valid, and any other key is rejected here.
+    """
+    definition = SELECTORS.get(kind) if isinstance(kind, str) and kind != "run" else None
+    if (definition is None or not isinstance(keys, dict) or not definition.keys <= keys.keys()
+            or not all(isinstance(v, str) and 0 < len(v) <= 256 and "*" not in v for v in keys.values())
+            or not isinstance(event_types, (list, tuple)) or not event_types
+            or not all(isinstance(t, str) and t != RUN_SETTLED and t in definition.events for t in event_types)
+            # The slice's own validator decides the optional keys of its selector variant.
+            or not definition.validate_selector(keys)):
+        raise ValueError("unsupported selector or event types")
+    return definition
+
+
+def authorized(check: Callable[..., bool], *args) -> bool:
+    try:
+        return check(*args) is True
+    except Exception:  # noqa: BLE001 - unavailable authorization fails closed
+        return False
+
+
+def typed_identity(name: str, source_id: str) -> str:
+    if not isinstance(source_id, str) or not 0 < len(source_id) <= 1024:
+        raise ValueError("Invalid source event identity")
+    identity = json.dumps([name, source_id], separators=(",", ":"))
+    return "evt_" + hashlib.sha256(identity.encode()).hexdigest()
+
+
+def typed_event(name: str, identity: str, timestamp: str, payload: dict) -> dict:
+    return {"eventId": _identifier(identity), "name": name, "timestamp": timestamp,
+            "data": payload, "cursor": None}
+
+
 def catalog() -> dict:
     identifier = {"type": "string", "minLength": 1, "maxLength": 256}
-    return {"events": [{
+    events = [{
         "name": RUN_SETTLED,
         "description": "A watched Hermes run reached a terminal or lost state.",
         "delivery": ["webhook"],
@@ -37,7 +112,20 @@ def catalog() -> dict:
         "payloadSchema": {"type": "object", "properties": {
             "run_id": identifier, "profile": identifier, "status": {"type": "string", "enum": list(TERMINAL)}},
             "required": ["run_id", "profile", "status"], "additionalProperties": False},
-    }]}
+    }]
+    typed = {}
+    for kind, selector in SELECTORS.items():
+        for name, event in selector.events.items():
+            if name == RUN_SETTLED:
+                continue
+            entry = typed.setdefault(name, {**event.schema, "name": name, "delivery": ["webhook"], "selectorKinds": []})
+            # A variant kind is advertised only for the event types it actually accepts.
+            accepts = getattr(selector, "accepts_event", None)
+            if accepts is not None and not accepts(name):
+                continue
+            if kind not in entry["selectorKinds"]:
+                entry["selectorKinds"].append(kind)
+    return {"events": events + list(typed.values())}
 
 
 def run_settled(run_id: str, profile: str, status: str, observed_at: float) -> dict:
@@ -86,3 +174,27 @@ def signed_delivery(subscription_id: str, secret: str, event: dict, signed_at: i
     return body, {"Content-Type": "application/json", "webhook-id": event_id,
                   "webhook-timestamp": stamp, "webhook-signature": f"v1,{signature}",
                   "X-MCP-Subscription-Id": subscription_id}
+
+
+# Session registrations (#130). Installed here, after every definition above exists, so the
+# producer module can import this one normally instead of racing a half-initialised module.
+from . import session_events  # noqa: E402 - deliberately last: it depends on everything above
+
+SELECTORS.update(session_events.registrations())
+
+# Approval registrations (#131). Installed here, after every definition above exists, so the
+# producer module can import this one normally instead of racing a half-initialised module.
+from . import approval_events  # noqa: E402 - deliberately last: it depends on everything above
+
+SELECTORS.update(approval_events.registrations())
+
+# Slice registrations, installed at the end so every shared name above exists. A slice that cannot
+# be imported raises here instead of silently disappearing from the catalog. A slice that is already
+# being imported (it imports this module first) is skipped: it installs its own entry when it
+# finishes, so the table is filled either way and no half-initialised module is read.
+import sys as _sys  # noqa: E402
+
+if "hermcp.adapters.kanban_events" not in _sys.modules:
+    from . import kanban_events as _kanban_events  # noqa: E402
+
+    _kanban_events._install_selector_kinds()

@@ -9,7 +9,7 @@ import pytest
 
 from hermcp.adapters.inbox_store import Inbox
 from hermcp.adapters.mcp_events_worker import DeliveryWorker, MAX_ATTEMPTS
-from hermcp.adapters.subscriptions import bind_subscription
+from hermcp.adapters.subscriptions import bind_subscription, owner_fingerprint
 from hermcp.keys import KeyStore
 from hermcp.scopes import Scopes
 
@@ -335,3 +335,55 @@ def test_resume_interrupted_revocation_generation_migration(tmp_path):
 
     assert DeliveryWorker(Inbox(box.path), keys, post=post, clock=lambda: now[0]).tick()
     assert receipt(reopened)["outcome"] == "cancelled"
+
+
+def test_filtered_selector_delivers_only_its_own_variant(tmp_path, monkeypatch):
+    """A subscription with the kind's optional filter key matches only that exact variant.
+
+    The contract's status variant: an event is filed under the plain required keys and, when it
+    carries a target status, under the filtered variant as well. A filtered subscription must
+    receive the variant it asked for and nothing else; a plain subscription keeps exact equality.
+    """
+    from hermcp.adapters import mcp_events
+
+    name = "hermes.test.changed"
+    box = Inbox(tmp_path / "inbox.db")
+    keys = KeyStore(tmp_path / "keys.json")
+    key, _ = keys.create("test", Scopes(toolsets=["inbox"], profiles=["default"]))
+    now = time.time()
+    monkeypatch.setitem(mcp_events.SELECTORS, "item", mcp_events.SelectorDefinition(
+        frozenset({"item"}),
+        lambda k: k["item"].startswith("item_") and k.get("variant") in (None, "v1", "v2")
+        and set(k) <= {"item", "variant"},
+        lambda *_: True, lambda *_: True,
+        {name: mcp_events.EventDefinition({}, lambda data: data == {"status": "ok"})},
+    ))
+    for sub_id, selector in (("plain", {"item": "item_a"}),
+                             ("filtered", {"item": "item_a", "variant": "v2"}),
+                             ("other_variant", {"item": "item_a", "variant": "v1"})):
+        box.upsert_subscription(subscription_id=sub_id, owner_key_id=key.id,
+                                key_fingerprint=owner_fingerprint(key.hash),
+                                callback_url="https://callback.invalid/hook", signing_secret=SECRET,
+                                expires_at=now + 600, now=now, selector_kind="item",
+                                selector_keys=selector, event_types=(name,))
+    # Filed under the filtered variant only (what a status-filtered producer does).
+    filtered_id = box.append_typed_event(name=name, identity="filtered", observed_at=now,
+                                         selectors={"item": {"item": "item_a", "variant": "v2"}},
+                                         payload={"status": "ok"})
+    # Filed under the plain required keys (a producer with no target status).
+    plain_id = box.append_typed_event(name=name, identity="plain", observed_at=now,
+                                      selectors={"item": {"item": "item_a"}}, payload={"status": "ok"})
+    sent = []
+
+    def post(url, body, headers, **kwargs):
+        sent.append((json.loads(body)["eventId"], headers["X-MCP-Subscription-Id"]))
+        return 200, b""
+
+    worker = DeliveryWorker(Inbox(box.path), keys, post=post, clock=lambda: now + 1)
+    while worker.tick():
+        pass
+    assert sorted(sent) == sorted([(filtered_id, "filtered"), (plain_id, "plain")])
+    # `other_variant` never got an outbox row (the fan-out is exact), so it has no receipt at all:
+    # the filter is enforced at filing time, not by a delivery-time rejection.
+    with box._session() as db:
+        assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id='other_variant'").fetchone() is None

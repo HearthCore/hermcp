@@ -49,6 +49,8 @@ HOST_ENV_VARS = (
     "HERMES_API_KEY",     # load_settings: a secret, never from the developer's shell
     "HERMES_PROFILE",     # approvals_hook: set inside a Hermes agent session that runs the suite
     "INVOCATION_ID",      # lock: set when the suite runs under systemd (a CI runner service, a unit)
+    # kanban_events_hook: a dispatched worker pins its board; the tail must never follow the live one
+    "HERMES_KANBAN_DB", "HERMES_KANBAN_HOME",
 )
 HERMES_ENV_PREFIXES = ("HERMES_PLATFORM", "HERMES_SESSION")   # set inside an agent session
 UNREACHABLE_API = "http://127.0.0.1:1"   # refused at once; a test that wants a gateway starts a fake one

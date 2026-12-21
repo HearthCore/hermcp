@@ -1,0 +1,70 @@
+# HermCP MCP Events: shared slice contract
+
+Status: integration contract for issues #130, #131 and #132. This document defines additive event slices on top of the #125 MCP Events implementation; it does not advertise or enable the new events by itself.
+
+## Authority and invariants
+
+The existing Inbox/Ledger is the sole authoritative event store. Reuse its persisted event identity/time and the existing signed durable subscription/outbox, webhook challenge, delivery retry/admission boundary, key-generation binding, revocation and unsubscribe lifecycle. Do not add a second store, watcher, dispatcher, polling loop, model call, or board-/profile-wide feed. Selectors are exact and opt-in. The existing `hermes.run.settled` event name, schema, run-ID selector, delivery behavior and clients remain compatible and unchanged.
+
+A subscription has one exact selector, a nonempty explicit event-type filter, an expiry (default 24 hours, maximum 30 days, renewable and never beyond key expiry), and the existing unsubscribe semantics. Authorization is checked when subscribing and rechecked immediately before delivery against current key generation, scopes, selector ownership, expiry and revocation. An event is data, never authorization. Payloads contain only the schemas below and, optionally, an already-existing safe/redacted summary; never raw output, thinking, commands, comment text, approval rationale or arbitrary text. No raw text may be introduced by summary generation.
+
+## Shared selector / event contract
+
+| Slice | Exact selector | Event types | Payload data (all required unless noted) |
+|---|---|---|---|
+| #130 session turn | `{profile, session_id}` exact pair | `hermes.session.turn.settled` | `{profile, session_id, run_id, turn_id, status, timestamp}`; `summary` optional only when already available in safe/redacted form |
+| #131 approval | exactly one of `{profile, session_id}` approval scope or `{approval_id}` exact ID; profile is part of the scope selector | `hermes.approval.requested`, `hermes.approval.decided`, `hermes.approval.cancelled`, `hermes.approval.expired` | `{approval_id, profile, session_id, event_type, timestamp}`; `decision` only on `decided`, fixed enum from existing approval state |
+| #132 Kanban card | `{board, card_id}` exact pair | `hermes.kanban.task.status_changed`, `hermes.kanban.task.comment_added` | status: `{board, card_id, from_status, to_status, timestamp}`; comment: `{board, card_id, comment_id, timestamp}`; `author_id` optional only if permitted by current authorization |
+
+Use the existing MCP Events envelope (`eventId`, `name`, `timestamp`, `data`, `cursor`) and deterministic/stable event identity across retry/restart. `timestamp` is the persisted observation time in UTC. Session events describe each actual visible terminal turn, including automatic native Kanban return turns and resumed turns, not only runs initiated by `chat_send`. Status events require an actual transition; comment events identify a newly appended comment, never its body. Per-subscription filters select only the event names listed for that selector; Kanban may additionally filter exact target status values. No wildcard selector or implicit broadening.
+
+## Shared registration and append API
+
+For typed events, `events/subscribe` takes `selector: {kind, keys}`, a nonempty `eventTypes` array, and the same `delivery` and optional `ttlMs` fields as before. `events/unsubscribe` uses the same selector, event types and callback URL (no secret required). Filter order and duplicates do not change subscription identity. The legacy `name`/`arguments` path and run catalog entry are unchanged; do not mix the two forms.
+
+In `adapters/mcp_events.py`, add to `SELECTORS` a `SelectorDefinition(keys, validate_selector, authorize_subscribe, authorize_delivery, events)` for each owned kind. `keys` is a `frozenset` of exact field names. The callbacks return `True` on success:
+
+- `validate_selector(keys)` checks source-specific identifier syntax; the shared layer checks the exact key set and rejects wildcards.
+- `authorize_subscribe(inbox, key, keys, event_types, now)` checks current source ownership and scopes before and after the callback challenge.
+- `authorize_delivery(inbox, key, keys, event_name, payload, now)` checks current source ownership, scopes and that the payload belongs to that selector. It runs under delivery admission locks: use bounded local reads, no network or writes. Omit optional payload fields unless every authorized receiver may see them, or reject delivery when the current key cannot see the full payload.
+- `events` maps exact names to `EventDefinition(schema, validate_payload)`. The schema supplies `description`, `inputSchema` and `payloadSchema` for discovery. The validator takes `payload` and must reject extra fields and non-redacted data. Define it once and reuse it across kinds that support the same event.
+
+Trusted producers call `Inbox.append_typed_event(*, name, identity, observed_at, selectors, payload, db=None)`. Supply the persisted source identity (unique within the event type), observation time in Unix seconds, and a mapping from each applicable selector kind to its exact keys. Pass the current SQLite writer transaction for Inbox-owned changes. The first retained append persists the timestamp and fans out atomically into the existing outbox; duplicate appends do not replay history. These rows are excluded from normal Inbox reads and have a separate retention budget in the same event table. Pending deliveries protect their source event in either partition.
+
+## File ownership and integration order
+
+Each slice owns its new producer, registrations and tests. The only allowed edits to shared code are the slice's import and designated `SELECTORS` slot in `adapters/mcp_events.py`, plus the source wiring below. Keep implementations out of those shared files.
+
+| Slice | Registration slot / exact keys | Allowed shared source wiring |
+|---|---|---|
+| #130 session | `Session registration`: `session_turn` with `profile, session_id` | One hook registration in `__init__.py:register` for the existing visible-turn completion path (must cover native Kanban return turns); not the run watcher. |
+| #131 approval | `Approval registrations`: `approval_session` with `profile, session_id`, and `approval_id` with `approval_id` | Calls to the slice producer only on successful transitions in `adapters/inbox_store.py:open_approval`, `settle_approval` and `close_run_approvals`, inside their existing write transactions. |
+| #132 Kanban | `Kanban registration`: `kanban_card` with `board, card_id`; an exact status variant can add `to_status` in the same slot | None. The kernel has no complete observer for status transitions and comments (see below), so the integration owner's `task_events` ingestion adapter, driven by the existing Run Watcher tick, is the call site; the slice only implements the producer it calls. Do not substitute the MCP write wrappers: those would miss native transitions. |
+
+The integration owner owns this document and all other shared code, persistence/migration, and shared tests. Rebase slice branches on the updated `bot/hermcp-events-integration`; slice PRs target that branch and list their exact shared changes. Merge order is **session (#130) → approval (#131) → Kanban (#132)**. No merge to main or deploy.
+
+### Integration-owner call site (Kanban)
+
+The kernel offers **no complete observer** for card status transitions and comments. Measured on `hermes_cli/kanban_db.py` and `plugins/kanban/dashboard/plugin_api.py`:
+
+- `on_kanban_task_updated` fires only from `assign_task`, `edit_task` and the dashboard title/body PATCH. No status mutator calls it and `add_comment` calls nothing, so claim, complete, block, review, comment and create never reach it.
+- `kanban_task_claimed`, `kanban_task_completed` and `kanban_task_blocked` cover three transitions only, and they fire in different processes (dispatcher vs. worker), so no single process observes them all. `request_review`, `unblock_task`, `reopen_review_task`, promotion, `schedule_task`, `archive_task`, reclaim, the failure/`gave_up` trip and dashboard drags have no observer at all.
+- The board's own `task_events` rows are the only complete, atomic record: every transition and every comment writes exactly one row inside the mutator's transaction, in whichever process committed it.
+
+The integration owner therefore owns `kanban_events_hook.py`, a **bounded, cursor-based ingestion adapter** over `task_events`, handing each new row to the slice's producer (`adapters.kanban_events.hermes_kanban_hook`). It introduces no second loop, thread, database or store:
+
+- it is invoked from the **existing** Run Watcher tick (`RunWatcher.tick`), the one observation loop hermcp already runs, and does nothing when that loop is not running;
+- its cursor is one `kanban_ingest` row per board in the **existing** ledger database, so a restart resumes where it stopped;
+- every board read is read-only, bounded (`BATCH` rows per board per tick) and never touches the kernel or its write lock, so a ledger problem can never fail a card write.
+
+Delivery is at-least-once: the cursor advances only after the producer returned for a row, and the producer's identity is the kernel row id, so a row seen twice appends nothing twice; a row that keeps failing is retried a bounded number of times and then stepped over so it cannot stall the card's later transitions. `HERMCP_KANBAN_EVENTS=0` disables the ingestion.
+
+The producer receives `board`, `card_id`, `kind` (the kernel event kind), `event_id` (the `task_events` row id, the ledger identity), the row's payload, the landed `status` and the `previous_status` it came from. A row that did not move the card (claim, heartbeat, comment) reports the status the card already had on both sides, so the producer's own "no transition" guard stays authoritative. The kernel's own `add_comment` payload carries no comment id, so the adapter resolves it from `task_comments` (newest comment of that card at or before the row's timestamp); the row id stays the identity. The slice owns everything the producer does with that call: filing, payload and authorization.
+
+### Optional filter keys (shared selector rule)
+
+`validated_selector` requires a kind's declared `keys` to be present exactly and lets the kind's own `validate_selector` decide which additional keys are legal and whether their values are valid. A slice that declares an optional filter key must therefore also reject any key it does not declare, or the shared layer will pass it through. The delivery worker matches an event filed under exactly the subscription's key set: a filtered subscription receives only its own variant, a plain subscription keeps exact equality. A producer that wants a filtered subscription to receive an event must file that event under the filtered variant as well as the plain one.
+
+## Compatibility and acceptance boundary
+
+Preserve all #125 authorization, key-generation/revocation, expiry, retry/admission, signature, SSRF/pinned-transport and privacy invariants. `hermes.run.settled` is unchanged. For all three slices, verify exact selector/filter rejection, nonmatching-event exclusion, delivery-time authorization/revocation, unsubscribe/expiry, stable retry identity, no duplicate emission and absence of forbidden text. Session tests cover automatic Kanban-return turns. Approval events are notifications only and never approve/execute. Kanban tests cover only exact card transitions/comments, with no board-wide stream, and the call site's own tests cover the ingestion: every new kernel row reaching the producer once, the landed/prior status facts (including a row that did not move the card), the comment-id resolution, a failing row retried and stepped over after its budget, a second pass appending nothing, and the existing Run Watcher tick being what drives it. Full acceptance, independent QA and any live-client smoke test remain per issues #130–#132 and their downstream review; this document is not evidence that slices or live behavior exist.

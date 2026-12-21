@@ -25,6 +25,7 @@ from typing import Any, Callable, Iterator
 
 from ..redact import redact_text
 from ..registry import ToolError
+from . import approval_events
 
 MAX_SOURCE, MAX_KIND, MAX_SUMMARY, MAX_REF = 64, 48, 500, 200
 SEVERITIES = ("info", "warning", "error", "critical")
@@ -183,6 +184,7 @@ class Inbox:
         self.run_max_events, self.watch_max_per_key, self.watch_ttl_s = run_max_events, watch_max_per_key, watch_ttl_s
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, source TEXT NOT NULL,
                 kind TEXT NOT NULL, summary TEXT NOT NULL, ref TEXT, severity TEXT NOT NULL DEFAULT 'info',
@@ -204,36 +206,36 @@ class Inbox:
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_events_dedupe ON events(dedupe_key) "
                    "WHERE dedupe_key IS NOT NULL")
         db.execute("CREATE INDEX IF NOT EXISTS ix_events_run ON events(run_id)")
+        for name in ("event_identity", "event_selectors", "event_payload"):
+            if name not in have:
+                db.execute(f"ALTER TABLE events ADD COLUMN {name} TEXT")
         db.execute("""CREATE TABLE IF NOT EXISTS watches (
             run_id TEXT PRIMARY KEY, profile TEXT NOT NULL, session_id TEXT, key_id TEXT NOT NULL,
             key_name TEXT NOT NULL, started_at REAL NOT NULL, expires_at REAL NOT NULL,
             done INTEGER NOT NULL DEFAULT 0, done_at REAL, last_status TEXT)""")
+        sub_cols = {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}
+        legacy_subscriptions = bool(sub_cols and "selector_kind" not in sub_cols)
+        if legacy_subscriptions:
+            db.execute("ALTER TABLE subscriptions RENAME TO subscriptions_run_legacy")
         db.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
-            id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
-            profile TEXT NOT NULL, owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL,
+            id TEXT PRIMARY KEY, run_id TEXT, profile TEXT,
+            owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL,
             callback_url TEXT NOT NULL, signing_secret TEXT NOT NULL, expires_at REAL NOT NULL,
             created_at REAL NOT NULL, updated_at REAL NOT NULL, unsubscribed_at REAL,
+            revocation_generation INTEGER NOT NULL DEFAULT 0,
+            selector_kind TEXT NOT NULL, selector_keys TEXT NOT NULL, event_types TEXT NOT NULL,
             UNIQUE(run_id, owner_key_id))""")
-        sub_cols = {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}
-        if "unsubscribed_at" not in sub_cols:
-            db.execute("ALTER TABLE subscriptions ADD COLUMN unsubscribed_at REAL")
-        # Slice-1 databases had a cascading watch FK; rebuild in-place so cleanup cannot erase subscriptions.
-        if db.execute("PRAGMA foreign_key_list(subscriptions)").fetchall():
-            db.execute("ALTER TABLE subscriptions RENAME TO subscriptions_cascade_legacy")
-            db.execute("""CREATE TABLE subscriptions (
-                id TEXT PRIMARY KEY, run_id TEXT NOT NULL, profile TEXT NOT NULL,
-                owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL, callback_url TEXT NOT NULL,
-                signing_secret TEXT NOT NULL, expires_at REAL NOT NULL, created_at REAL NOT NULL,
-                updated_at REAL NOT NULL, unsubscribed_at REAL,
-                UNIQUE(run_id, owner_key_id))""")
+        if legacy_subscriptions:
+            # Keep IDs and generations so existing outbox leases and receipts remain linked.
+            unsubscribed = "unsubscribed_at" if "unsubscribed_at" in sub_cols else "NULL"
+            generation = "revocation_generation" if "revocation_generation" in sub_cols else "0"
             db.execute("INSERT INTO subscriptions SELECT id,run_id,profile,owner_key_id,key_fingerprint,"
-                       "callback_url,signing_secret,expires_at,created_at,updated_at,unsubscribed_at "
-                       "FROM subscriptions_cascade_legacy")
-            db.execute("DROP TABLE subscriptions_cascade_legacy")
-        # A regular refresh preserves authorization generation; ending or replacing
-        # a subscription invalidates every pending attempt from its old generation.
-        if "revocation_generation" not in {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}:
-            db.execute("ALTER TABLE subscriptions ADD COLUMN revocation_generation INTEGER NOT NULL DEFAULT 0")
+                       "callback_url,signing_secret,expires_at,created_at,updated_at," + unsubscribed + "," + generation + ","
+                       "'run',json_object('profile',profile,'run_id',run_id),'[\"hermes.run.settled\"]' "
+                       "FROM subscriptions_run_legacy")
+            db.execute("DROP TABLE subscriptions_run_legacy")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_selector "
+                   "ON subscriptions(selector_kind,selector_keys)")
         # Idempotent repair if a previous process stopped after ALTER but before backfill.
         db.execute("UPDATE subscriptions SET revocation_generation=1 "
                    "WHERE unsubscribed_at IS NOT NULL AND revocation_generation=0")
@@ -305,6 +307,11 @@ class Inbox:
             PRIMARY KEY (consumer, event_id))""")
         db.execute("""CREATE TABLE IF NOT EXISTS consumers (
             consumer TEXT PRIMARY KEY, floor_id INTEGER NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL)""")
+        # Cursor of the Kanban ingestion adapter (kanban_events_hook), one row per board. It lives in
+        # this ledger because that is the one store hermcp already owns; the adapter is driven by the
+        # existing Run Watcher tick, so no second loop, thread or database is introduced.
+        db.execute("""CREATE TABLE IF NOT EXISTS kanban_ingest (
+            board TEXT PRIMARY KEY, last_row_id INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)""")
 
     @staticmethod
     def _backfill_failed_runs(db: sqlite3.Connection) -> None:
@@ -557,19 +564,24 @@ class Inbox:
             row = db.execute("SELECT * FROM events WHERE id=?", (eid,)).fetchone()
         return self._row(row) if row else {"id": eid, "ts": ts, "rotated_out": True}
 
-    def _rotate(self, db: sqlite3.Connection) -> None:
+    def _rotate(self, db: sqlite3.Connection, *, typed: bool = False) -> None:
         cutoff = (_now().timestamp() - self.retention_days * 86400)
         old = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        # A terminal event is the durable source for a pending callback; never rotate it away.
+        # Typed events are hidden from Inbox readers and must not consume the legacy retention budget.
+        # IS NOT also includes legacy rows with a NULL origin.
+        partition = "origin IS 'mcp_event'" if typed else "origin IS NOT 'mcp_event'"
+        # Both event families are durable sources for pending callbacks, even above the soft cap.
         pending_guard = "NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.event_id=events.id AND o.state='pending')"
-        db.execute(f"DELETE FROM events WHERE ts < ? AND {pending_guard}", (old,))  # noqa: S608
-        over = db.execute("SELECT COUNT(*) FROM events").fetchone()[0] - self.max_events
-        if over > 0:   # preserve pending terminal payloads even when the soft size cap is exceeded
-            db.execute("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE " + pending_guard +
-                       " ORDER BY (acked=1 OR EXISTS (SELECT 1 FROM reads r WHERE r.event_id=events.id)) "
-                       "DESC, id ASC LIMIT ?)", (over,))
-        db.execute("DELETE FROM reads WHERE event_id NOT IN (SELECT id FROM events)")
-        db.execute("DELETE FROM consumers WHERE last_seen < ?", (old,))   # a consumer back after a long gap starts fresh
+        db.execute(f"DELETE FROM events WHERE {partition} AND ts < ? AND {pending_guard}", (old,))  # noqa: S608
+        over = db.execute(f"SELECT COUNT(*) FROM events WHERE {partition}").fetchone()[0] - self.max_events  # noqa: S608
+        if over > 0:
+            order = ("id ASC" if typed else
+                     "(acked=1 OR EXISTS (SELECT 1 FROM reads r WHERE r.event_id=events.id)) DESC, id ASC")
+            db.execute(f"DELETE FROM events WHERE id IN (SELECT id FROM events WHERE {partition} "  # noqa: S608
+                       f"AND {pending_guard} ORDER BY {order} LIMIT ?)", (over,))
+        if not typed:
+            db.execute("DELETE FROM reads WHERE event_id NOT IN (SELECT id FROM events)")
+            db.execute("DELETE FROM consumers WHERE last_seen < ?", (old,))  # a consumer back after a long gap starts fresh
 
     def push_ledger(self, *, kind: str, summary: str, ref: str, profile: str | None = None,
                     severity: str = "warning") -> dict[str, Any] | None:
@@ -644,6 +656,60 @@ class Inbox:
             after = db.execute("SELECT COUNT(*) FROM event_outbox WHERE event_id=?", (event_id,)).fetchone()[0]
             return after - before
 
+    def append_typed_event(self, *, name: str, identity: str, observed_at: float, selectors: dict[str, dict],
+                           payload: dict, db: sqlite3.Connection | None = None) -> str:
+        """Append a trusted source transition and fan out in the same transaction.
+
+        Pass the existing writer transaction if the source is in this ledger.
+        The source supplies a stable identity within the event type, not a new ID per retry.
+        """
+        from . import mcp_events
+
+        if not selectors:
+            raise ValueError("An event needs at least one exact selector")
+        for kind, keys in selectors.items():
+            definition = mcp_events.validated_selector(kind, keys, (name,))
+            if not isinstance(payload, dict) or not definition.events[name].validate_payload(payload):
+                raise ValueError("Invalid typed event payload")
+        if db is not None and not db.in_transaction:
+            raise ValueError("An existing writer transaction is required")
+        stamp = datetime.fromtimestamp(observed_at, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        event_id = mcp_events.typed_identity(name, identity)
+        selectors_json = json.dumps(selectors, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if len(payload_json.encode("utf-8")) > mcp_events.MAX_PAYLOAD:
+            raise ValueError("Event payload too large")
+
+        def append(conn):
+            cur = conn.execute("""INSERT INTO events(ts,source,kind,summary,origin,dedupe_key,
+                                  event_identity,event_selectors,event_payload)
+                VALUES(?,'hermes',?,'','mcp_event',?,?,?,?) ON CONFLICT(dedupe_key)
+                WHERE dedupe_key IS NOT NULL DO NOTHING""",
+                               (stamp, name, "mcp:" + event_id, event_id, selectors_json, payload_json))
+            if cur.rowcount:
+                self._enqueue_typed_event(conn, cur.lastrowid, time.time())
+                self._rotate(conn, typed=True)
+
+        if db is None:
+            with self._session() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                append(conn)
+        else:
+            append(db)
+        return event_id
+
+    @staticmethod
+    def _enqueue_typed_event(db: sqlite3.Connection, event_id: int, now: float) -> None:
+        db.execute("""INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,next_attempt_at,
+                       created_at,updated_at,revocation_generation)
+            SELECT s.id,e.id,e.event_payload,?,?,?,s.revocation_generation
+            FROM events e JOIN json_each(e.event_selectors) k
+            JOIN subscriptions s ON s.selector_kind=k.key AND s.selector_keys=k.value
+            WHERE e.id=? AND e.origin='mcp_event' AND s.selector_kind<>'run'
+              AND s.expires_at>? AND s.unsubscribed_at IS NULL
+              AND EXISTS (SELECT 1 FROM json_each(s.event_types) t WHERE t.value=e.kind)""",
+                   (now, now, now, event_id, now))
+
     def push_hook(self, *, kind: str, summary: str, profile: str | None, session_key: str | None,
                   dedupe_key: str, action: str | None = None, rationale: str | None = None,
                   severity: str = "info") -> dict[str, Any] | None:
@@ -711,6 +777,10 @@ class Inbox:
                      f"approval:{approval_key}", approval_key, "waiting", surface))
             except sqlite3.IntegrityError:
                 return None
+            row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
+            if row is not None:                       # #131: a new waiting approval, inside this transaction
+                approval_events.emit_requested(self, db, row)
+                approval_events.pin_waiting(self, db, row)   # #131: keep it out of the sweep it triggers
             self._rotate(db)
             row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
         return self._row(row) if row else None
@@ -745,6 +815,8 @@ class Inbox:
                         clean_text(summary_for_state(state, decision, surface))[:MAX_SUMMARY], row["id"]))
             self._log_decision(db, approval_key, surface, decision, "applied", actor, note, run_id)
             row = db.execute("SELECT * FROM events WHERE id=?", (row["id"],)).fetchone()
+            if row is not None:                       # #131: one event per real transition, in this transaction
+                approval_events.emit_settled(self, db, row)
         return (self._row(row) if row else None), True
 
     def _log_decision(self, db: sqlite3.Connection, approval_key: str, surface: str | None, decision: str | None,
@@ -846,6 +918,9 @@ class Inbox:
                 self._log_decision(db, row["approval_key"], None, decision, "expired", "hermcp:watcher",
                                    note or f"run no longer waiting ({run_id})", run_id)
                 closed.append(row["approval_key"])
+                # #131: the run ended while this approval was still waiting.
+                approval_events.emit_run_closed(self, db, db.execute(
+                    "SELECT * FROM events WHERE id=?", (row["id"],)).fetchone(), state)
         return closed
 
     def open_approvals(self, profiles: list[str] | None = None) -> list[dict[str, Any]]:
@@ -871,31 +946,50 @@ class Inbox:
                        (run_id, profile, session_id, key_id, key_name, now, now + self.watch_ttl_s,
                         client or None, client_session or None))
 
-    def upsert_subscription(self, *, subscription_id: str, run_id: str, profile: str, owner_key_id: str,
-                            key_fingerprint: str, callback_url: str, signing_secret: str,
-                            expires_at: float, now: float | None = None) -> str:
-        """Create or refresh one run subscription; secret is stored only in this private ledger."""
+    def upsert_subscription(self, *, subscription_id: str, owner_key_id: str, key_fingerprint: str,
+                            callback_url: str, signing_secret: str, expires_at: float, now: float | None = None,
+                            run_id: str | None = None, profile: str | None = None,
+                            selector_kind: str = "run", selector_keys: dict | None = None,
+                            event_types: tuple[str, ...] = ("hermes.run.settled",)) -> str:
+        """Persist an exact subscription; the legacy run API keeps its watch and uniqueness checks."""
         now = time.time() if now is None else now
-        if not all(isinstance(v, str) and v for v in
-                   (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret)):
+        if selector_kind == "run":
+            selector_keys = {"profile": profile, "run_id": run_id}
+            if tuple(event_types) != ("hermes.run.settled",):
+                raise ToolError("invalid_subscription", "invalid run event filter")
+        elif run_id is not None or profile is not None or "hermes.run.settled" in event_types:
+            raise ToolError("invalid_subscription", "run fields are reserved")
+        if (not isinstance(selector_keys, dict) or not selector_keys or not event_types or
+                not all(isinstance(v, str) and v for v in
+                        (subscription_id, owner_key_id, key_fingerprint, callback_url, signing_secret,
+                         selector_kind, *selector_keys, *selector_keys.values(), *event_types))):
             raise ToolError("invalid_subscription", "subscription fields must be non-empty")
+        keys_json = json.dumps(selector_keys, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        types_json = json.dumps(sorted(set(event_types)), separators=(",", ":"))
         if len(callback_url) > 2048 or len(key_fingerprint) != 64 or not now < expires_at <= now + 30 * 86400:
             raise ToolError("invalid_subscription", "subscription expiry or field size is invalid")
         with self._session() as db:
             db.execute("BEGIN IMMEDIATE")
-            watch = db.execute("SELECT profile,key_id,done,expires_at FROM watches WHERE run_id=?", (run_id,)).fetchone()
-            if watch is None or watch["profile"] != profile or watch["key_id"] != owner_key_id or watch["expires_at"] <= now:
-                raise ToolError("subscription_denied", "run is not an owned watch with valid retention")
-            if watch["done"] and not db.execute("SELECT 1 FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
-                                                "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')",
-                                                (run_id,)).fetchone():
-                raise ToolError("subscription_denied", "terminal event is unavailable")
-            old = db.execute("SELECT id FROM subscriptions WHERE run_id=? AND owner_key_id=?", (run_id, owner_key_id)).fetchone()
-            if old and old["id"] != subscription_id:
-                raise ToolError("subscription_conflict", "owner already has a subscription for this run")
+            if selector_kind == "run":
+                watch = db.execute("SELECT profile,key_id,done,expires_at FROM watches WHERE run_id=?", (run_id,)).fetchone()
+                if watch is None or watch["profile"] != profile or watch["key_id"] != owner_key_id or watch["expires_at"] <= now:
+                    raise ToolError("subscription_denied", "run is not an owned watch with valid retention")
+                if watch["done"] and not db.execute("SELECT 1 FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
+                                                    "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')",
+                                                    (run_id,)).fetchone():
+                    raise ToolError("subscription_denied", "terminal event is unavailable")
+                old = db.execute("SELECT id FROM subscriptions WHERE run_id=? AND owner_key_id=?",
+                                 (run_id, owner_key_id)).fetchone()
+                if old and old["id"] != subscription_id:
+                    raise ToolError("subscription_conflict", "owner already has a subscription for this run")
+            old = db.execute("SELECT owner_key_id,selector_kind,selector_keys,event_types FROM subscriptions WHERE id=?",
+                             (subscription_id,)).fetchone()
+            if old and tuple(old) != (owner_key_id, selector_kind, keys_json, types_json):
+                raise ToolError("subscription_conflict", "subscription identity is already in use")
             db.execute("""INSERT INTO subscriptions
-                (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at,unsubscribed_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(run_id,owner_key_id) DO UPDATE SET
+                (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at,
+                 selector_kind,selector_keys,event_types)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 revocation_generation=subscriptions.revocation_generation + CASE
                     WHEN subscriptions.unsubscribed_at IS NULL AND
                         (subscriptions.key_fingerprint<>excluded.key_fingerprint OR subscriptions.expires_at<=excluded.updated_at)
@@ -904,8 +998,9 @@ class Inbox:
                 signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,updated_at=excluded.updated_at,
                 unsubscribed_at=NULL""",
                 (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret,
-                 expires_at, now, now))
-            self._enqueue_watch_terminal(db, run_id, now)
+                 expires_at, now, now, selector_kind, keys_json, types_json))
+            if run_id is not None:
+                self._enqueue_watch_terminal(db, run_id, now)
         return subscription_id
 
     def get_subscription(self, subscription_id: str, *, owner_key_id: str, now: float | None = None,
@@ -936,11 +1031,14 @@ class Inbox:
         token = secrets.token_hex(16)
         with self._session() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT o.*, s.owner_key_id, e.ts AS event_timestamp
+            row = db.execute("""SELECT o.*, s.owner_key_id, e.ts AS event_timestamp,
+                CASE WHEN e.origin='mcp_event' THEN e.kind ELSE 'hermes.run.settled' END AS event_type,
+                e.event_identity, e.event_selectors
                 FROM event_outbox o LEFT JOIN subscriptions s ON s.id=o.subscription_id
                 LEFT JOIN events e ON e.id=o.event_id
                 WHERE o.state='pending' AND o.next_attempt_at<=?
                   AND (o.lease_until IS NULL OR o.lease_until<=?)
+                  AND s.id IS NOT NULL
                 ORDER BY o.next_attempt_at,o.event_id,o.subscription_id LIMIT 1""", (now, now)).fetchone()
             if row is None:
                 return None
@@ -957,14 +1055,22 @@ class Inbox:
     @staticmethod
     def _eligible_delivery_subscription(db, claim: dict[str, Any], now: float,
                                         authorize: Callable[[dict[str, Any], float], bool]) -> dict[str, Any] | None:
-        row = db.execute("""SELECT s.* FROM subscriptions s JOIN watches w ON w.run_id=s.run_id
-            JOIN events e ON e.id=? AND e.run_id=s.run_id AND e.profile=s.profile AND e.origin='watcher'
+        row = db.execute("""SELECT s.* FROM subscriptions s
+            JOIN events e ON e.id=?
+            LEFT JOIN watches w ON w.run_id=s.run_id
             WHERE s.id=? AND s.owner_key_id=? AND s.revocation_generation=?
               AND s.unsubscribed_at IS NULL AND s.expires_at>?
-              AND w.profile=s.profile AND w.key_id=s.owner_key_id AND e.kind IN
-              ('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')""",
+              AND ((s.selector_kind='run' AND e.origin='watcher' AND e.run_id=s.run_id AND e.profile=s.profile
+                    AND w.profile=s.profile AND w.key_id=s.owner_key_id
+                    AND s.selector_keys=json_object('profile',e.profile,'run_id',e.run_id)
+                    AND s.event_types='["hermes.run.settled"]'
+                    AND e.kind IN ('run_finished','run_failed','run_cancelled','run_lost','run_interrupted'))
+                OR (s.selector_kind<>'run' AND e.origin='mcp_event' AND e.event_payload=?
+                    AND EXISTS (SELECT 1 FROM json_each(e.event_selectors) k
+                                WHERE k.key=s.selector_kind AND k.value=s.selector_keys)
+                    AND EXISTS (SELECT 1 FROM json_each(s.event_types) t WHERE t.value=e.kind)))""",
                          (claim["event_id"], claim["subscription_id"], claim["owner_key_id"],
-                          claim["revocation_generation"], now)).fetchone()
+                          claim["revocation_generation"], now, claim["payload"])).fetchone()
         sub = dict(row) if row is not None else None
         return sub if sub is not None and authorize(sub, now) else None
 
@@ -991,7 +1097,8 @@ class Inbox:
     @staticmethod
     def _same_delivery_generation(current: dict[str, Any], expected: dict[str, Any]) -> bool:
         """Metadata may refresh, but never let a cancelled/replaced authorization resume."""
-        fields = ("id", "run_id", "profile", "owner_key_id", "key_fingerprint", "revocation_generation")
+        fields = ("id", "run_id", "profile", "owner_key_id", "key_fingerprint", "revocation_generation",
+                  "selector_kind", "selector_keys", "event_types")
         return all(current[field] == expected[field] for field in fields)
 
     def finish_delivery(self, claim: dict[str, Any], *, now: float, outcome: str,
@@ -1121,6 +1228,8 @@ class Inbox:
         rows = db.execute("""SELECT s.id,s.revocation_generation FROM subscriptions AS s
             JOIN watches AS w ON w.run_id=s.run_id
             WHERE s.run_id=? AND s.profile=? AND s.expires_at>? AND s.unsubscribed_at IS NULL
+              AND s.selector_kind='run' AND s.selector_keys=json_object('profile',s.profile,'run_id',s.run_id)
+              AND s.event_types='["hermes.run.settled"]'
               AND w.profile=s.profile AND w.key_id=s.owner_key_id""",
                           (run_id, event["profile"], now)).fetchall()
         for r in rows:
@@ -1310,7 +1419,7 @@ class Inbox:
     def _scope_sql(profiles: list[str] | None) -> tuple[str, list[str]]:
         """Restrict events to plugin-written events (run watcher + approval hooks) of these profiles."""
         if profiles is None:
-            return "", []
+            return " AND origin IS NOT 'mcp_event'", []
         marks = ",".join("?" * len(profiles)) or "NULL"
         return f" AND origin IN ({','.join('?' * len(SYSTEM_ORIGINS))}) AND profile IN ({marks})", \
             [*SYSTEM_ORIGINS, *profiles]
