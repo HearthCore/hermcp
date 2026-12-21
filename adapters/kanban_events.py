@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
 import time
@@ -110,8 +111,11 @@ _KIND_STATUS: dict[str, str | None] = {
 _PAYLOAD_STATUS = ("status", "retry_status", "resume_status")
 # Kinds whose ``_KIND_STATUS`` entry is only a default: the payload's own status wins when present.
 # ``blocked`` is not one of them — its payload never names a status, and its ``triage`` routing is a
-# different kind (``block_loop_detected``) rather than a payload field.
-_PAYLOAD_OVERRIDES = frozenset({"unblocked", "review_reopened"})
+# different kind (``block_loop_detected``) rather than a payload field. ``changes_requested`` has no
+# default at all: ``request_changes`` moves the card to ``running`` or ``ready`` and names the new
+# status in the payload (``{"reason", "implementer", "reviewer", "status"}``), so the payload is the
+# only source of its landing and must be read even though ``_KIND_STATUS`` maps it to ``None``.
+_PAYLOAD_OVERRIDES = frozenset({"unblocked", "review_reopened", "changes_requested"})
 # The status a card holds before its first row exists. ``create_task`` writes the ``created`` row
 # inside the transaction that inserts the card, so no earlier row can name it; the card's own
 # ``created`` payload does (``kanban_db.py`` writes ``{"status": <landing>, …}``).
@@ -242,13 +246,31 @@ def _hermes_home() -> Path:
     return hermes_home()
 
 
+def _kanban_root() -> Path:
+    """The board root the kernel resolves: ``HERMES_KANBAN_HOME`` else the default Hermes root.
+
+    Boards are shared across profiles by design (``hermes_cli.kanban_db.kanban_home``), so this is
+    deliberately *not* the active profile's home: resolving through it would look for a board the
+    kernel never writes. An explicit ``HERMES_KANBAN_HOME`` pin wins, exactly as it does there.
+    """
+    override = os.environ.get("HERMES_KANBAN_HOME", "").strip()
+    if override:
+        return Path(override).expanduser()
+    try:
+        from hermes_cli.kanban_db import kanban_home
+
+        return kanban_home()
+    except Exception:  # noqa: BLE001 - not inside Hermes: fall back to the profile home
+        return _hermes_home()
+
+
 def board_db_path(board: str) -> Path | None:
-    """``<home>/kanban.db`` for ``default``, else ``<home>/kanban/boards/<board>/kanban.db``.
+    """``<root>/kanban.db`` for ``default``, else ``<root>/kanban/boards/<board>/kanban.db``.
 
     A named board only exists while its ``board.json`` marker is there (the same identity rule Hermes
     uses); an archived or deleted board therefore resolves to nothing.
     """
-    home = _hermes_home()
+    home = _kanban_root()
     if board == "default":
         p = home / "kanban.db"
         return p if p.is_file() else None
@@ -400,12 +422,14 @@ def author_profile(author: str | None, keystore=None, key=None) -> str | None:
     ``key`` is the delivery-time key record. The shared worker hands the delivery check only that
     record, never its store, so when the author names *this* key (by id or by name) the record's own
     scopes answer — no store read, and no dependence on which home the process happens to run in.
+    A key restricted to several profiles acts in the one it names when that is among them; otherwise
+    there is no single profile to report and the author stays unresolved.
     """
     named = _author_profile(author)
     if named is None:
         return None
     if key is not None and named in (getattr(key, "id", None), getattr(key, "name", None)):
-        return key.scopes.bound_profile()
+        return _acting_profile(key.scopes, named)
     if _known_profile(named):
         return named
     if keystore is None:
@@ -416,7 +440,26 @@ def author_profile(author: str | None, keystore=None, key=None) -> str | None:
         return None
     if record is None:
         return None
-    return record.scopes.bound_profile()
+    return _acting_profile(record.scopes, named)
+
+
+def _acting_profile(scopes, named: str) -> str | None:
+    """The profile a key acts in, for an author ``hermcp:<named>`` that resolved to this key.
+
+    One bound profile is the answer. A key restricted to several profiles acts in the profile whose
+    name the author carries (``hermcp:researcher`` on a ``developer,researcher`` key is the researcher
+    acting); when the author names the key itself (``hermcp:<key name>``, what the MCP write tools
+    stamp) there is no profile in the name, so the key's first allowed profile stands for the key.
+    An unrestricted key acts in whatever profile it names.
+    """
+    bound = scopes.bound_profile()
+    if bound is not None:
+        return bound
+    if scopes.profile_allowed(named):
+        return named
+    if scopes.restricted and scopes.profiles:
+        return scopes.profiles[0]
+    return None
 
 
 def _may_see_author(key, author: str | None, keystore=None) -> bool:
@@ -469,12 +512,13 @@ def authorize_delivery(inbox, key, keys: dict, event_name: str, payload: dict, n
     assignee, found = card_assignee(keys["board"], keys["card_id"])
     if not found or not _owns_card(key, assignee):
         return False
-    # ``author_id`` is optional payload data. The contract allows either dropping it for a key that
-    # may not see the author's profile or refusing the delivery; the shared worker has no hook for
-    # payload narrowing, so this slice refuses instead. The event stays in the ledger (source data)
-    # and the subscription keeps receiving events it is allowed to see in full. The key store is the
-    # one the delivery worker holds, so a key named author resolves even without a keystore on the key.
-    if "author_id" in payload and not _may_see_author(key, payload["author_id"], getattr(key, "keystore", None)):
+    # ``author_id`` is optional payload data. The shared worker signs the envelope from the ledger
+    # payload *before* this check runs and offers no payload-narrowing hook, so a key that may not see
+    # the author's profile is refused rather than handed the author. The event stays in the ledger
+    # (source data) and every key allowed to see that profile still receives it in full. The author
+    # may name another key (``hermcp:<key name>``), which only the process key store can resolve.
+    author_id = payload.get("author_id")
+    if author_id is not None and not _may_see_author(key, author_id, _process_keystore()):
         return False
     return True
 
@@ -692,9 +736,25 @@ def emit_comment(
         author = author or newest_author
     stamp = time.time() if observed_at is None else observed_at
     data = {"board": board, "card_id": card_id, "comment_id": str(comment_id), "timestamp": _utc(stamp)}
-    if author_profile(author, keystore) is not None:
+    if author_profile(author, keystore or _process_keystore()) is not None:
         data["author_id"] = author
     return _append(COMMENT_ADDED, f"{board}/{card_id}/comment/{event_id}", stamp, board, card_id, data, db, inbox)
+
+
+def _process_keystore():
+    """The key store of this process, or None when it cannot be opened.
+
+    The producer runs inside whichever process committed the card write, so the author of a comment
+    (``hermcp:<key name>``, what the MCP write tools stamp) is resolved against that process's own
+    key store. A store that cannot be read resolves nothing, which only costs the ``author_id``.
+    """
+    try:
+        from ..keys import KeyStore
+        from ..settings import load_settings
+
+        return KeyStore(load_settings().data / "keys.json")
+    except Exception:  # noqa: BLE001 - no store means no author resolution, never a failed write
+        return None
 
 
 def hermes_kanban_hook(
