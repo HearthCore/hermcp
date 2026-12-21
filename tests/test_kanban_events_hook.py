@@ -1,6 +1,8 @@
-"""The shared Kanban event call site: kernel hook -> slice producer, read-only and best effort.
+"""The shared Kanban ingestion adapter: board ``task_events`` -> slice producer, driven by the watcher.
 
-Synthetic values only; every test runs against a temporary HERMES_HOME with its own board database.
+Synthetic values only; every test runs against a temporary HERMES_HOME with its own board database and
+its own ledger. The producer is a recorder here, so these tests pin the adapter's own contract (which
+rows reach the producer, with what status facts, and that a failure never loses or duplicates a row).
 """
 
 import json
@@ -10,11 +12,7 @@ import time
 import pytest
 
 from hermcp import kanban_events_hook as hook
-from hermcp.adapters import mcp_events
-from hermcp.adapters.inbox_store import get_inbox
-from hermcp.settings import load_settings
-
-KE = pytest.importorskip("hermcp.adapters.kanban_events", reason="the Kanban slice is not on this branch")
+from hermcp.adapters.inbox_store import Inbox
 
 BOARD = "default"
 CARD = "t_abc12345"
@@ -39,91 +37,187 @@ def board(home):
     return db
 
 
-def kernel(db, kind, payload=None, status=None):
+@pytest.fixture()
+def box(tmp_path):
+    return Inbox(tmp_path / "inbox.db")
+
+
+class Recorder:
+    """Stands in for ``adapters.kanban_events.hermes_kanban_hook``."""
+
+    def __init__(self, fail_on=()):
+        self.calls = []
+        self.fail_on = set(fail_on)
+
+    def __call__(self, **kwargs):
+        if kwargs["event_id"] in self.fail_on:
+            raise RuntimeError("ledger unavailable")
+        self.calls.append(kwargs)
+
+
+def kernel(db, kind, payload=None, status=None, card=CARD):
     """Write one kernel event the way hermes_cli.kanban_db does, then move the card."""
     con = sqlite3.connect(db)
     cur = con.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
-                      (CARD, kind, json.dumps(payload) if payload is not None else None, int(time.time())))
+                      (card, kind, json.dumps(payload) if payload is not None else None, int(time.time())))
     if status is not None:
-        con.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, CARD))
+        con.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card))
     con.commit()
     con.close()
     return cur.lastrowid
 
 
-def ledger(home):
-    box = get_inbox(load_settings({"HERMES_HOME": str(home)}))
+def cursor(box, board=BOARD):
     with box._session() as db:
-        return [dict(row) for row in db.execute(
-            "SELECT kind, event_identity, event_payload FROM events WHERE origin='mcp_event' ORDER BY id")]
+        row = db.execute("SELECT last_row_id, attempts FROM kanban_ingest WHERE board=?", (board,)).fetchone()
+    return (row[0], row[1]) if row is not None else None
 
 
-def test_status_transition_is_emitted_once_per_kernel_row(board, home):
-    # The kernel's ``status`` row names only the landed status; the prior one comes from the card's
-    # own earlier history, so the card starts in ``todo`` and the row lands it in ``ready``.
-    kernel(board, "created", {"status": "todo"}, status="todo")
-    row = kernel(board, "status", {"status": "ready", "requested_status": "ready"}, status="ready")
-    hook.handle_task_updated(task_id=CARD, board=BOARD, assignee="developer", run_id=None,
-                             changed_fields=["status"])
-    rows = ledger(home)
-    assert [r["kind"] for r in rows] == [KE.STATUS_CHANGED]
-    assert json.loads(rows[0]["event_payload"])["from_status"] == "todo"
-    assert json.loads(rows[0]["event_payload"])["to_status"] == "ready"
-    # The same committed row observed again appends nothing: the kernel row id is the identity.
-    hook.handle_task_updated(task_id=CARD, board=BOARD, changed_fields=["status"])
-    assert len(ledger(home)) == 1
-    assert rows[0]["event_identity"] == mcp_events.typed_identity(KE.STATUS_CHANGED, f"{BOARD}/{CARD}/status/{row}")
+def test_every_kernel_row_reaches_the_producer_once(board, box):
+    first = kernel(board, "claimed", {"lock": "x", "run_id": 1}, status="running")
+    second = kernel(board, "completed", {"summary": "done"}, status="done")
+    rec = Recorder()
+    assert hook.ingest_board(box, BOARD, board, rec) == 2
+    assert [c["event_id"] for c in rec.calls] == [first, second]
+    # The cursor is persisted in the ledger: a second pass over the same board appends nothing.
+    assert hook.ingest_board(box, BOARD, board, rec) == 0
+    assert len(rec.calls) == 2
+    assert cursor(box) == (second, 0)
 
 
-def test_a_row_that_did_not_move_the_card_emits_nothing(board, home):
-    kernel(board, "status", {"status": "todo", "from_status": "todo"}, status="todo")
-    hook.handle_task_updated(task_id=CARD, board=BOARD, changed_fields=["status"])
-    assert ledger(home) == []
+def test_a_moved_row_reports_its_landing_and_where_it_came_from(board, box):
+    kernel(board, "created", None, status="triage")
+    kernel(board, "promoted", None, status="ready")  # kind names the landing
+    kernel(board, "status", {"status": "running", "requested_status": "running"}, status="running")
+    kernel(board, "completed", {"summary": "x"}, status="done")
+    rec = Recorder()
+    hook.ingest_board(box, BOARD, board, rec)
+    assert [(c["status"], c["previous_status"]) for c in rec.calls] == [
+        ("triage", None), ("ready", "triage"), ("running", "ready"), ("done", "running"),
+    ]
 
 
-def test_comment_row_emits_the_id_and_never_the_body(board, home):
-    # The kernel's ``commented`` row carries the author and the body length, never the comment id;
-    # the id comes from the ``task_comments`` row the same write inserted.
-    con = sqlite3.connect(board)
-    con.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
-                (CARD, "hermcp:developer", "SYNTHETIC body", int(time.time())))
-    con.commit()
-    comment_id = con.execute("SELECT id FROM task_comments").fetchone()[0]
-    con.close()
-    kernel(board, "commented", {"author": "hermcp:developer", "len": 14})
-    hook.handle_task_updated(task_id=CARD, board=BOARD, changed_fields=["comment"])
-    rows = ledger(home)
-    assert [r["kind"] for r in rows] == [KE.COMMENT_ADDED]
-    data = json.loads(rows[0]["event_payload"])
-    assert data["comment_id"] == str(comment_id)
-    assert "body" not in data and "text" not in data
-    assert "SYNTHETIC" not in json.dumps(data)
+def test_a_row_that_did_not_move_the_card_reports_no_transition(board, box):
+    """A claim/heartbeat row must not look like a move, even though the card row is already ahead."""
+    kernel(board, "created", None, status="triage")
+    kernel(board, "claimed", {"lock": "x", "run_id": 1}, status="running")
+    kernel(board, "heartbeat", None, status="running")
+    kernel(board, "completed", {"summary": "x"}, status="done")
+    rec = Recorder()
+    hook.ingest_board(box, BOARD, board, rec)
+    assert [(c["kind"], c["status"], c["previous_status"]) for c in rec.calls] == [
+        ("created", "triage", None),
+        ("claimed", "triage", "triage"),
+        ("heartbeat", "triage", "triage"),
+        ("completed", "done", "triage"),
+    ]
 
 
-def test_unknown_card_or_board_is_quiet(board, home):
-    hook.handle_task_updated(task_id="t_missing", board=BOARD, changed_fields=["status"])
-    hook.handle_task_updated(task_id=CARD, board="no-such-board", changed_fields=["status"])
-    hook.handle_task_updated(task_id=None, board=BOARD)
-    assert ledger(home) == []
-
-
-def test_switch_off_and_never_raises(board, home, monkeypatch):
+def test_a_prior_status_named_by_the_row_itself_is_used(board, box):
     kernel(board, "status", {"status": "ready", "from_status": "todo"}, status="ready")
+    kernel(board, "unblocked", {"status": "ready", "previous_status": "blocked"}, status="ready")
+    rec = Recorder()
+    hook.ingest_board(box, BOARD, board, rec)
+    assert [c["previous_status"] for c in rec.calls] == ["todo", "blocked"]
+
+
+def test_a_kernel_comment_resolves_its_comment_row(board, box):
+    """``add_comment`` writes ``{author, len}`` without the id; the comment row is read instead."""
+    con = sqlite3.connect(board)
+    cur = con.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+                      (CARD, "developer", "SYNTHETIC body", int(time.time())))
+    comment_id = cur.lastrowid
+    con.commit()
+    con.close()
+    kernel(board, "commented", {"author": "developer", "len": 14})
+    rec = Recorder()
+    hook.ingest_board(box, BOARD, board, rec)
+    assert len(rec.calls) == 1
+    assert rec.calls[0]["kind"] == "commented"
+    assert rec.calls[0]["payload"]["comment_id"] == comment_id
+    assert "SYNTHETIC" not in json.dumps(rec.calls[0]["payload"])
+
+
+def test_a_commented_row_without_a_comment_is_stepped_over(board, box):
+    kernel(board, "commented", {"author": "developer", "len": 3})
+    after = kernel(board, "blocked", {"reason": "x"}, status="blocked")
+    rec = Recorder()
+    hook.ingest_board(box, BOARD, board, rec)
+    assert [c["event_id"] for c in rec.calls] == [after]
+
+
+def test_a_failing_row_is_retried_and_never_blocks_the_next_one(board, box):
+    first = kernel(board, "status", {"status": "ready"}, status="ready")
+    second = kernel(board, "completed", {"summary": "x"}, status="done")
+    rec = Recorder(fail_on={first})
+    assert hook.ingest_board(box, BOARD, board, rec) == 0  # the failing row holds the cursor
+    assert rec.calls == []
+    assert cursor(box) == (0, 1)
+    rec.fail_on.clear()
+    assert hook.ingest_board(box, BOARD, board, rec) == 2  # retried, then the next row follows
+    assert [c["event_id"] for c in rec.calls] == [first, second]
+
+
+def test_a_row_that_keeps_failing_is_given_up_on_after_the_budget(board, box):
+    bad = kernel(board, "status", {"status": "ready"}, status="ready")
+    good = kernel(board, "completed", {"summary": "x"}, status="done")
+    rec = Recorder(fail_on={bad})
+    for _ in range(hook.MAX_ATTEMPTS):
+        hook.ingest_board(box, BOARD, board, rec)
+    assert [c["event_id"] for c in rec.calls] == [good]
+
+
+def test_a_missing_board_database_is_quiet(box, tmp_path):
+    rec = Recorder()
+    assert hook.ingest_board(box, BOARD, tmp_path / "nope.db", rec) == 0
+    assert rec.calls == []
+
+
+def test_switch_off_stops_the_ingestion(board, box, monkeypatch):
+    kernel(board, "status", {"status": "ready"}, status="ready")
     monkeypatch.setenv(hook.ENV_SWITCH, "0")
-    hook.handle_task_updated(task_id=CARD, board=BOARD, changed_fields=["status"])
-    assert ledger(home) == []
+    assert hook.ingest(box, Recorder()) == 0
     monkeypatch.delenv(hook.ENV_SWITCH)
-    # A producer that blows up must not escape into the card write.
-    monkeypatch.setattr(KE, "emit_status_change", lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")))
-    hook.handle_task_updated(task_id=CARD, board=BOARD, changed_fields=["status"])
 
 
-def test_register_hooks_attaches_the_observer():
-    seen = {}
+def test_ingest_walks_the_boards_the_kernel_resolves(board, box, home, monkeypatch):
+    """``ingest`` finds ``<kanban home>/kanban.db`` and named boards under ``kanban/boards``."""
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    named = home / "kanban" / "boards" / "ops"
+    named.mkdir(parents=True)
+    con = sqlite3.connect(named / "kanban.db")
+    con.executescript(_SCHEMA)
+    con.execute("INSERT INTO tasks VALUES (?, 'Card B', 'todo', 'developer')", ("t_ops00001",))
+    con.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'completed', NULL, ?)",
+                ("t_ops00001", int(time.time())))
+    con.commit()
+    con.close()
+    kernel(board, "status", {"status": "ready"}, status="ready")
+    rec = Recorder()
+    assert hook.ingest(box, rec) == 2
+    assert hook.ingest(box, rec) == 0
+    assert sorted(c["card_id"] for c in rec.calls) == [CARD, "t_ops00001"]
+    # Each board keeps its own cursor in the one ledger.
+    assert cursor(box, "default") is not None and cursor(box, "ops") is not None
 
-    class Ctx:
-        def register_hook(self, name, fn):
-            seen[name] = fn
 
-    assert hook.register_hooks(Ctx()) is True
-    assert seen == {"on_kanban_task_updated": hook.handle_task_updated}
+def test_ingest_is_quiet_without_the_slice(box, monkeypatch):
+    """On a branch without the slice's producer there is nothing to hand rows to."""
+    monkeypatch.setattr(hook, "_producer", lambda: None)
+    assert hook.ingest(box) == 0
+
+
+def test_the_existing_run_watcher_tick_drives_the_ingestion(board, home, monkeypatch):
+    """No loop of its own: the Run Watcher's tick is what runs the adapter."""
+    from hermcp.adapters.run_watcher import RunWatcher
+    from hermcp.settings import load_settings
+
+    kernel(board, "completed", {"summary": "x"}, status="done")
+    rec = Recorder()
+    monkeypatch.setattr(hook, "_producer", lambda: rec)
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    watcher = RunWatcher(load_settings({"HERMES_HOME": str(home)}), fetch=lambda *a, **k: (None, None))
+    watcher.tick()
+    assert [c["card_id"] for c in rec.calls] == [CARD]

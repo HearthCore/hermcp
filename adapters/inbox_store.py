@@ -306,6 +306,11 @@ class Inbox:
             PRIMARY KEY (consumer, event_id))""")
         db.execute("""CREATE TABLE IF NOT EXISTS consumers (
             consumer TEXT PRIMARY KEY, floor_id INTEGER NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL)""")
+        # Cursor of the Kanban ingestion adapter (kanban_events_hook), one row per board. It lives in
+        # this ledger because that is the one store hermcp already owns; the adapter is driven by the
+        # existing Run Watcher tick, so no second loop, thread or database is introduced.
+        db.execute("""CREATE TABLE IF NOT EXISTS kanban_ingest (
+            board TEXT PRIMARY KEY, last_row_id INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)""")
 
     @staticmethod
     def _backfill_failed_runs(db: sqlite3.Connection) -> None:

@@ -126,11 +126,15 @@ def key_for(tmp_path, profiles=("*",), name="subscriber"):
     return store, key
 
 
-def move(box, board, card_id, kind, payload, status, previous):
-    """The native ingestion boundary: one kernel row, then the producer hook for that row."""
+def move(box, board, card_id, kind, payload, status, previous=None):
+    """The native ingestion boundary: one kernel row, then the producer hook for that row.
+
+    ``previous`` is accepted for readability but not passed: the real call site never supplies a
+    prior status, so the hook must derive it from the card's own history.
+    """
     event_id = kernel(board, card_id, kind, payload, status=status)
     KE.hermes_kanban_hook(
-        board=BOARD, card_id=card_id, kind=kind, event_id=event_id, payload=payload, status=status, previous_status=previous, inbox=box
+        board=BOARD, card_id=card_id, kind=kind, event_id=event_id, payload=payload, inbox=box
     )
     return event_id
 

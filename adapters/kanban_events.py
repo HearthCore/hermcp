@@ -83,19 +83,22 @@ STATUSES = ("triage", "todo", "scheduled", "ready", "running", "blocked", "done"
 # Every entry is the status the kernel actually writes for that kind (hermes_cli/kanban_db.py), not
 # the status the kind sounds like: ``created`` lands in ``ready``/``todo``/``triage``/``blocked``
 # depending on parents and flags, and a claim lands in ``running`` while its payload only names the
-# lock and the run.
+# lock and the run. The kinds whose payload *sometimes* omits the landing get their real default
+# here, so a row that names nothing still lands somewhere: ``unblocked`` and ``review_reopened``
+# write ``None`` when they land in ``ready`` (kanban_db.py:3539-3545, :3580), and ``blocked`` names
+# no status at all (:3181) — it lands in ``blocked`` unless the loop breaker routed it to ``triage``.
 _KIND_STATUS: dict[str, str | None] = {
     "status": None,  # dashboard direct move: payload carries the landed status
     "promoted": "ready",  # dependency promotion
     "promoted_manual": "ready",
-    "unblocked": None,  # payload carries the landed status (``resume_status`` when it differs)
+    "unblocked": "ready",  # payload overrides with ``status``/``resume_status`` when it differs
     "reclaimed": None,  # payload carries the retry status
     "claimed": "running",  # claim_task: the payload names lock/expires/run_id, never a status
     "completed": "done",
     "review_requested": "review",
-    "review_reopened": None,  # payload carries the landed status (``ready`` when it is the default)
+    "review_reopened": "ready",  # payload overrides with ``status`` when it is not ``ready``
     "changes_requested": None,  # payload carries the landed status (``ready``/``running``)
-    "blocked": None,  # payload carries the landed status (``blocked``/``todo``/``triage``)
+    "blocked": "blocked",  # payload names reason/kind/recurrences/source_status, never a status
     "block_loop_detected": "triage",
     "dependency_wait": "todo",
     "scheduled": "scheduled",
@@ -103,6 +106,10 @@ _KIND_STATUS: dict[str, str | None] = {
     "created": "",  # lands in ready/todo/triage/blocked: the payload's ``status`` decides
 }
 _PAYLOAD_STATUS = ("status", "retry_status", "resume_status")
+# Kinds whose ``_KIND_STATUS`` entry is only a default: the payload's own status wins when present.
+# ``blocked`` is not one of them — its payload never names a status, and its ``triage`` routing is a
+# different kind (``block_loop_detected``) rather than a payload field.
+_PAYLOAD_OVERRIDES = frozenset({"unblocked", "review_reopened"})
 # The kernel's comment event kind, and the payload key that names the comment row.
 COMMENT_KIND = "commented"
 
@@ -284,10 +291,14 @@ def _previous_status(board: str, card_id: str, landed: str, event_id: int | str 
 
     The kernel's rows do not carry a uniform prior-status field: a dashboard drag writes
     ``{"status": <landed>, "requested_status": …}``, ``promoted``/``review_requested``/``completed``
-    carry no status at all, and only some rows name a ``from_status``/``previous_status``. The card
-    row already holds the landed status, so the prior status is read from the card's own history: the
-    landed status of the newest *earlier* row that recorded one. ``None`` when there is no such row,
-    so a first-ever move reports nothing rather than inventing a from-value.
+    carry no status at all, and the ``claimed`` row names only the lock and the run. So the prior
+    status is replayed from the card's own history: every earlier row is walked oldest→newest and
+    the last *landing* it records is kept, using the same :func:`_status_of` the producer uses for
+    the current row. The row's own ``from_status``/``previous_status``, when it has one, is the
+    authoritative answer for that row and wins over the replay.
+
+    ``None`` when there is no earlier landing, so a first-ever move reports nothing rather than
+    inventing a from-value.
     """
     db = board_db_path(board)
     if db is None:
@@ -297,27 +308,35 @@ def _previous_status(board: str, card_id: str, landed: str, event_id: int | str 
         try:
             if event_id is None:
                 rows = con.execute(
-                    "SELECT id, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 20",
+                    "SELECT id, kind, payload FROM task_events WHERE task_id = ? ORDER BY id",
                     (card_id,),
                 ).fetchall()
             else:
                 rows = con.execute(
-                    "SELECT id, payload FROM task_events WHERE task_id = ? AND id < ? ORDER BY id DESC LIMIT 20",
+                    "SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id < ? ORDER BY id",
                     (card_id, int(event_id)),
                 ).fetchall()
         finally:
             con.close()
     except (sqlite3.Error, TypeError, ValueError):
         return None
+    prior: str | None = None
     for row in rows:
         data = _payload(row["payload"])
-        if not isinstance(data, dict):
-            continue
-        for field in ("from_status", "previous_status", *_PAYLOAD_STATUS):
-            prior = data.get(field)
-            if isinstance(prior, str) and prior in STATUSES and prior != landed:
-                return prior
-    return None
+        # A row that names its own prior status answers for itself; it is also what the card held.
+        named = None
+        if isinstance(data, dict):
+            for field in ("from_status", "previous_status"):
+                value = data.get(field)
+                if isinstance(value, str) and value in STATUSES:
+                    named = value
+                    break
+        if named is not None:
+            prior = named
+        landing = _status_of(row["kind"], data, board, card_id)
+        if landing is not None:
+            prior = landing
+    return prior if prior != landed else None
 
 
 def previous_status(board: str, card_id: str, landed: str, event_id: int | str | None = None) -> str | None:
@@ -501,20 +520,22 @@ def _install_selector_kinds() -> None:
 def _status_of(kind: str, payload: dict | None, board: str | None = None, card_id: str | None = None) -> str | None:
     """The status one kernel row lands the card in, or None when it lands in no status.
 
-    The kind's own landing wins (a claim always lands in ``running``), then the payload's status
-    field. A kind whose landing the payload does not name (``created``) falls back to the card's own
-    row, which already holds the status the write committed.
+    The kind's own landing wins (a claim always lands in ``running``), except for the kinds whose
+    payload may name a different landing than their default (``unblocked`` resumes into ``review``
+    when that is where the card left off). A kind whose landing the payload does not name
+    (``created``) falls back to the card's own row, which already holds the status the write
+    committed.
     """
     if kind not in _KIND_STATUS:
         return None
     landed = _KIND_STATUS[kind]
-    if landed:
-        return landed
-    if isinstance(payload, dict):
+    if isinstance(payload, dict) and (landed is None or kind in _PAYLOAD_OVERRIDES):
         for field in _PAYLOAD_STATUS:
             value = payload.get(field)
             if isinstance(value, str) and value in STATUSES:
                 return value
+    if landed:
+        return landed
     if landed == "" and board and card_id:
         return card_status(board, card_id)
     return None
