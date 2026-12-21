@@ -1,28 +1,34 @@
-"""Kanban event call site: the shared seam between Hermes' Kanban kernel and a slice producer.
+"""Kanban event ingestion: the shared seam between Hermes' Kanban kernel and a slice producer.
 
-The kernel already fires ``on_kanban_task_updated`` after every non-lifecycle task mutation commits
-(``hermes_cli/kanban_db.py:notify_task_updated``), in whichever process committed the write — the
-gateway, the dashboard, or a worker's ``hermes kanban`` CLI call. That hook is Hermes' native Kanban
-ingestion boundary; there is no in-repo call site to add, and the kernel is not ours to edit.
+Hermes' kernel offers **no complete observer** for card status transitions and comments. Measured on
+``hermes_cli/kanban_db.py`` and ``plugins/kanban/dashboard/plugin_api.py``:
 
-This module is the shared half of the slice's wiring: it registers ONE observer for that hook and
-hands each committed mutation to the slice's own producer (``adapters.kanban_events``). The slice
-owns the producer, its selector registration, its authorization and its tests; the integration owner
-owns this call site, so a slice never has to edit shared code for its wiring.
+* ``on_kanban_task_updated`` fires only from ``assign_task``, ``edit_task`` and the dashboard's
+  title/body PATCH. No status mutator calls it and ``add_comment`` calls nothing, so claim, complete,
+  block, review, comment and create never reach it.
+* ``kanban_task_claimed`` / ``kanban_task_completed`` / ``kanban_task_blocked`` cover three
+  transitions only, and they fire in different processes (dispatcher vs. worker), so no single
+  process observes them all. ``request_review``, ``unblock_task``, ``reopen_review_task``, promotion,
+  ``schedule_task``, ``archive_task``, reclaim, the failure trip and dashboard drags have no
+  observer at all.
+* The board's own ``task_events`` rows are the only complete, atomic record: every transition and
+  every comment writes exactly one row inside the mutator's transaction.
 
-What the hook carries, and what it does not:
+So this module is a **bounded, cursor-based ingestion adapter**: it reads the new ``task_events``
+rows of every board the kernel resolves and hands each one to the slice's producer
+(``adapters.kanban_events.hermes_kanban_hook``). It owns no scheduler, thread, database or store:
 
-* ``task_id``, ``board``, ``assignee``, ``run_id``, ``changed_fields`` — field NAMES only, never values.
-* No status value, no previous status, no ``task_events`` row id, no comment id.
+* it is invoked from the **existing** Run Watcher tick (``RunWatcher.tick``), i.e. inside the one
+  observation loop hermcp already runs, and does nothing when that loop is not running;
+* its cursor lives in the **existing** ledger database (one ``kanban_ingest`` row per board), so a
+  restart resumes where it stopped and no file or second DB is introduced;
+* every read is read-only, bounded (``BATCH`` rows per board per tick) and never touches the kernel
+  or its write lock, so a ledger problem can never fail a card write.
 
-So the call site reads the two facts the kernel does not hand over from the board's own database,
-read-only and bounded: the card's current status and the newest ``task_events`` row. A status event is
-emitted only when the card's status differs from the newest row's recorded ``from_status`` (the
-producer's own duplicate guard is the ``task_events`` id), and a comment event only for a ``commented``
-row. Nothing here writes to the board.
-
-Best effort by construction: Hermes swallows observer exceptions, and this module swallows its own as
-well, so a ledger problem can never fail a card write. Disable with ``HERMCP_KANBAN_EVENTS=0``.
+Delivery is at-least-once: the cursor advances only after the producer returned for a row, and the
+producer's identity is the kernel row id, so a row seen twice appends nothing twice. A row that keeps
+failing is retried a bounded number of times and then stepped over so it cannot stall the card's
+later transitions. ``HERMCP_KANBAN_EVENTS=0`` disables the ingestion.
 """
 from __future__ import annotations
 
@@ -31,62 +37,47 @@ import logging
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 log = logging.getLogger("hermcp.kanban_events")
 
 ENV_SWITCH = "HERMCP_KANBAN_EVENTS"
 # The kernel's comment event kind; its payload names the comment row.
 COMMENT_KIND = "commented"
+# One tick reads at most this many rows per board database; the rest wait for the next tick.
+BATCH = 200
+# A row that keeps failing is retried this many times before the cursor steps over it.
+MAX_ATTEMPTS = 5
+# The status a kernel row lands the card in, when the row itself does not name it.
+_KIND_STATUS: dict[str, str] = {
+    "promoted": "ready",
+    "promoted_manual": "ready",
+    "completed": "done",
+    "review_requested": "review",
+    "review_reopened": "ready",
+    "changes_requested": "ready",
+    "blocked": "blocked",
+    "scheduled": "scheduled",
+    "archived": "archived",
+    "created": "triage",
+}
+# Payload fields that name the status a row lands in, in priority order.
+_PAYLOAD_STATUS = ("status", "retry_status", "resume_status", "to_status")
+# Payload fields that name the status the card had before the row.
+_PAYLOAD_PRIOR = ("from_status", "previous_status")
+# Ledger table for the per-board cursor: one row per board, nothing else.
+CURSOR_TABLE = "kanban_ingest"
 
 
-def enabled(settings=None) -> bool:
-    """Off only on an explicit ``0``/``false``; a missing value keeps the observer active."""
+def enabled() -> bool:
+    """Off only on an explicit ``0``/``false``; a missing value keeps the ingestion active."""
     value = os.environ.get(ENV_SWITCH)
     if value is None:
         return True
     return value.strip().lower() not in ("0", "false", "no", "off")
 
 
-def _board_db(board: str) -> Path | None:
-    """The board's own ``kanban.db``, resolved the way the slice's producer resolves it."""
-    try:
-        from .adapters import kanban_events
-
-        return kanban_events.board_db_path(board)
-    except Exception:  # noqa: BLE001 - an unavailable slice or home is not an error here
-        return None
-
-
-def _newest_row(db: Path, task_id: str) -> dict[str, Any] | None:
-    """The newest ``task_events`` row of one card, read-only and bounded."""
-    try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
-        try:
-            con.row_factory = sqlite3.Row
-            row = con.execute(
-                "SELECT id, kind, payload FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 1",
-                (task_id,),
-            ).fetchone()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return None
-    return dict(row) if row is not None else None
-
-
-def _card_status(db: Path, task_id: str) -> str | None:
-    try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
-        try:
-            row = con.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return None
-    return row[0] if row is not None else None
-
-
+# -- kernel rows -----------------------------------------------------------------------------------
 def _payload(raw: Any) -> dict[str, Any] | None:
     if isinstance(raw, dict):
         return raw
@@ -97,56 +88,221 @@ def _payload(raw: Any) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def handle_task_updated(**payload: Any) -> None:
-    """Observer for ``on_kanban_task_updated``: hand the committed mutation to the slice producer.
+def _first_str(data: dict[str, Any], fields) -> str | None:
+    for field in fields:
+        value = data.get(field)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
-    Never raises: a plugin observer must not disturb a card write.
+
+def _landed_status(row: sqlite3.Row) -> str | None:
+    """The status kernel row ``row`` landed the card in, or None when the row did not move it.
+
+    A row that names its own landing (``status``/``retry_status``/``resume_status``) or whose kind
+    implies one (``completed`` -> ``done``, ``promoted`` -> ``ready``, …) is authoritative. A row
+    that names nothing (``claimed``, ``heartbeat``, ``commented``, …) did not move the card: it
+    reports no landing, never the card's current column, which may be several transitions ahead.
+    """
+    data = _payload(row["payload"]) or {}
+    return _KIND_STATUS.get(row["kind"]) or _first_str(data, _PAYLOAD_STATUS)
+
+
+def _prior_before(con: sqlite3.Connection, row: sqlite3.Row) -> str | None:
+    """The status the card held immediately before row ``row``, from the card's own history.
+
+    The newest earlier row that moved the card is authoritative; a row that did not move it (claim,
+    heartbeat, comment) is transparent — its own ``from_status``/``previous_status`` when it names
+    one, else the answer for the row before it.
     """
     try:
-        if not enabled():
-            return
-        task_id, board = payload.get("task_id"), payload.get("board")
-        if not isinstance(task_id, str) or not task_id or not isinstance(board, str) or not board:
-            return
-        from .adapters import kanban_events
-
-        db = _board_db(board)
-        if db is None:
-            return
-        row = _newest_row(db, task_id)
-        if row is None:
-            return
-        data = _payload(row.get("payload"))
-        kind = row.get("kind")
-        if kind == COMMENT_KIND:
-            comment_id = (data or {}).get("comment_id")
-            if comment_id is None:
-                return
-            kanban_events.emit_comment(
-                board=board, card_id=task_id, comment_id=comment_id, event_id=row["id"],
-                author=(data or {}).get("author"),
-            )
-            return
-        landed = _card_status(db, task_id)
-        if landed is None:
-            return
-        # The newest row records the status the card had before it landed; a row that did not move
-        # the card carries no transition and is not emitted.
-        prior = (data or {}).get("from_status")
-        if not isinstance(prior, str) or prior == landed:
-            return
-        kanban_events.emit_status_change(
-            board=board, card_id=task_id, from_status=prior, to_status=landed, event_id=row["id"],
-        )
-    except Exception:  # noqa: BLE001 - a plugin observer must never disturb a card write
-        log.debug("hermcp kanban events: task-updated observer failed", exc_info=True)
+        earlier = con.execute(
+            "SELECT id, task_id, kind, payload FROM task_events WHERE task_id=? AND id<? ORDER BY id DESC LIMIT 1",
+            (row["task_id"], row["id"]),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if earlier is None:
+        return None
+    moved = _landed_status(earlier)
+    if moved is not None:
+        return moved
+    data = _payload(earlier["payload"]) or {}
+    named = _first_str(data, _PAYLOAD_PRIOR)
+    return named if named is not None else _prior_before(con, earlier)
 
 
-def register_hooks(ctx) -> bool:
-    """Attach the observer to the plugin context. Returns True when registered."""
+def _row_status(con: sqlite3.Connection, row: sqlite3.Row) -> tuple[str | None, str | None]:
+    """``(status, previous_status)`` for one kernel row.
+
+    A row that moved the card reports the landing and the status it came from — the row's own
+    ``from_status``/``previous_status`` when it names one, else the card's history. A row that did not
+    move it reports the status the card already had on both sides, so the producer's own
+    "no transition" guard stays authoritative instead of this adapter guessing a move.
+    """
+    landed = _landed_status(row)
+    data = _payload(row["payload"]) or {}
+    named = _first_str(data, _PAYLOAD_PRIOR)
+    prior = named if named is not None else _prior_before(con, row)
+    if landed is None:
+        return prior, prior
+    return landed, prior
+
+
+def _comment_id(con: sqlite3.Connection, row: sqlite3.Row, data: dict[str, Any]) -> int | str | None:
+    """The comment row a ``commented`` event names.
+
+    The kernel's own ``add_comment`` writes ``{"author", "len"}`` without the comment id, so the
+    comment is resolved from the board's ``task_comments`` table: the newest comment of that card
+    written at or before the event's timestamp. The event row id stays the ledger identity.
+    """
+    named = data.get("comment_id")
+    if named is not None:
+        return named
+    found = con.execute(
+        "SELECT id FROM task_comments WHERE task_id=? AND created_at<=? ORDER BY id DESC LIMIT 1",
+        (row["task_id"], int(row["created_at"])),
+    ).fetchone()
+    return int(found[0]) if found is not None else None
+
+
+# -- boards ----------------------------------------------------------------------------------------
+def _kanban_root() -> Path | None:
+    """The board root the kernel resolves: ``HERMES_KANBAN_HOME`` else the default Hermes root.
+
+    ``hermes_cli.kanban_db.kanban_home`` deliberately resolves to the *default* root (boards are
+    shared across profiles by design); an explicit ``HERMES_KANBAN_HOME`` pin wins over it.
+    """
+    override = os.environ.get("HERMES_KANBAN_HOME", "").strip()
+    if override:
+        return Path(override).expanduser()
     try:
-        ctx.register_hook("on_kanban_task_updated", handle_task_updated)
-        return True
-    except Exception:  # noqa: BLE001 - a plugin must never break the agent
-        log.exception("hermcp: kanban event hook not registered")
+        from hermes_cli.kanban_db import kanban_home
+
+        return kanban_home()
+    except Exception:  # noqa: BLE001 - not inside Hermes: nothing to ingest
+        return None
+
+
+def _readable_board(db: Path) -> bool:
+    """Whether ``db`` is an initialized board database (never create or migrate one here)."""
+    try:
+        if not db.is_file():
+            return False
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            con.execute("SELECT 1 FROM task_events LIMIT 1").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
         return False
+    return True
+
+
+def board_dbs() -> list[tuple[str, Path]]:
+    """Every board database the kernel would resolve, as ``(board_slug, path)``.
+
+    ``default`` lives at ``<kanban home>/kanban.db``; named boards under
+    ``<kanban home>/kanban/boards/<slug>/kanban.db``. A board with a missing or unreadable database
+    is skipped, never created.
+    """
+    pinned = os.environ.get("HERMES_KANBAN_DB", "").strip()
+    if pinned:
+        db = Path(pinned).expanduser()
+        return [("default", db)] if _readable_board(db) else []
+    root = _kanban_root()
+    if root is None:
+        return []
+    candidates: list[tuple[str, Path]] = [("default", root / "kanban.db")]
+    boards = root / "kanban" / "boards"
+    try:
+        if boards.is_dir():
+            for entry in sorted(boards.iterdir()):
+                if entry.is_dir() and not entry.name.startswith("_"):
+                    candidates.append((entry.name, entry / "kanban.db"))
+    except OSError:
+        pass
+    return [(board, db) for board, db in candidates if _readable_board(db)]
+
+
+# -- the ingestion ---------------------------------------------------------------------------------
+def _producer() -> Callable[..., None] | None:
+    """The slice's producer, or None when the slice is not on this branch (nothing to hand over)."""
+    try:
+        from .adapters import kanban_events
+    except Exception:  # noqa: BLE001 - the slice is not on this branch
+        return None
+    return kanban_events.hermes_kanban_hook
+
+
+def _read_cursor(box, board: str) -> tuple[int, int]:
+    with box._session() as db:
+        row = db.execute(f"SELECT last_row_id, attempts FROM {CURSOR_TABLE} WHERE board=?", (board,)).fetchone()
+    return (int(row[0]), int(row[1])) if row is not None else (0, 0)
+
+
+def _write_cursor(box, board: str, last_row_id: int, attempts: int) -> None:
+    with box._session() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(f"INSERT INTO {CURSOR_TABLE}(board, last_row_id, attempts) VALUES(?,?,?) "
+                   f"ON CONFLICT(board) DO UPDATE SET last_row_id=excluded.last_row_id, attempts=excluded.attempts",
+                   (board, int(last_row_id), int(attempts)))
+
+
+def ingest_board(box, board: str, db_path: Path, producer: Callable[..., None]) -> int:
+    """Hand every new kernel row of one board to ``producer``; returns how many rows were processed."""
+    last, attempts = _read_cursor(box, board)
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+    except sqlite3.Error:
+        return 0
+    processed = 0
+    try:
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "SELECT id, task_id, kind, payload, created_at FROM task_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+            (last, BATCH),
+        ).fetchall()
+        for row in rows:
+            status, previous = _row_status(con, row)
+            data = _payload(row["payload"]) or {}
+            if row["kind"] == COMMENT_KIND:
+                comment_id = _comment_id(con, row, data)
+                if comment_id is None:
+                    # Not a card comment (nothing was written): step over it.
+                    last, attempts = row["id"], 0
+                    continue
+                data = {**data, "comment_id": comment_id}
+            try:
+                producer(board=board, card_id=row["task_id"], kind=row["kind"], event_id=row["id"],
+                          payload=data, status=status, previous_status=previous)
+            except Exception:  # noqa: BLE001 - a ledger problem must never stop the ingestion
+                attempts += 1
+                log.warning("hermcp kanban events: row %s of board %s not emitted (attempt %s)",
+                            row["id"], board, attempts)
+                if attempts < MAX_ATTEMPTS:
+                    _write_cursor(box, board, last, attempts)
+                    return processed
+                # Give up on this row rather than stalling the card's later transitions.
+            last, attempts = row["id"], 0
+            processed += 1
+        _write_cursor(box, board, last, attempts)
+        return processed
+    except sqlite3.Error:
+        log.debug("hermcp kanban events: board %s unreadable", board, exc_info=True)
+        return processed
+    finally:
+        con.close()
+
+
+def ingest(box, producer: Callable[..., None] | None = None) -> int:
+    """One bounded pass over every board; called from the existing Run Watcher tick."""
+    if not enabled():
+        return 0
+    producer = producer or _producer()
+    if producer is None:
+        return 0
+    total = 0
+    for board, db_path in board_dbs():
+        total += ingest_board(box, board, db_path, producer)
+    return total

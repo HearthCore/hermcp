@@ -73,6 +73,15 @@ class RunWatcher:
         # it never needs the gateway. Behind the backoff gate an overdue watch would keep `done=0` and be
         # listed as an open run for up to MAX_BACKOFF (60 s) instead of one watcher interval.
         box.settle_watches(now)
+        # Kanban card events: the same tick drives the bounded task_events ingestion adapter (it owns
+        # no loop of its own). Local, read-only on the board, cursor in this ledger; never gated on the
+        # gateway, because a card transition is local news.
+        try:
+            from .. import kanban_events_hook
+
+            kanban_events_hook.ingest(box)
+        except Exception:  # noqa: BLE001 - the watcher must never die on a ledger/board problem
+            log.debug("kanban event ingestion failed", exc_info=True)
         if now < self._gw_next:
             return 0
         emitted = 0
