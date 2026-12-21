@@ -47,6 +47,8 @@ class EventsService:
         now = self.clock()
         if record.id != principal.id or record.disabled or record.expired(now):
             return None
+        if principal.key_fingerprint and not hmac.compare_digest(principal.key_fingerprint, owner_fingerprint(record.hash)):
+            return None
         if (record.scopes.to_dict() != principal.scopes.to_dict()
                 or "inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets
                 or any(name in record.scopes.deny_tools for name in ("inbox_poll", "events/list", "events/subscribe"))):
@@ -64,6 +66,8 @@ class EventsService:
             raise PermissionError("events scope required")
         if not isinstance(params, dict):
             raise ValueError("invalid event parameters")
+        if params.get("cursor") is not None:
+            raise ValueError("event replay cursor is not supported")
         name, args = params.get("name"), params.get("arguments")
         delivery = params.get("delivery")
         if name != mcp_events.RUN_SETTLED or not isinstance(args, dict) or set(args) != {"run_id", "profile"}:
@@ -93,6 +97,8 @@ class EventsService:
         else:
             expires_at = now + min(ttl, int(self.max_ttl * 1000)) / 1000
         expires_at = min(expires_at, now + self.max_ttl, watch["expires_at"])
+        if record.expires is not None:
+            expires_at = min(expires_at, record.expires)
         generation = owner_fingerprint(record.hash)
         secret_fingerprint = hashlib.sha256(mcp_events.decode_secret(secret)).hexdigest()
         cache_key = (record.id, canonical, generation, secret_fingerprint)

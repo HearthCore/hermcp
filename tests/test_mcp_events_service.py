@@ -149,3 +149,22 @@ def test_create_app_opt_in_and_synthetic_http_delivery(home):
     assert enabled.delivery_worker.tick()
     assert len(sent) == 2 and sent[-1][1]["data"]["status"] == "completed"
     assert not enabled.delivery_worker.tick()
+
+def test_authenticated_key_generation_cannot_change_before_subscribe(tmp_path):
+    from hermcp.adapters.subscriptions import owner_fingerprint
+
+    _box, keys, rec, _token, calls, service, _principal = _setup(tmp_path)
+    principal = Principal(rec.id, rec.name, rec.scopes, key_fingerprint=owner_fingerprint(rec.hash))
+    with keys._write_lock():
+        keys._keys[rec.id].hash = "f" * 64
+        keys._save()
+    with pytest.raises(PermissionError):
+        service.subscribe(principal, _params())
+    assert not calls
+
+
+def test_replay_cursor_rejected(tmp_path):
+    _box, _keys, _rec, _token, calls, service, principal = _setup(tmp_path)
+    with pytest.raises(ValueError):
+        service.subscribe(principal, _params(cursor="unsupported"))
+    assert not calls

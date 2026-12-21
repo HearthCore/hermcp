@@ -34,6 +34,7 @@ from .ratelimit import RateLimited, RateLimiter
 from .scopes import Scopes
 from .settings import Settings
 from .adapters.mcp_events_service import CallbackVerificationError
+from .adapters.subscriptions import owner_fingerprint
 
 # The guidance string an MCP client receives on `initialize`. Single source of truth: the
 # server sends it and docs/tools.html renders it, so what you review is what models read.
@@ -230,7 +231,7 @@ class HermcpApp:
             return None
         token = token.strip()
         rec = self.keystore.authenticate(token)
-        principal = Principal(rec.id, rec.name, rec.scopes) if rec is not None else (
+        principal = Principal(rec.id, rec.name, rec.scopes, key_fingerprint=owner_fingerprint(rec.hash)) if rec is not None else (
             self.extra_auth(token) if self.extra_auth else None)
         if principal is not None:
             principal.client = derive_client(req.headers)

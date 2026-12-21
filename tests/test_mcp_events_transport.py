@@ -66,7 +66,7 @@ def test_connects_numeric_and_tls_original_hostname(monkeypatch):
     assert seen == {"connect": ("8.8.8.8", 443), "sni": "example.com"}
 
 
-@pytest.mark.parametrize("ip", ["0.0.0.0", "224.0.0.1", "255.255.255.255", "::", "ff02::1", "2001:db8::1"])
+@pytest.mark.parametrize("ip", ["0.0.0.0", "224.0.0.1", "255.255.255.255", "::", "ff02::1", "2001:db8::1", "64:ff9b::a00:1", "2002:a00:1::1", "2001:0::1", "192.0.0.9"])
 def test_rejects_reserved_multicast_unspecified(monkeypatch, ip):
     family = socket.AF_INET6 if ":" in ip else socket.AF_INET
     sockaddr = (ip, 443, 0, 0) if family == socket.AF_INET6 else (ip, 443)
@@ -82,6 +82,7 @@ def _fake_transport(monkeypatch, response):
         closed = False
         def settimeout(self, value): pass
         def connect(self, address): pass
+        def shutdown(self, _how): self.aborted = True
         def close(self): self.closed = True
     tls = Sock()
     monkeypatch.setattr(socket, "socket", lambda *a: Sock())
@@ -130,3 +131,31 @@ def test_port_zero_and_control_character_rejected():
     for url in ("https://example.com:0/", "https://example.com/a\r\nHost:x"):
         with pytest.raises(transport.TransportError):
             transport.canonicalize_url(url)
+
+def test_absolute_deadline_interrupts_slow_response(monkeypatch):
+    class Response:
+        status = 200
+        closed = False
+        def read(self, size): return b""
+        def close(self): self.closed = True
+
+    response = Response()
+    tls = _fake_transport(monkeypatch, response)
+    timers = []
+
+    class Timer:
+        daemon = False
+        cancelled = False
+        def __init__(self, _delay, fn):
+            self.fn = fn
+            timers.append(self)
+        def start(self):
+            self.fn()
+        def cancel(self):
+            self.cancelled = True
+
+    monkeypatch.setattr(transport.threading, "Timer", Timer)
+    with pytest.raises(transport.TransportError, match="timed out"):
+        transport.post("https://example.com", b"{}", {}, timeout=1)
+    assert tls.aborted and tls.closed and response.closed
+    assert len(timers) == 1 and timers[0].cancelled

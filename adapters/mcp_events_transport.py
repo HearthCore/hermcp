@@ -8,6 +8,7 @@ import ipaddress
 import socket
 import ssl
 import time
+import threading
 from urllib.parse import urlsplit, urlunsplit
 
 MAX_RESPONSE = 64 * 1024
@@ -55,7 +56,15 @@ def _resolve(host: str, port: int):
     try:
         for family, socktype, proto, _canon, sockaddr in answers:
             address = ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0])
-            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            if isinstance(address, ipaddress.IPv6Address):
+                # Translation/tunnel prefixes can encode a different destination
+                # (including a private v4 address), and are not ordinary public v6.
+                if (address.ipv4_mapped or address.sixtofour or address.teredo or
+                        address not in ipaddress.ip_network("2000::/3") or
+                        address in ipaddress.ip_network("2001::/23")):
+                    raise ValueError
+            elif (address in ipaddress.ip_network("192.0.0.0/24") or
+                  address in ipaddress.ip_network("192.88.99.0/24")):
                 raise ValueError
             # Keep the deny policy explicit rather than relying only on the
             # Python version's evolving is_global classifications.
@@ -92,7 +101,11 @@ def post(url: str, body: bytes, headers: dict[str, str], *, timeout: float = DEF
     context = ssl.create_default_context()
     error = "Callback request failed"
     for family, socktype, proto, sockaddr in endpoints:
-        raw = wrapped = conn = response = None
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0:
+            raise TransportError("Callback request timed out")
+        raw = wrapped = conn = response = timer = None
+        expired = threading.Event()
         try:
             raw = socket.socket(family, socktype, proto)
             raw.settimeout(max(0.01, deadline - time.monotonic()))
@@ -101,6 +114,19 @@ def post(url: str, body: bytes, headers: dict[str, str], *, timeout: float = DEF
             wrapped.settimeout(max(0.01, deadline - time.monotonic()))
             conn = http.client.HTTPConnection(host, port, timeout=max(0.01, deadline - time.monotonic()))
             conn.sock = wrapped
+            # A socket timeout alone bounds idle reads, not a slow-drip HTTP
+            # response. Interrupt the actual TLS socket at the absolute deadline.
+            def abort(sock=wrapped, flag=expired):
+                flag.set()
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                raise TransportError("Callback request timed out")
+            timer = threading.Timer(remaining_time, abort)
+            timer.daemon = True
+            timer.start()
             wrapped = None
             authority = f"{host}:{port}" if port != 443 else host
             conn.putrequest("POST", target, skip_host=True, skip_accept_encoding=True)
@@ -113,6 +139,8 @@ def post(url: str, body: bytes, headers: dict[str, str], *, timeout: float = DEF
             conn.putheader("Content-Length", str(len(body)))
             conn.endheaders(body)
             response = conn.getresponse()
+            if expired.is_set() or time.monotonic() >= deadline:
+                raise TransportError("Callback request timed out")
             if 300 <= response.status < 400:
                 raise TransportError("Callback redirect rejected")
             chunks = []
@@ -122,6 +150,8 @@ def post(url: str, body: bytes, headers: dict[str, str], *, timeout: float = DEF
                 if remaining <= 0:
                     raise TransportError("Callback response too large")
                 chunk = response.read(min(8192, remaining))
+                if expired.is_set() or time.monotonic() >= deadline:
+                    raise TransportError("Callback request timed out")
                 if not chunk:
                     break
                 chunks.append(chunk)
@@ -134,8 +164,12 @@ def post(url: str, body: bytes, headers: dict[str, str], *, timeout: float = DEF
         except TransportError:
             raise
         except (OSError, ssl.SSLError, http.client.HTTPException):
+            if expired.is_set() or time.monotonic() >= deadline:
+                raise TransportError("Callback request timed out") from None
             error = "Callback request failed"
         finally:
+            if timer is not None:
+                timer.cancel()
             if response is not None:
                 with contextlib.suppress(Exception):
                     response.close()
