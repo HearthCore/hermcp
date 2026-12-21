@@ -16,6 +16,18 @@ MAX_ATTEMPTS = 5
 RETRY_DELAYS_S = (5, 15, 60, 300)
 
 
+def _filed_under(filed, kind, keys) -> bool:
+    """Whether an event was filed under exactly this subscription's selector.
+
+    A plain subscription (the required keys only) matches the event filed under exactly those keys.
+    A subscription that adds one of the kind's optional filter keys (the contract's status variant)
+    matches only an event filed under exactly that same variant, so the filter is enforced by the
+    filing, not by a prefix or subset match.
+    """
+    event_keys = filed.get(kind) if isinstance(filed, dict) else None
+    return isinstance(event_keys, dict) and event_keys == keys
+
+
 class DeliveryWorker:
     def __init__(self, inbox, keystore, *, post: Callable = mcp_events_transport.post,
                  clock: Callable = time.time):
@@ -52,7 +64,8 @@ class DeliveryWorker:
                 keys = json.loads(sub["selector_keys"])
                 types = json.loads(sub["event_types"])
                 definition = mcp_events.validated_selector(kind, keys, types)
-                if (name not in types or json.loads(claim["event_selectors"]).get(kind) != keys
+                filed = json.loads(claim["event_selectors"])
+                if (name not in types or not _filed_under(filed, kind, keys)
                         or not isinstance(payload, dict) or not definition.events[name].validate_payload(payload)):
                     raise ValueError("Invalid typed event")
                 event = mcp_events.typed_event(name, claim["event_identity"], claim["event_timestamp"], payload)
