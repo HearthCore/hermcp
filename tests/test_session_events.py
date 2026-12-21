@@ -223,3 +223,55 @@ def test_typed_events_stay_out_of_the_inbox_reader(tmp_path):
     session_events.emit_settled_turn(box, profile=PROFILE, session_id=SESSION,
                                      run_id="run_1", turn_id="turn_1", status="completed")
     assert box.poll(include_older=True)["events"] == []
+
+
+def test_importing_the_producer_first_does_not_race_the_shared_module():
+    """The plugin's own entry point imports ``session_events`` before ``mcp_events``.
+
+    ``__init__.py:register`` does ``from .adapters import session_events``; a module-level
+    ``from . import mcp_events`` in the producer made that a circular import, so the slice crashed
+    on the real load path while these tests passed on the lucky import order. Run it in a fresh
+    interpreter to keep the order honest.
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    probe = (
+        "import sys; sys.path.insert(0, %r);"
+        "import hermcp.adapters.session_events as s;"
+        "import hermcp.adapters.mcp_events as m;"
+        "assert sorted(m.SELECTORS) == ['session_turn'], m.SELECTORS;"
+        "print('ok')" % str(root.parent)
+    )
+    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, cwd=str(root.parent))
+    assert done.returncode == 0, done.stderr
+    assert "ok" in done.stdout
+
+
+def test_summary_is_optional_and_never_invented(tmp_path):
+    """The optional summary is only ever the ledger's own row, and its absence is not an error.
+
+    ``Inbox.terminal_event`` selects no ``summary`` column today, so the field stays absent -- which
+    the contract allows. The important half is that the producer neither crashes nor fabricates one,
+    and that it does carry the summary the moment the ledger row exposes it.
+    """
+    box, store, key, principal = _setup(tmp_path)
+    service, sent = _service(box, store)
+    _subscribe(service, principal)
+    worker = DeliveryWorker(box, store, post=lambda url, body, headers, **kw: (sent.append(json.loads(body)), (200, b""))[1])
+    safe = "Run finished (3 characters of output). Read it with chat_run_status."
+    box.push_system(kind="run_finished", summary=safe, run_id="run_chat_1", profile=PROFILE,
+                    requester="dot", dedupe_key="run_chat_1:run_finished")
+    session_events.emit_settled_turn(box, profile=PROFILE, session_id=SESSION,
+                                     run_id="run_chat_1", turn_id="turn_1", status="completed")
+    assert worker.tick()
+    # No summary column on today's terminal_event row: absent, never invented, never an error.
+    assert "summary" not in sent[0]["data"]
+    assert sent[0]["data"]["turn_id"] == "turn_1"
+    # If the ledger row does expose a summary, the producer reuses exactly that text.
+    assert session_events._safe_summary(
+        type("B", (), {"terminal_event": lambda self, run_id: {"summary": safe}})(), "run_chat_1") == safe
+    assert session_events._safe_summary(
+        type("B", (), {"terminal_event": lambda self, run_id: {"kind": "run_finished"}})(), "run_chat_1") is None

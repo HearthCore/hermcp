@@ -19,13 +19,23 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 import time
 from typing import Any, Callable
 
-from . import mcp_events
 from .inbox_store import clean_text, get_inbox
 
 log = logging.getLogger("hermcp.session_events")
+
+
+def _shared():
+    """The shared primitives module, resolved at call time.
+
+    ``mcp_events`` installs this module's registrations at its own import end. Importing it here at
+    module top would race a half-initialised module whenever this one is imported first, so the
+    already-loaded module is looked up instead of imported.
+    """
+    return sys.modules["hermcp.adapters.mcp_events"]
 
 SESSION_TURN_SETTLED = "hermes.session.turn.settled"
 # A turn that finished has one of these; anything else is not a settled turn.
@@ -77,6 +87,11 @@ def _safe_summary(inbox, run_id: str) -> str | None:
 
     Only a row the ledger already wrote is reused (a terminal run event of the same run), so nothing
     new is derived from output text here. A missing row simply means no summary field.
+
+    ``Inbox.terminal_event`` currently selects only ``id, run_id, profile, kind``, so on today's
+    ledger this returns ``None`` and the optional field is simply absent -- which the contract allows.
+    Widening that SELECT is a shared-file change owned by the integration owner, not this slice; the
+    code below already uses the summary the moment the row carries one.
     """
     try:
         row = inbox.terminal_event(run_id)
@@ -150,7 +165,8 @@ def authorize_delivery(inbox, key, keys: dict, event_name: str, payload: dict, n
     return key.scopes.profile_allowed(keys["profile"])
 
 
-def _definition() -> mcp_events.SelectorDefinition:
+def _definition():
+    mcp_events = _shared()
     identifier = {"type": "string", "minLength": 1, "maxLength": 256}
     schema = {
         "description": "A Hermes session finished and showed a turn, including turns a native Kanban "
@@ -173,9 +189,9 @@ def _definition() -> mcp_events.SelectorDefinition:
     )
 
 
-def register() -> None:
-    """Populate the shared ``SELECTORS`` slot this slice owns (idempotent, module-load data only)."""
-    mcp_events.SELECTORS["session_turn"] = _definition()
+def registrations() -> dict:
+    """The shared ``SELECTORS`` entries this slice owns (module-load data only, no side effects)."""
+    return {"session_turn": _definition()}
 
 
 # -- Hermes hook (registered once in __init__.py:register) ------------------------------------------
