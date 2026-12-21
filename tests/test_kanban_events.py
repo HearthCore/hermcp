@@ -273,19 +273,24 @@ def test_only_a_real_transition_of_the_subscribed_card_is_emitted(board, tmp_pat
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
 
+    # The card's first landing (create) is a real transition out of BEFORE_FIRST.
+    move(box, board, CARD, "created", {"status": "todo"}, "todo")
+    assert [(e["from_status"], e["to_status"]) for e in ledger(box)] == [("triage", "todo")]
     move(box, board, CARD, "status", {"status": "todo"}, "todo", "todo")  # no move
     move(box, board, CARD, "heartbeat", None, "todo", "todo")  # no status
-    assert ledger(box) == []
+    assert len(ledger(box)) == 1
     move(box, board, OTHER_CARD, "status", {"status": "done"}, "done", "todo")  # other card
     move(box, board, CARD, "status", {"status": "ready"}, "ready", "todo")
     move(box, board, CARD, "completed", {"summary": "done"}, "done", "ready")
 
     sent = sent_events(box, store)
-    assert [(e["data"]["from_status"], e["data"]["to_status"]) for e in sent] == [("todo", "ready"), ("ready", "done")]
+    assert [(e["data"]["from_status"], e["data"]["to_status"]) for e in sent] == [
+        ("triage", "todo"), ("todo", "ready"), ("ready", "done"),
+    ]
     assert all(set(e["data"]) == {"board", "card_id", "from_status", "to_status", "timestamp"} for e in sent)
     # The other card's transition is a real transition and lands in the ledger, but it belongs to
     # that card's selector only: this subscription receives the two transitions of its own card.
-    assert [e["data"]["card_id"] for e in sent] == [CARD, CARD]
+    assert [e["data"]["card_id"] for e in sent] == [CARD, CARD, CARD]
 
 
 def test_the_same_kernel_row_is_never_emitted_twice(board, tmp_path):
@@ -505,12 +510,17 @@ def test_the_hook_reads_the_prior_status_when_the_kernel_row_does_not_carry_it(b
 
 
 def test_a_card_with_no_earlier_history_reports_no_transition(board, tmp_path):
-    """A first-ever landing has no prior status to name: nothing is invented and nothing is sent."""
+    """A card whose first row is not its ``created`` row has no prior status to name: nothing is sent.
+
+    (The ``created`` row itself is different: it is the card's first row and the card held
+    ``BEFORE_FIRST`` before it, so that one landing is reported — see the entry-point test.)
+    """
     store, key = key_for(tmp_path)
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
-    event_id = kernel(board, CARD, "status", {"status": "running"}, status="running")
-    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="status", event_id=event_id, payload={"status": "running"}, inbox=box)
+    # A card whose history starts mid-flight (imported board, pruned rows): no landing to name.
+    event_id = kernel(board, CARD, "heartbeat", None, status="running")
+    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="heartbeat", event_id=event_id, payload=None, inbox=box)
     assert ledger(box) == []
     assert sent_events(box, store) == []
 
@@ -554,14 +564,16 @@ def test_the_kernel_payloads_alone_produce_one_event_per_real_mutation(board, tm
 
     sent = sent_events(box, store)
     assert [(e["name"], e["data"].get("from_status"), e["data"].get("to_status")) for e in sent] == [
+        # The ``created`` row is the card's first row: the card held ``triage`` before it.
+        (KE.STATUS_CHANGED, "triage", "ready"),
         (KE.STATUS_CHANGED, "ready", "running"),
         (KE.COMMENT_ADDED, None, None),
         # The ``claimed`` row names no status, but it still *landed* the card in ``running``: the
         # history replay keeps that landing, so the completion comes from ``running``, not ``ready``.
         (KE.STATUS_CHANGED, "running", "done"),
     ]
-    assert sent[1]["data"]["comment_id"] == str(comment_id)
-    assert "SYNTHETIC" not in json.dumps(sent[1]["data"])
+    assert sent[2]["data"]["comment_id"] == str(comment_id)
+    assert "SYNTHETIC" not in json.dumps(sent[2]["data"])
 
 
 def test_a_transition_after_a_claim_reports_the_claimed_status_as_its_prior(board, tmp_path):
@@ -581,6 +593,7 @@ def test_a_transition_after_a_claim_reports_the_claimed_status_as_its_prior(boar
     completed = kernel_row(board, CARD, "completed", {"result_len": 3, "summary": "ok"}, status="done")
     observe(box, BOARD, CARD, completed, "completed", {"result_len": 3, "summary": "ok"})
     assert [(e["data"]["from_status"], e["data"]["to_status"]) for e in sent_events(box, store)] == [
+        ("triage", "ready"),
         ("ready", "running"),
         ("running", "done"),
     ]
@@ -629,9 +642,9 @@ def test_a_created_card_landing_in_todo_or_triage_is_not_reported_as_ready(board
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": OTHER_CARD}, [KE.STATUS_CHANGED])
     created = kernel_row(board, OTHER_CARD, "created", {"status": "todo"}, status="todo")
-    # No earlier history: the first landing names no prior status and emits nothing.
     observe(box, BOARD, OTHER_CARD, created, "created", {"status": "todo"})
-    assert ledger(box) == []
+    # The first landing is reported as coming from BEFORE_FIRST — never from ``ready``.
+    assert [(e["from_status"], e["to_status"]) for e in ledger(box)] == [("triage", "todo")]
     assert KE.status_of_event("created", {"status": "todo"}) == "todo"
     assert KE.status_of_event("created", {"status": "triage"}) == "triage"
     assert KE.status_of_event("claimed", {"lock": "x"}) == "running"
@@ -668,3 +681,91 @@ def test_typed_events_stay_out_of_the_normal_inbox(board, tmp_path):
     )
     assert len(ledger(box)) == 2
     assert box.poll(include_older=True)["events"] == []
+
+
+# -- the production entry point ------------------------------------------------------------------
+def test_the_ingestion_entry_point_delivers_one_event_per_mutation_class(board, home, tmp_path, monkeypatch):
+    """F18: through ``kanban_events_hook.ingest`` — the real entry point — every mutation class delivers.
+
+    Every other test in this file calls the producer directly. This one starts at the adapter the
+    Run Watcher tick invokes: it reads the board's ``task_events`` rows itself, derives the status
+    facts and hands each row to the producer. A divergence between the adapter's own status table and
+    the slice's (a ``created`` row reported as ``triage``, a claim with no landing at all) is invisible
+    to a direct producer call and fatal in production, so the assertion is on delivered receipts.
+    """
+    from hermcp import kanban_events_hook as hook
+    from hermcp.adapters.inbox_store import get_inbox
+    from hermcp.settings import load_settings
+
+    store, key = key_for(tmp_path)
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    # The adapter calls the producer WITHOUT an inbox (as the Run Watcher tick does), so the producer
+    # resolves the process inbox from settings. Asserting against a different Inbox object would read
+    # an empty ledger while events land correctly in the real one — the exact trap that made this
+    # entry point look broken. Use the process inbox, which is what production writes to.
+    box = get_inbox(load_settings())
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED, KE.COMMENT_ADDED])
+
+    def tick():
+        assert hook.ingest(box) >= 1
+        return sent_events(box, store)
+
+    # create_task: the card's first row, landing in ready.
+    kernel_row(board, CARD, "created", {"assignee": "developer", "status": "ready"}, status="ready")
+    sent = tick()
+    assert [(e["name"], e["data"]["from_status"], e["data"]["to_status"]) for e in sent] == [
+        (KE.STATUS_CHANGED, "triage", "ready"),
+    ]
+
+    # claim_task: ready -> running, the row names only the lock and the run.
+    kernel_row(board, CARD, "claimed", {"lock": "hermes:1", "expires": 1, "run_id": 1}, status="running")
+    sent = tick()
+    assert [(e["name"], e["data"]["from_status"], e["data"]["to_status"]) for e in sent] == [
+        (KE.STATUS_CHANGED, "ready", "running"),
+    ]
+
+    # add_comment: an id, never the body.
+    comment_id = comment(board, CARD, "hermcp:developer", "SYNTHETIC body")
+    sent = tick()
+    assert [(e["name"], e["data"].get("comment_id")) for e in sent] == [(KE.COMMENT_ADDED, str(comment_id))]
+    assert "SYNTHETIC" not in json.dumps(sent[0]["data"])
+
+    # complete_task: running -> done.
+    kernel_row(board, CARD, "completed", {"result_len": 3, "summary": "ok"}, status="done")
+    sent = tick()
+    assert [(e["name"], e["data"]["from_status"], e["data"]["to_status"]) for e in sent] == [
+        (KE.STATUS_CHANGED, "running", "done"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "kind,payload,prior,landed",
+    [
+        ("blocked", {"reason": "x", "kind": "needs_input", "recurrences": 1, "source_status": "running"}, "running", "blocked"),
+        ("unblocked", None, "blocked", "ready"),
+        ("review_reopened", None, "review", "ready"),
+    ],
+)
+def test_the_ingestion_entry_point_delivers_block_unblock_and_reopen(board, home, tmp_path, monkeypatch, kind, payload, prior, landed):
+    """F18: the three kinds that used to be silent must deliver through the real entry point too.
+
+    Asserting on the ledger the adapter itself writes to — not on a producer call — so a status fact
+    the adapter gets wrong shows up as a missing delivery instead of a passing unit test.
+    """
+    from hermcp import kanban_events_hook as hook
+    from hermcp.adapters.inbox_store import get_inbox
+    from hermcp.settings import load_settings
+
+    store, key = key_for(tmp_path)
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    box = get_inbox(load_settings())
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
+    kernel_row(board, CARD, "created", {"assignee": "developer", "status": prior}, status=prior)
+    assert hook.ingest(box) >= 1
+    sent_events(box, store)  # drain the create's own delivery
+    kernel_row(board, CARD, kind, payload, status=landed)
+    assert hook.ingest(box) >= 1
+    sent = sent_events(box, store)
+    assert [(e["data"]["from_status"], e["data"]["to_status"]) for e in sent] == [(prior, landed)]

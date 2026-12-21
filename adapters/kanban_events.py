@@ -110,6 +110,10 @@ _PAYLOAD_STATUS = ("status", "retry_status", "resume_status")
 # ``blocked`` is not one of them — its payload never names a status, and its ``triage`` routing is a
 # different kind (``block_loop_detected``) rather than a payload field.
 _PAYLOAD_OVERRIDES = frozenset({"unblocked", "review_reopened"})
+# The status a card holds before its first row exists. ``create_task`` writes the ``created`` row
+# inside the transaction that inserts the card, so no earlier row can name it; the card's own
+# ``created`` payload does (``kanban_db.py`` writes ``{"status": <landing>, …}``).
+BEFORE_FIRST = "triage"
 # The kernel's comment event kind, and the payload key that names the comment row.
 COMMENT_KIND = "commented"
 
@@ -286,7 +290,8 @@ def card_status(board: str, card_id: str) -> str | None:
     return row["status"] if row is not None else None
 
 
-def _previous_status(board: str, card_id: str, landed: str, event_id: int | str | None = None) -> str | None:
+def _previous_status(board: str, card_id: str, landed: str, event_id: int | str | None = None,
+                     con: sqlite3.Connection | None = None) -> str | None:
     """The status a card held before the kernel row ``event_id`` landed it in ``landed``.
 
     The kernel's rows do not carry a uniform prior-status field: a dashboard drag writes
@@ -298,28 +303,40 @@ def _previous_status(board: str, card_id: str, landed: str, event_id: int | str 
     authoritative answer for that row and wins over the replay.
 
     ``None`` when there is no earlier landing, so a first-ever move reports nothing rather than
-    inventing a from-value.
+    inventing a from-value — except for the card's ``created`` row itself: it is the first row, so
+    the card held :data:`BEFORE_FIRST` before it. Without that, a card's very first landing (create
+    into ``ready``) would be the one transition no subscriber ever hears about.
+
+    ``con`` is the caller's own read-only board connection (the shared ingestion adapter replays a
+    whole batch over one connection); without it the board is opened here.
     """
-    db = board_db_path(board)
-    if db is None:
-        return None
-    try:
-        con = _connect(db)
+    if con is None:
+        db = board_db_path(board)
+        if db is None:
+            return None
         try:
-            if event_id is None:
-                rows = con.execute(
-                    "SELECT id, kind, payload FROM task_events WHERE task_id = ? ORDER BY id",
-                    (card_id,),
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id < ? ORDER BY id",
-                    (card_id, int(event_id)),
-                ).fetchall()
-        finally:
-            con.close()
+            con = _connect(db)
+        except sqlite3.Error:
+            return None
+        close = True
+    else:
+        close = False
+    try:
+        if event_id is None:
+            rows = con.execute(
+                "SELECT id, kind, payload FROM task_events WHERE task_id = ? ORDER BY id",
+                (card_id,),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id < ? ORDER BY id",
+                (card_id, int(event_id)),
+            ).fetchall()
     except (sqlite3.Error, TypeError, ValueError):
         return None
+    finally:
+        if close:
+            con.close()
     prior: str | None = None
     for row in rows:
         data = _payload(row["payload"])
@@ -333,9 +350,17 @@ def _previous_status(board: str, card_id: str, landed: str, event_id: int | str 
                     break
         if named is not None:
             prior = named
-        landing = _status_of(row["kind"], data, board, card_id)
+        # No card-row fallback while replaying: the card row holds the *current* status, so a row
+        # whose payload names nothing (``created`` without a status) would read as the present.
+        landing = _status_of(row["kind"], data)
         if landing is not None:
             prior = landing
+    if prior is None and event_id is not None:
+        # Nothing in the earlier history named a landing. Either the card's ``created`` row is its
+        # first (it held BEFORE_FIRST before it), or that row exists but names no status — in both
+        # cases the card was in BEFORE_FIRST before this row, so a first landing still reports a
+        # real transition instead of vanishing.
+        prior = BEFORE_FIRST
     return prior if prior != landed else None
 
 
@@ -708,6 +733,10 @@ def hermes_kanban_hook(
                 inbox=inbox,
             )
             return
+        # The kind's own landing wins: the adapter hands ``status`` as the card's status *after* the
+        # row, which for a row that did not move the card is the card's current column — several
+        # transitions ahead of the row being replayed. Only a kind that lands in no status at all
+        # (``status``/``reclaimed``/``changes_requested``, whose payload names it) falls back to it.
         landed = _status_of(kind, data, board, card_id) or status
         if landed is None:
             return
