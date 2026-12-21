@@ -37,8 +37,14 @@ CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT
 
 
 @pytest.fixture()
-def board(home):
-    """A minimal board database with the kernel's tables, plus two cards."""
+def board(home, monkeypatch):
+    """A minimal board database with the kernel's tables, plus two cards.
+
+    ``HERMES_KANBAN_HOME`` is pinned to the temp home: the kernel resolves boards from the *default*
+    Hermes root (shared across profiles by design), so without the pin the slice would read the live
+    board instead of this fixture's.
+    """
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
     # ``developer`` is a real profile home here, so an author naming it resolves as a profile.
     (home / "profiles" / "developer").mkdir(parents=True, exist_ok=True)
     db = home / "kanban.db"
@@ -374,18 +380,18 @@ def test_the_board_is_resolved_where_the_kernel_writes_it(board, tmp_path, home,
 
     Boards are shared across profiles by design: ``kanban_home`` resolves ``HERMES_KANBAN_HOME`` when
     it is pinned, and only then the default Hermes root. Resolving through the profile home found no
-    board whenever the two differ, so every delivery-time ownership check failed closed and nothing
+    board whenever the two differed, so every delivery-time ownership check failed closed and nothing
     was delivered.
     """
-    # Unpinned: the kernel's default root is the Hermes root, which is where the fixture's board is.
+    # The fixture pins the root: the slice follows the pin, exactly as the kernel does.
     assert KE.board_db_path(BOARD) == board
-    # Pinned elsewhere: the slice follows the pin, exactly as the kernel does.
+    # A pin elsewhere is followed too, and a pin with no board resolves to nothing rather than
+    # falling back to the profile home (which would read a board the kernel never writes).
     pinned = tmp_path / "pinned"
     pinned.mkdir()
     (pinned / "kanban.db").write_bytes(board.read_bytes())
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(pinned))
     assert KE.board_db_path(BOARD) == pinned / "kanban.db"
-    # A pin with no board resolves to nothing rather than falling back to the profile home.
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "empty"))
     assert KE.board_db_path(BOARD) is None
 

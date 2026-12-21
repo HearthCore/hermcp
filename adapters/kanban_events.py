@@ -613,7 +613,6 @@ def _status_of(kind: str, payload: dict | None, board: str | None = None, card_i
         return card_status(board, card_id)
     return None
 
-
 def status_of_event(kind: str, payload: dict | None, board: str | None = None, card_id: str | None = None) -> str | None:
     """The status one kernel ``task_events`` row lands in, or None when it carries no status."""
     return _status_of(kind, payload, board, card_id)
