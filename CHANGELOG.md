@@ -9,6 +9,7 @@ request, where there is one). `CONTRIBUTING.md` explains how to keep this file c
 
 ### Fixed
 - OIDC consent pages extend `form-action` only with the validated OAuth client's redirect origin, so browser-enforced callback redirects remain possible without widening the server-side redirect allowlist (issue [#128](https://github.com/HearthCore/hermcp/issues/128))
+- The Kanban event call site observes the board's `task_events` rows instead of `on_kanban_task_updated`: that hook fires only for assign/edit/dashboard title-body writes, so claim, complete, block, review, comment and create never reached it. The ingestion is a bounded cursor-based adapter driven by the existing Run Watcher tick, with its cursor in the existing ledger (`kanban_ingest`), read-only on the board, exactly-once per kernel row id and never able to fail a card write. `docs/mcp-events-slices.md` states the measured observation surface.
 
 ### Added
 - Add shared exact-selector and event-type filtering for future MCP Events, backed by the existing ledger and outbox; no new event types are enabled ([`9d7d464`](https://github.com/HearthCore/hermcp/commit/9d7d4646b8aab3b1e209063b0a8c847828078c5c), [#133](https://github.com/HearthCore/hermcp/pull/133)).
