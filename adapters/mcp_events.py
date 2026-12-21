@@ -214,7 +214,7 @@ SELECTORS.update(approval_events.registrations())
 # finishes, so the table is filled either way and no half-initialised module is read.
 import sys as _sys  # noqa: E402
 
-if "hermcp.adapters.kanban_events" not in _sys.modules:
+if f"{__package__}.kanban_events" not in _sys.modules:
     from . import kanban_events as _kanban_events  # noqa: E402
 
     _kanban_events._install_selector_kinds()

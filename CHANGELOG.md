@@ -8,6 +8,7 @@ request, where there is one). `CONTRIBUTING.md` explains how to keep this file c
 ## [Unreleased]
 
 ### Fixed
+- Session-turn and approval events are written from inside the Hermes Gateway again: module lookups no longer assume the package is named `hermcp`, while Hermes' plugin loader imports it as `hermes_plugins.hermcp`. Takes effect after a Gateway restart.
 - `events/subscribe` and `events/unsubscribe` accept the catalog-shaped `name` + `arguments` form for every typed event, with the same identity, authorization and revocation as the `selector` + `eventTypes` form. The approval events' `inputSchema` no longer requires `approval_id`, `profile` and `session_id` together, which matched no selector: pass `approval_id` alone, or `profile` and `session_id`.
 - A waiting approval row is pinned in the outbox until it settles, so the ledger's retention sweep can no longer evict the row its own `hermes.approval.requested` event describes — `decided`/`cancelled`/`expired` are now emitted even when the legacy event budget is exhausted, and the pin is never claimed as a delivery (issue [#131](https://github.com/HearthCore/hermcp/issues/131)).
 - An approval whose identifiers exceed the 256-byte selector bound is no longer dropped silently: the skipped event is logged with the offending field (issue [#131](https://github.com/HearthCore/hermcp/issues/131)).
