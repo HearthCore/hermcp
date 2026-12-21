@@ -6,11 +6,13 @@ import hmac
 import json
 import secrets
 import time
+import threading
 from datetime import datetime, timezone
 from typing import Callable
 
 from . import mcp_events, mcp_events_transport
-from .subscriptions import bind_subscription
+from .subscriptions import bind_subscription, owner_fingerprint
+from ..registry import ToolError
 
 
 class CallbackVerificationError(Exception):
@@ -29,7 +31,8 @@ class EventsService:
         self.inbox, self.keystore, self.post, self.clock = inbox, keystore, post, clock
         self.challenge_ttl, self.verification_ttl = challenge_ttl, verification_ttl
         self.default_ttl, self.max_ttl = default_ttl, max_ttl
-        self._verified: dict[tuple[str, str], float] = {}
+        self._verified: dict[tuple[str, str, str, str], float] = {}
+        self._verification_lock = threading.Lock()
 
     def list(self, principal):
         return mcp_events.catalog() if self._record(principal) else None
@@ -45,7 +48,8 @@ class EventsService:
         if record.id != principal.id or record.disabled or record.expired(now):
             return None
         if (record.scopes.to_dict() != principal.scopes.to_dict()
-                or "inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets):
+                or "inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets
+                or any(name in record.scopes.deny_tools for name in ("inbox_poll", "events/list", "events/subscribe"))):
             return None
         return record
 
@@ -58,6 +62,8 @@ class EventsService:
         record = self._record(principal)
         if not record:
             raise PermissionError("events scope required")
+        if not isinstance(params, dict):
+            raise ValueError("invalid event parameters")
         name, args = params.get("name"), params.get("arguments")
         delivery = params.get("delivery")
         if name != mcp_events.RUN_SETTLED or not isinstance(args, dict) or set(args) != {"run_id", "profile"}:
@@ -65,6 +71,8 @@ class EventsService:
         run_id, profile = args["run_id"], args["profile"]
         if not isinstance(run_id, str) or not isinstance(profile, str) or not record.scopes.profile_allowed(profile):
             raise PermissionError("event arguments are not authorized")
+        mcp_events._identifier(run_id)
+        mcp_events._identifier(profile)
         now = self.clock()
         watch = self.inbox.get_watch(run_id)
         if (not watch or watch.get("run_id") != run_id or watch.get("profile") != profile
@@ -72,7 +80,7 @@ class EventsService:
             raise PermissionError("run is not an owned watch")
         if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
             raise ValueError("webhook delivery required")
-        canonical, _, _, _ = mcp_events_transport.canonicalize_url(delivery.get("url"))
+        canonical = self._callback_url(delivery.get("url"))
         secret = delivery.get("secret")
         mcp_events.decode_secret(secret)
         sub_id = self._subscription_id(record.id, canonical, name, args)
@@ -83,37 +91,74 @@ class EventsService:
         elif type(ttl) is not int or ttl <= 0:
             raise ValueError("ttlMs must be a positive integer or null")
         else:
-            expires_at = now + min(ttl / 1000, self.max_ttl)
-        expires_at = min(expires_at, now + self.max_ttl)
-        cache_key = (record.id, canonical)
-        if self._verified.get(cache_key, 0) <= now:
+            expires_at = now + min(ttl, int(self.max_ttl * 1000)) / 1000
+        expires_at = min(expires_at, now + self.max_ttl, watch["expires_at"])
+        generation = owner_fingerprint(record.hash)
+        secret_fingerprint = hashlib.sha256(mcp_events.decode_secret(secret)).hexdigest()
+        cache_key = (record.id, canonical, generation, secret_fingerprint)
+        with self._verification_lock:
+            self._verified = {k: v for k, v in self._verified.items() if v > now}
+            cached = cache_key in self._verified
+        if not cached:
             self._verify(sub_id, canonical, secret)
-            self._verified[cache_key] = now + self.verification_ttl
-        bind_subscription(self.inbox, record, run_id=run_id, profile=profile, callback_url=canonical,
-                          signing_secret=secret, expires_at=expires_at, subscription_id=sub_id, now=now)
+            with self._verification_lock:
+                if len(self._verified) >= 1024:
+                    self._verified.pop(min(self._verified, key=self._verified.get))
+                self._verified[cache_key] = self.clock() + self.verification_ttl
+        # The challenge may have taken seconds. Re-read key generation, scopes and watch.
+        now = self.clock()
+        fresh = self._record(principal)
+        if fresh is None or not hmac.compare_digest(owner_fingerprint(fresh.hash), generation) or expires_at <= now:
+            raise PermissionError("subscription authorization expired or changed")
+        try:
+            if not bind_subscription(self.inbox, fresh, run_id=run_id, profile=profile, callback_url=canonical,
+                                     signing_secret=secret, expires_at=expires_at, subscription_id=sub_id, now=now):
+                raise PermissionError("subscription authorization changed")
+        except ToolError as exc:
+            if exc.code == "subscription_denied":
+                raise PermissionError("run is not an owned watch") from None
+            raise ValueError("subscription invalid or conflicts with an existing run subscription") from None
         refresh = datetime.fromtimestamp(expires_at, timezone.utc).isoformat().replace("+00:00", "Z")
         return {"id": sub_id, "refreshBefore": refresh, "cursor": None, "truncated": False}
 
     def unsubscribe(self, principal, params: dict):
         record = self._record(principal)
-        if not record:
+        if not record or "events/unsubscribe" in record.scopes.deny_tools:
             raise PermissionError("events scope required")
+        if not isinstance(params, dict):
+            raise ValueError("invalid event parameters")
         name, args = params.get("name"), params.get("arguments")
         delivery = params.get("delivery")
         if name != mcp_events.RUN_SETTLED or not isinstance(args, dict) or set(args) != {"run_id", "profile"}:
             raise ValueError("unsupported event or arguments")
         if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
             raise ValueError("webhook delivery required")
-        canonical, _, _, _ = mcp_events_transport.canonicalize_url(delivery.get("url"))
+        canonical = self._callback_url(delivery.get("url"))
+        run_id, profile = args["run_id"], args["profile"]
+        if not isinstance(run_id, str) or not isinstance(profile, str) or not record.scopes.profile_allowed(profile):
+            raise PermissionError("event arguments are not authorized")
+        mcp_events._identifier(run_id)
+        mcp_events._identifier(profile)
         sub_id = self._subscription_id(record.id, canonical, name, args)
         self.inbox.unsubscribe(sub_id, owner_key_id=record.id)
         return {}
 
+    @staticmethod
+    def _callback_url(url):
+        try:
+            canonical, _, _, _ = mcp_events_transport.canonicalize_url(url)
+        except mcp_events_transport.TransportError:
+            raise ValueError("invalid HTTPS callback URL") from None
+        if len(canonical) > 2048:
+            raise ValueError("invalid HTTPS callback URL")
+        return canonical
+
     def _verify(self, subscription_id: str, url: str, secret: str):
         challenge = secrets.token_urlsafe(32)
-        payload = {"type": "verification", "challenge": challenge, "eventId": "verification"}
+        payload = {"type": "verification", "challenge": challenge}
         body, headers = mcp_events.signed_delivery(
-            subscription_id[:256], secret, payload, int(self.clock()))
+            subscription_id[:256], secret, payload, int(self.clock()),
+            verification_id="msg_verification_" + secrets.token_hex(16))
         try:
             status, response = self.post(url, body, headers, timeout=self.challenge_ttl, max_response=4096)
         except Exception as exc:  # noqa: BLE001 - don't expose transport details or callback data

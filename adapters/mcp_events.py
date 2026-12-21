@@ -68,9 +68,11 @@ def decode_secret(secret: str) -> bytes:
     return key
 
 
-def signed_delivery(subscription_id: str, secret: str, event: dict, signed_at: int) -> tuple[bytes, dict[str, str]]:
+def signed_delivery(subscription_id: str, secret: str, event: dict, signed_at: int, *, verification_id: str | None = None) -> tuple[bytes, dict[str, str]]:
     """Produce the exact serialized body and Standard Webhooks headers, without sending."""
-    event_id = _identifier(event.get("eventId"))
+    event_id = _identifier(verification_id if verification_id is not None else event.get("eventId"))
+    if verification_id is not None and (set(event) != {"type", "challenge"} or event.get("type") != "verification"):
+        raise ValueError("Invalid verification payload")
     _identifier(subscription_id)
     if type(signed_at) is not int or signed_at < 0:
         raise ValueError("Invalid signing timestamp")

@@ -107,6 +107,7 @@ class Settings:
     auth_session_max: int = 8              # provider auth: concurrent sessions; the oldest is closed first
     inbox_run_max_events: int = 20     # watcher events per run
     inbox_watch_ttl_hours: float = 24.0  # a watch that never saw a terminal state expires silently
+    mcp_events: bool = False           # explicit opt-in for signed outbound terminal run events
     inbox_approvals: bool = True       # approval hooks: mirror pending/resolved approvals into the inbox
     debug_capture: bool = False        # discovery aid: record what MCP clients send (capture.py); off by default
     debug_capture_max: int = 300       # newest records kept in capture.jsonl
@@ -405,6 +406,7 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
                                    "HERMCP_AUTH_SESSION_MAX", int),
         inbox_run_max_events=int(g("HERMCP_INBOX_RUN_MAX_EVENTS", "20")),
         inbox_watch_ttl_hours=float(g("HERMCP_INBOX_WATCH_TTL_HOURS", "24")),
+        mcp_events=g("HERMCP_MCP_EVENTS", "0").strip().lower() in ("1", "true", "yes", "on"),
         inbox_approvals=g("HERMCP_INBOX_APPROVALS", "1").lower() not in ("0", "false", "no", "off"),
         debug_capture=g("HERMCP_DEBUG_CAPTURE", "").lower() in ("1", "true", "yes", "on"),
         debug_capture_max=int(g("HERMCP_DEBUG_CAPTURE_MAX", "300")),

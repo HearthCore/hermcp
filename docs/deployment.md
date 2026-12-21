@@ -518,3 +518,35 @@ Two details that bite:
    the **public** hostname. The host check runs *before* auth: a wrong allowlist looks like
    a 403 even with a valid key.
 
+
+## Optional MCP Events delivery
+
+The server defaults to no MCP Events capability and no callback worker. To enable the
+experimental one-run terminal notification flow, set `HERMCP_MCP_EVENTS=1` in the
+HermCP configuration and keep `HERMCP_INBOX_WATCHER=1`. Restart only the HermCP service
+according to the normal deployment procedure. Rescan the plugin to discover the new
+capability. Existing polling and clients continue to work when events are disabled.
+
+An authenticated key needs inbox scope and exact ownership of the retained run watch;
+profile and key generation checks are repeated before each delivery. One subscription
+per run and owner is supported, expiring no later than its watch. Use the same callback
+URL to refresh/unsubscribe. Callback URLs and signing keys are stored in the private
+0600 Inbox ledger; do not copy it, debug captures, or backups into public issue logs.
+Only public HTTPS destinations with verified TLS, validated pinned DNS and no redirects
+are accepted. The initial verification request contains a fresh challenge and unique
+signed delivery ID. Delivery contains only run ID, profile, status and observation time.
+
+Delivery is at least once: a crash after a successful HTTP POST but before the receipt
+may cause a repeated event ID. The receiver must deduplicate that ID. A successful 2xx
+creates a receipt, temporary failure retries with bounded delays, and revoked, expired,
+or unsubscribed credentials prevent future attempts. A request already in flight cannot
+be withdrawn. No replay cursor or external callback response is retained. The receipt
+is not an Inbox read/ack. Disable the flag and restart to stop scheduling callbacks;
+retain the ledger for rollback, and revoke or unsubscribe old subscriptions before
+re-enabling if their delivery is no longer desired.
+
+For an end-to-end verification, use a separately authorized disposable benign run and
+an eligible native MCP Events client: discover the catalog, subscribe to the owned
+run, wait for a single verified terminal signal, then read the exact run using the
+normal scoped tool. Revoke/unsubscribe and verify no later deliveries. Do not treat
+synthetic transport tests as proof of this live wake test.

@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import secrets
 import threading
 import time
 from datetime import datetime, timezone
@@ -253,6 +254,10 @@ class Inbox:
             outcome TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
             delivered_at REAL NOT NULL, response_code INTEGER,
             PRIMARY KEY(subscription_id,event_id))""")
+        outbox_cols = {r[1] for r in db.execute("PRAGMA table_info(event_outbox)")}
+        for name, decl in (("lease_token", "TEXT"), ("lease_until", "REAL")):
+            if name not in outbox_cols:
+                db.execute(f"ALTER TABLE event_outbox ADD COLUMN {name} {decl}")
         db.execute("CREATE INDEX IF NOT EXISTS ix_event_outbox_due ON event_outbox(state,next_attempt_at)")
         have_w = {r[1] for r in db.execute("PRAGMA table_info(watches)")}
         for name, decl in WATCH_NEW_COLUMNS:           # live activity of a run: ONE value per run, never events
@@ -584,6 +589,7 @@ class Inbox:
         cap suppresses a non-terminal event."""
         ts = _now().strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
             n = db.execute("SELECT COUNT(*) FROM events WHERE run_id=? AND origin='watcher' "
                            "AND approval_key IS NULL", (run_id,)).fetchone()[0]
             # one slot of the per-run cap is reserved for the terminal event
@@ -599,6 +605,8 @@ class Inbox:
                      clean_text(rationale)[:MAX_RATIONALE] if rationale else None, "watcher", dedupe_key))
             except sqlite3.IntegrityError:
                 return None
+            if kind in TERMINAL_KINDS:
+                self._enqueue_watch_terminal(db, run_id, time.time())
             self._rotate(db)
             row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
         return self._row(row) if row else None
@@ -607,7 +615,7 @@ class Inbox:
         """Atomically fan out one persisted terminal event to eligible subscriptions."""
         now = time.time() if now is None else now
         with self._session() as db:
-            event = db.execute("SELECT id,run_id,profile,kind FROM events WHERE id=? AND kind IN "
+            event = db.execute("SELECT id,run_id,profile,kind FROM events WHERE id=? AND origin='watcher' AND kind IN "
                                "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')",
                                (event_id,)).fetchone()
             if event is None:
@@ -858,10 +866,11 @@ class Inbox:
         if len(callback_url) > 2048 or len(key_fingerprint) != 64 or not now < expires_at <= now + 30 * 86400:
             raise ToolError("invalid_subscription", "subscription expiry or field size is invalid")
         with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
             watch = db.execute("SELECT profile,key_id,done,expires_at FROM watches WHERE run_id=?", (run_id,)).fetchone()
             if watch is None or watch["profile"] != profile or watch["key_id"] != owner_key_id or watch["expires_at"] <= now:
                 raise ToolError("subscription_denied", "run is not an owned watch with valid retention")
-            if watch["done"] and not db.execute("SELECT 1 FROM events WHERE run_id=? AND kind IN "
+            if watch["done"] and not db.execute("SELECT 1 FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
                                                 "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted')",
                                                 (run_id,)).fetchone():
                 raise ToolError("subscription_denied", "terminal event is unavailable")
@@ -876,8 +885,7 @@ class Inbox:
                 unsubscribed_at=NULL""",
                 (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret,
                  expires_at, now, now))
-            if watch["done"]:
-                self._enqueue_watch_terminal(db, run_id, now)
+            self._enqueue_watch_terminal(db, run_id, now)
         return subscription_id
 
     def get_subscription(self, subscription_id: str, *, owner_key_id: str, now: float | None = None,
@@ -899,6 +907,71 @@ class Inbox:
             db.execute("UPDATE subscriptions SET unsubscribed_at=? WHERE id=? AND owner_key_id=?",
                        (time.time(), subscription_id, owner_key_id))
             return True
+
+    # -- durable callback delivery ------------------------------------------------------
+    def claim_delivery(self, *, now: float, lease_s: float = 120.0) -> dict[str, Any] | None:
+        """Lease one due row. SQLite serializes claim and finish across processes.
+
+        A crash before finish leaves the row pending until lease expiry. The next
+        worker retries the same event ID; only the current lease may settle it.
+        """
+        token = secrets.token_hex(16)
+        with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT o.*, s.owner_key_id, e.ts AS event_timestamp
+                FROM event_outbox o LEFT JOIN subscriptions s ON s.id=o.subscription_id
+                LEFT JOIN events e ON e.id=o.event_id
+                WHERE o.state='pending' AND o.next_attempt_at<=?
+                  AND (o.lease_until IS NULL OR o.lease_until<=?)
+                ORDER BY o.next_attempt_at,o.event_id,o.subscription_id LIMIT 1""", (now, now)).fetchone()
+            if row is None:
+                return None
+            db.execute("""UPDATE event_outbox SET lease_token=?,lease_until=?,attempts=attempts+1,updated_at=?
+                WHERE subscription_id=? AND event_id=?""", (token, now + lease_s, now, row["subscription_id"], row["event_id"]))
+            return {**dict(row), "lease_token": token, "lease_until": now + lease_s, "attempts": row["attempts"] + 1}
+
+    def delivery_claim_current(self, claim: dict[str, Any], *, now: float) -> bool:
+        with self._session() as db:
+            return db.execute("""SELECT 1 FROM event_outbox
+                WHERE subscription_id=? AND event_id=? AND state='pending' AND lease_token=? AND lease_until>?""",
+                (claim["subscription_id"], claim["event_id"], claim["lease_token"], now)).fetchone() is not None
+
+    def finish_delivery(self, claim: dict[str, Any], *, now: float, outcome: str,
+                        response_code: int | None = None, retry_at: float | None = None) -> bool:
+        """Record a terminal receipt or schedule retry, exclusively under the leased token."""
+        if outcome not in ("delivered", "failed", "cancelled", "retry"):
+            raise ValueError("Invalid delivery outcome")
+        with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT attempts FROM event_outbox WHERE subscription_id=? AND event_id=?
+                AND state='pending' AND lease_token=? AND lease_until>?""", (claim["subscription_id"], claim["event_id"], claim["lease_token"], now)).fetchone()
+            if row is None:
+                return False
+            if outcome == "retry":
+                if retry_at is None or retry_at <= now:
+                    raise ValueError("Retry time must be in the future")
+                db.execute("""UPDATE event_outbox SET next_attempt_at=?,updated_at=?,lease_token=NULL,lease_until=NULL
+                    WHERE subscription_id=? AND event_id=?""", (retry_at, now, claim["subscription_id"], claim["event_id"]))
+            else:
+                db.execute("""INSERT OR IGNORE INTO delivery_receipts
+                    (subscription_id,event_id,outcome,attempts,delivered_at,response_code) VALUES(?,?,?,?,?,?)""",
+                    (claim["subscription_id"], claim["event_id"], outcome, row["attempts"], now, response_code))
+                db.execute("""UPDATE event_outbox SET state=?,updated_at=?,lease_token=NULL,lease_until=NULL
+                    WHERE subscription_id=? AND event_id=?""", (outcome, now, claim["subscription_id"], claim["event_id"]))
+            return True
+
+    def prune_deliveries(self, *, now: float) -> None:
+        """Discard closed delivery history only after subscription and source watch retention."""
+        with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""DELETE FROM subscriptions WHERE expires_at<=? AND
+                NOT EXISTS (SELECT 1 FROM watches w WHERE w.run_id=subscriptions.run_id) AND
+                NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.subscription_id=subscriptions.id AND o.state='pending')""",
+                (now,))
+            db.execute("""DELETE FROM event_outbox WHERE state<>'pending' AND
+                NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.id=event_outbox.subscription_id)""")
+            db.execute("""DELETE FROM delivery_receipts WHERE NOT EXISTS (SELECT 1 FROM event_outbox o
+                WHERE o.subscription_id=delivery_receipts.subscription_id AND o.event_id=delivery_receipts.event_id)""")
 
     def settle_watches(self, now: float | None = None) -> int:
         """Watch housekeeping: close watches past their TTL, drop done ones past their retention.
@@ -936,7 +1009,7 @@ class Inbox:
 
     @staticmethod
     def _enqueue_watch_terminal(db: sqlite3.Connection, run_id: str, now: float) -> int:
-        event = db.execute("SELECT id,run_id,profile,kind FROM events WHERE run_id=? AND kind IN "
+        event = db.execute("SELECT id,run_id,profile,kind FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
                            "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted') "
                            "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
         if event is None:
@@ -1123,7 +1196,7 @@ class Inbox:
 
     def terminal_event(self, run_id: str) -> dict[str, Any] | None:
         with self._session() as db:
-            row = db.execute("SELECT id,run_id,profile,kind FROM events WHERE run_id=? AND kind IN "
+            row = db.execute("SELECT id,run_id,profile,kind FROM events WHERE run_id=? AND origin='watcher' AND kind IN "
                              "('run_finished','run_failed','run_cancelled','run_lost','run_interrupted') "
                              "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
             return dict(row) if row else None

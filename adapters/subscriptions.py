@@ -34,7 +34,8 @@ def revalidate_subscription(subscription: dict[str, Any], keys: KeyStore, inbox,
     profile, run_id = subscription.get("profile"), subscription.get("run_id")
     if (not isinstance(profile, str) or not isinstance(run_id, str) or
             not record.scopes.profile_allowed(profile) or
-            ("inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets)):
+            ("inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets) or
+            any(name in record.scopes.deny_tools for name in ("inbox_poll", "events/list", "events/subscribe"))):
         return None
     watch = inbox.get_watch(run_id)
     if (not watch or watch.get("run_id") != run_id or watch.get("profile") != profile or
@@ -57,7 +58,8 @@ def bind_subscription(store, record, *, run_id: str, profile: str, callback_url:
     now = time.time() if now is None else now
     if record.disabled or record.expired(now) or not record.scopes.profile_allowed(profile):
         return False
-    if "inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets:
+    if ("inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets or
+            any(name in record.scopes.deny_tools for name in ("inbox_poll", "events/list", "events/subscribe"))):
         return False
     store.upsert_subscription(subscription_id=subscription_id, run_id=run_id, profile=profile,
                               owner_key_id=record.id, key_fingerprint=owner_fingerprint(record.hash),

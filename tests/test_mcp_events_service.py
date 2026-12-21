@@ -51,7 +51,8 @@ def test_authenticated_rpc_list_subscribe_refresh_unsubscribe(happ, tmp_path, mo
     assert "result" in sub_response, sub_response
     sub = sub_response["result"]
     assert sub["id"].startswith("sub_") and sub["refreshBefore"].endswith("Z")
-    assert len(calls) == 1 and calls[0][2]["webhook-id"] == "verification"
+    assert len(calls) == 1 and calls[0][2]["webhook-id"].startswith("msg_verification_")
+    assert set(json.loads(calls[0][1])) == {"type", "challenge"}
     assert rpc("events/subscribe", _params())["result"] == sub
     assert len(calls) == 1
     assert rpc("events/unsubscribe", {"name": "hermes.run.settled", "arguments": _params()["arguments"],
@@ -79,3 +80,72 @@ def test_foreign_profile_and_non_owned_run_are_denied(tmp_path):
     with pytest.raises(PermissionError):
         service.subscribe(principal, _params(arguments={"run_id": "run_foreign", "profile": "default"}))
     assert not calls
+
+def test_refresh_secret_change_reverifies(tmp_path):
+    _box, _keys, _rec, _token, calls, service, principal = _setup(tmp_path)
+    original = service.subscribe(principal, _params())
+    secret = "whsec_" + base64.b64encode(b"new-synthetic-key-for-callback-challenge").decode()
+    params = _params()
+    params["delivery"]["secret"] = secret
+    assert service.subscribe(principal, params)["id"] == original["id"]
+    assert len(calls) == 2
+    assert calls[0][2]["webhook-id"] != calls[1][2]["webhook-id"]
+
+
+def test_bad_url_and_revocation_during_verification(tmp_path):
+    box, keys, rec, _token, calls, service, principal = _setup(tmp_path)
+    params = _params()
+    params["delivery"]["url"] = "http://callback.example"
+    with pytest.raises(ValueError):
+        service.subscribe(principal, params)
+    assert not calls
+
+    def revoke(_url, body, _headers, **kw):
+        keys.revoke(rec.id)
+        return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()
+
+    service.post = revoke
+    with pytest.raises(PermissionError):
+        service.subscribe(principal, _params())
+    with box._session() as db:
+        assert db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0] == 0
+
+
+def test_create_app_opt_in_and_synthetic_http_delivery(home):
+    from hermcp.app import create_app
+    from hermcp.settings import load_settings
+
+    env = {"HERMES_HOME": str(home), "HERMCP_ALLOWED_HOSTS": "testserver"}
+    disabled = create_app(load_settings(env))
+    assert disabled.events_service is None and disabled.delivery_worker is None
+    blocked = create_app(load_settings({**env, "HERMCP_MCP_EVENTS": "1", "HERMCP_INBOX_WATCHER": "0"}))
+    assert blocked.events_service is None and blocked.delivery_worker is None
+    enabled = create_app(load_settings({**env, "HERMCP_MCP_EVENTS": "1"}))
+    key, token = enabled.keystore.create("event-test", Scopes(toolsets=["inbox"], profiles=["default"]))
+    _other, other_token = enabled.keystore.create("non-event-test", Scopes(toolsets=["status"]))
+    box = enabled.events_service.inbox
+    box.add_watch(run_id="run_owned", profile="default", session_id="session", key_id=key.id, key_name=key.name)
+    sent = []
+
+    def post(url, body, headers, **options):
+        sent.append((url, json.loads(body), headers))
+        msg = json.loads(body)
+        return (200, json.dumps({"challenge": msg["challenge"]}).encode()) if msg.get("type") == "verification" else (204, b"")
+
+    enabled.events_service.post = enabled.delivery_worker.post = post
+    client = TestClient(enabled.app)
+
+    def rpc(method, params=None, bearer=token):
+        return client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+                           headers={"Authorization": f"Bearer {bearer}"}).json()
+
+    assert rpc("initialize")["result"]["capabilities"]["events"] == {}
+    assert "events" not in rpc("initialize", bearer=other_token)["result"]["capabilities"]
+    assert rpc("events/list", bearer=other_token)["error"]["code"] == -32003
+    assert rpc("events/subscribe", _params())["result"]["id"].startswith("sub_")
+    box.push_system(kind="run_finished", summary="private", run_id="run_owned", profile="default",
+                    requester=key.name, dedupe_key="done")
+    box.update_watch("run_owned", done=True, last_status="completed")
+    assert enabled.delivery_worker.tick()
+    assert len(sent) == 2 and sent[-1][1]["data"]["status"] == "completed"
+    assert not enabled.delivery_worker.tick()

@@ -1,0 +1,117 @@
+"""Durable delivery, retry, lease recovery and authorization without real network I/O."""
+import base64
+import hashlib
+import hmac
+import json
+import time
+
+import pytest
+
+from hermcp.adapters.inbox_store import Inbox
+from hermcp.adapters.mcp_events_worker import DeliveryWorker, MAX_ATTEMPTS
+from hermcp.adapters.subscriptions import bind_subscription
+from hermcp.keys import KeyStore
+from hermcp.scopes import Scopes
+
+
+SECRET = "whsec_" + base64.b64encode(b"synthetic-worker-key-for-tests-only").decode()
+
+
+def setup_delivery(tmp_path):
+    box = Inbox(tmp_path / "inbox.db")
+    keys = KeyStore(tmp_path / "keys.json")
+    key, _ = keys.create("test", Scopes(toolsets=["inbox"], profiles=["default"]))
+    box.add_watch(run_id="run_test", profile="default", session_id="session", key_id=key.id, key_name=key.name)
+    now = time.time()
+    bind_subscription(box, key, run_id="run_test", profile="default",
+                      callback_url="https://callback.invalid/hook", signing_secret=SECRET,
+                      subscription_id="sub_test", now=now, expires_at=now + 1000)
+    box.push_system(kind="run_finished", summary="never in payload", run_id="run_test", profile="default",
+                    requester=key.name, dedupe_key="done")
+    box.update_watch("run_test", last_status="completed", done=True)
+    return box, keys, key, [time.time() + 1]
+
+
+def receipt(box):
+    with box._session() as db:
+        return dict(db.execute("SELECT * FROM delivery_receipts").fetchone())
+
+
+def test_retry_restart_stable_identity_and_signed_body(tmp_path):
+    box, keys, _key, now = setup_delivery(tmp_path)
+    sent = []
+
+    def post(url, body, headers, **options):
+        sent.append((url, body, headers, options))
+        return (503 if len(sent) == 1 else 204), b""
+
+    work = DeliveryWorker(box, keys, post=post, clock=lambda: now[0])
+    assert work.tick()
+    assert not work.tick()
+    now[0] += 6
+    reopened = Inbox(box.path)
+    work = DeliveryWorker(reopened, keys, post=post, clock=lambda: now[0])
+    assert work.tick()
+    assert not work.tick()
+    assert receipt(reopened)["outcome"] == "delivered"
+    assert receipt(reopened)["attempts"] == 2
+    assert sent[0][1] == sent[1][1]
+    assert sent[0][2]["webhook-id"] == sent[1][2]["webhook-id"]
+    assert sent[0][2]["webhook-timestamp"] != sent[1][2]["webhook-timestamp"]
+    for _url, body, headers, _ in sent:
+        assert json.loads(body)["data"] == {"run_id": "run_test", "profile": "default", "status": "completed"}
+        assert b"never in payload" not in body
+        data = b".".join((headers["webhook-id"].encode(), headers["webhook-timestamp"].encode(), body))
+        assert headers["webhook-signature"] == "v1," + base64.b64encode(
+            hmac.digest(base64.b64decode(SECRET[6:]), data, hashlib.sha256)).decode()
+
+
+def test_crash_recovery_and_stale_lease_cannot_settle(tmp_path):
+    box, keys, _key, now = setup_delivery(tmp_path)
+    first = box.claim_delivery(now=now[0], lease_s=2)
+    assert first and first["attempts"] == 1
+    other = Inbox(box.path)
+    assert other.claim_delivery(now=now[0] + 1) is None
+    now[0] += 3
+    second = other.claim_delivery(now=now[0])
+    assert second["attempts"] == 2
+    assert first["lease_token"] != second["lease_token"]
+    assert not box.finish_delivery(first, now=now[0], outcome="delivered")
+    assert other.finish_delivery(second, now=now[0], outcome="delivered", response_code=200)
+    assert receipt(other)["attempts"] == 2
+
+
+@pytest.mark.parametrize("reason", ["revoked", "unsubscribed", "expired", "rotated", "scope"])
+def test_delivery_fails_closed(tmp_path, reason):
+    box, keys, key, now = setup_delivery(tmp_path)
+    if reason == "revoked":
+        keys.revoke(key.id)
+    elif reason == "unsubscribed":
+        box.unsubscribe("sub_test", owner_key_id=key.id)
+    elif reason == "expired":
+        now[0] += 1001
+    elif reason == "rotated":
+        with keys._write_lock():
+            keys._keys[key.id].hash = "f" * 64
+            keys._save()
+    else:
+        with keys._write_lock():
+            keys._keys[key.id].scopes = Scopes(toolsets=["status"])
+            keys._save()
+
+    def post(*args, **kwargs):
+        pytest.fail("Unauthorized callback attempted")
+
+    assert DeliveryWorker(box, keys, post=post, clock=lambda: now[0]).tick()
+    assert receipt(box)["outcome"] == "cancelled"
+
+
+def test_retries_bounded(tmp_path):
+    box, keys, _key, now = setup_delivery(tmp_path)
+    work = DeliveryWorker(box, keys, post=lambda *args, **kw: (503, b""), clock=lambda: now[0])
+    for _ in range(MAX_ATTEMPTS):
+        assert work.tick()
+        now[0] += 61 if _ < 3 else 301
+    assert receipt(box)["outcome"] == "failed"
+    assert receipt(box)["attempts"] == MAX_ATTEMPTS
+    assert not work.tick()

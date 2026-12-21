@@ -7,10 +7,7 @@ request, where there is one). `CONTRIBUTING.md` explains how to keep this file c
 
 ## [Unreleased]
 
-- Add durable MCP Events terminal-delivery outbox and retained-watch authorization primitives for PR #125.
-
-
-- Add an internal one-run MCP event subscription ledger with owner-scoped refresh/unsubscribe and current-key revalidation; no RPC or callback delivery is enabled.
+- Add opt-in MCP Events for owned terminal Hermes run watches: signed callback verification, DNS-pinned HTTPS, durable leased delivery with bounded retries, key revalidation, and private receipts; disabled by default (PR #125).
 
 ### Added
 - Manual Kanban triage via `kanban_decompose` (native fan-out or single-task promotion) and `kanban_specify` (single-task promotion), including explicit board selection, command-only dry-run, native outcomes and observed status. Both require unrestricted write scope; native guards prevent repeated promotion. ([`7b827f0`](https://github.com/HearthCore/hermcp/commit/7b827f0139b5346cb9662fbd4e500ea61d344c20), [#118](https://github.com/HearthCore/hermcp/issues/118), [#119](https://github.com/HearthCore/hermcp/pull/119))
