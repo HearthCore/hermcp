@@ -65,13 +65,13 @@ def test_terminal_watch_accepts_retained_event_and_outbox_is_durable_deduped(tmp
                               subscription_id=sub["subscription_id"])
     row = box.get_subscription("sub_terminal", owner_key_id=key.id)
     assert revalidate_subscription(row, keys, box)
-    assert box.enqueue_terminal_deliveries(event["id"]) == 1
     assert box.enqueue_terminal_deliveries(event["id"]) == 0
     reopened = Inbox(tmp_path / "inbox.db")
     with reopened._session() as db:
         out = db.execute("SELECT payload,state,attempts FROM event_outbox WHERE subscription_id=? AND event_id=?",
                          ("sub_terminal", event["id"])).fetchone()
     assert out["state"] == "pending" and out["attempts"] == 0
+    assert out["payload"] == '{"run_id":"run_A","profile":"default","status":"completed"}'
     assert "private output" not in out["payload"]
     assert not revalidate_subscription({**row, "expires_at": 0}, keys, reopened, now=time.time())
     keys.revoke(key.id)
@@ -79,18 +79,57 @@ def test_terminal_watch_accepts_retained_event_and_outbox_is_durable_deduped(tmp
 
 
 def test_pending_outbox_survives_unsubscribe_and_cascades_no_pending_loss(tmp_path):
-    box, key = Inbox(tmp_path / "inbox.db"), _key(tmp_path)[1]
+    box = Inbox(tmp_path / "inbox.db")
+    keys, key = _key(tmp_path)
     _watch(box, key)
-    box.upsert_subscription(subscription_id="sub_keep", run_id="run_A", profile="default", owner_key_id=key.id,
-                            key_fingerprint="a" * 64, callback_url="https://callback.invalid/hook",
-                            signing_secret="whsec_fake", expires_at=time.time() + 600)
     event = box.push_system(kind="run_finished", summary="done", run_id="run_A", profile="default",
                             requester=key.name, dedupe_key="run_A:done")
     box.update_watch("run_A", last_status="completed", done=True)
     assert box.enqueue_terminal_deliveries(event["id"]) == 0
-    assert box.unsubscribe("sub_keep", owner_key_id=key.id)
-    with box._session() as db:
+    assert bind_subscription(box, key, run_id="run_A", profile="default", callback_url="https://callback.invalid/hook",
+                             signing_secret="whsec_fake", expires_at=time.time() + 600, subscription_id="sub_keep")
+    reopened = Inbox(tmp_path / "inbox.db")
+    assert reopened.unsubscribe("sub_keep", owner_key_id=key.id)
+    assert not reopened.unsubscribe("sub_keep", owner_key_id=key.id)
+    row = reopened.get_subscription("sub_keep", owner_key_id=key.id, include_unsubscribed=True)
+    assert row and row["unsubscribed_at"]
+    assert not revalidate_subscription(row, keys, reopened)
+    with reopened._session() as db:
         assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id='sub_keep'").fetchone()
+        assert db.execute("SELECT unsubscribed_at FROM subscriptions WHERE id='sub_keep'").fetchone()[0] is not None
+
+
+
+def test_existing_cascade_schema_migrates_without_losing_pending_delivery(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "legacy.db"
+    box = Inbox(path)
+    keys, key = _key(tmp_path)
+    _watch(box, key)
+    box.upsert_subscription(subscription_id="sub_legacy", run_id="run_A", profile="default", owner_key_id=key.id,
+                           key_fingerprint=owner_fingerprint(key.hash), callback_url="https://callback.invalid/hook",
+                           signing_secret="whsec_fake", expires_at=time.time() + 600)
+    event = box.push_system(kind="run_finished", summary="done", run_id="run_A", profile="default",
+                            requester=key.name, dedupe_key="run_A:done")
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("CREATE TABLE old_outbox (subscription_id TEXT REFERENCES subscriptions(id) ON DELETE CASCADE, "
+                   "event_id INTEGER REFERENCES events(id) ON DELETE CASCADE, payload TEXT NOT NULL, "
+                   "state TEXT NOT NULL, attempts INTEGER NOT NULL, next_attempt_at REAL NOT NULL, "
+                   "created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(subscription_id,event_id))")
+        db.execute("INSERT INTO old_outbox SELECT ?,?, '{}','pending',0,?,?,?", ("sub_legacy", event["id"], time.time(), time.time(), time.time()))
+        db.execute("ALTER TABLE event_outbox RENAME TO fresh_outbox")
+        db.execute("ALTER TABLE old_outbox RENAME TO event_outbox")
+        db.execute("DROP TABLE fresh_outbox")
+    migrated = Inbox(path)
+    with migrated._session() as db:
+        assert db.execute("PRAGMA foreign_key_list(event_outbox)").fetchall() == []
+        assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id='sub_legacy'").fetchone()
+        assert db.execute("PRAGMA foreign_key_list(subscriptions)").fetchall() == []
+    assert migrated.unsubscribe("sub_legacy", owner_key_id=key.id)
+    with migrated._session() as db:
+        assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id='sub_legacy'").fetchone()
 
 
 

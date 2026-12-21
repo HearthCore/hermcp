@@ -211,17 +211,30 @@ class Inbox:
             id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
             profile TEXT NOT NULL, owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL,
             callback_url TEXT NOT NULL, signing_secret TEXT NOT NULL, expires_at REAL NOT NULL,
-            created_at REAL NOT NULL, updated_at REAL NOT NULL,
+            created_at REAL NOT NULL, updated_at REAL NOT NULL, unsubscribed_at REAL,
             UNIQUE(run_id, owner_key_id))""")
+        sub_cols = {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}
+        if "unsubscribed_at" not in sub_cols:
+            db.execute("ALTER TABLE subscriptions ADD COLUMN unsubscribed_at REAL")
         db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_expiry ON subscriptions(expires_at)")
         db.execute("""CREATE TABLE IF NOT EXISTS event_outbox (
             subscription_id TEXT NOT NULL, event_id INTEGER NOT NULL,
             payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
             attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL,
             created_at REAL NOT NULL, updated_at REAL NOT NULL,
-            PRIMARY KEY(subscription_id,event_id),
-            FOREIGN KEY(subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE,
-            FOREIGN KEY(event_id) REFERENCES events(id) ON DELETE CASCADE)""")
+            PRIMARY KEY(subscription_id,event_id))""")
+        # Older experimental schemas used cascading foreign keys, which could erase pending work.
+        fk_rows = db.execute("PRAGMA foreign_key_list(event_outbox)").fetchall()
+        if fk_rows:
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("ALTER TABLE event_outbox RENAME TO event_outbox_cascade_legacy")
+            db.execute("""CREATE TABLE event_outbox (
+                subscription_id TEXT NOT NULL, event_id INTEGER NOT NULL, payload TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at REAL NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                PRIMARY KEY(subscription_id,event_id))""")
+            db.execute("INSERT OR IGNORE INTO event_outbox SELECT * FROM event_outbox_cascade_legacy")
+            db.execute("DROP TABLE event_outbox_cascade_legacy")
         db.execute("""CREATE TABLE IF NOT EXISTS delivery_receipts (
             subscription_id TEXT NOT NULL, event_id INTEGER NOT NULL,
             outcome TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -840,26 +853,36 @@ class Inbox:
             if old and old["id"] != subscription_id:
                 raise ToolError("subscription_conflict", "owner already has a subscription for this run")
             db.execute("""INSERT INTO subscriptions
-                (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(run_id,owner_key_id) DO UPDATE SET
-                key_fingerprint=excluded.key_fingerprint,callback_url=excluded.callback_url,
-                signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,updated_at=excluded.updated_at""",
+                (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at,unsubscribed_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(run_id,owner_key_id) DO UPDATE SET
+                id=excluded.id,key_fingerprint=excluded.key_fingerprint,callback_url=excluded.callback_url,
+                signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,updated_at=excluded.updated_at,
+                unsubscribed_at=NULL""",
                 (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret,
                  expires_at, now, now))
+            if watch["done"]:
+                self._enqueue_watch_terminal(db, run_id, now)
         return subscription_id
 
-    def get_subscription(self, subscription_id: str, *, owner_key_id: str, now: float | None = None) -> dict[str, Any] | None:
-        """Return internal subscription credentials only to the caller that already holds this owner identity."""
+    def get_subscription(self, subscription_id: str, *, owner_key_id: str, now: float | None = None,
+                         include_unsubscribed: bool = False) -> dict[str, Any] | None:
+        """Return internal subscription credentials only to the caller that holds this owner identity."""
         now = time.time() if now is None else now
+        active_clause = "" if include_unsubscribed else " AND unsubscribed_at IS NULL"
         with self._session() as db:
-            row = db.execute("SELECT * FROM subscriptions WHERE id=? AND owner_key_id=? AND expires_at>?",
+            row = db.execute("SELECT * FROM subscriptions WHERE id=? AND owner_key_id=? AND expires_at>?" + active_clause,
                              (subscription_id, owner_key_id, now)).fetchone()
             return dict(row) if row else None
 
     def unsubscribe(self, subscription_id: str, *, owner_key_id: str) -> bool:
         with self._session() as db:
-            return db.execute("DELETE FROM subscriptions WHERE id=? AND owner_key_id=?",
-                              (subscription_id, owner_key_id)).rowcount == 1
+            row = db.execute("SELECT id FROM subscriptions WHERE id=? AND owner_key_id=? AND unsubscribed_at IS NULL",
+                             (subscription_id, owner_key_id)).fetchone()
+            if row is None:
+                return False
+            db.execute("UPDATE subscriptions SET unsubscribed_at=? WHERE id=? AND owner_key_id=?",
+                       (time.time(), subscription_id, owner_key_id))
+            return True
 
     def settle_watches(self, now: float | None = None) -> int:
         """Watch housekeeping: close watches past their TTL, drop done ones past their retention.
@@ -894,8 +917,6 @@ class Inbox:
                 changed = db.execute("UPDATE watches SET done=1, done_at=? WHERE run_id=?", (time.time(), run_id)).rowcount
             if changed:
                 self._enqueue_watch_terminal(db, run_id, time.time())
-                db.execute("DELETE FROM subscriptions WHERE run_id=? AND id NOT IN "
-                           "(SELECT subscription_id FROM event_outbox WHERE state='pending')", (run_id,))
 
     @staticmethod
     def _enqueue_watch_terminal(db: sqlite3.Connection, run_id: str, now: float) -> int:
@@ -904,9 +925,15 @@ class Inbox:
                            "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
         if event is None:
             return 0
-        payload = json.dumps({"run_id": run_id, "profile": event["profile"], "status": event["kind"]}, separators=(",", ":"))
-        rows = db.execute("SELECT id FROM subscriptions WHERE run_id=? AND profile=? AND expires_at>?",
-                          (run_id, event["profile"], now)).fetchall()
+        payload = json.dumps({"run_id": run_id, "profile": event["profile"],
+                              "status": {"run_finished": "completed", "run_failed": "failed",
+                                        "run_cancelled": "cancelled", "run_lost": "lost",
+                                        "run_interrupted": "interrupted"}[event["kind"]]}, separators=(",", ":"))
+        rows = db.execute("""SELECT s.id FROM subscriptions AS s
+            JOIN watches AS w ON w.run_id=s.run_id
+            WHERE s.run_id=? AND s.profile=? AND s.expires_at>? AND s.unsubscribed_at IS NULL
+              AND w.profile=s.profile AND w.key_id=s.owner_key_id AND w.expires_at>?""",
+                          (run_id, event["profile"], now, now)).fetchall()
         for r in rows:
             db.execute("INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,state,attempts,"
                        "next_attempt_at,created_at,updated_at) VALUES(?,?,?,'pending',0,?,?,?)",

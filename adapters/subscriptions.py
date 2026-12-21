@@ -41,6 +41,10 @@ def revalidate_subscription(subscription: dict[str, Any], keys: KeyStore, inbox,
             watch.get("key_id") != key_id or watch.get("expires_at", 0) <= now or
             subscription.get("expires_at", 0) <= now or subscription.get("unsubscribed_at")):
         return None
+    if not record.scopes.profile_allowed(profile):
+        return None
+    if "inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets:
+        return None
     if not watch.get("done"):
         return record
     terminal = inbox.terminal_event(run_id)
