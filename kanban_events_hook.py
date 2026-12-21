@@ -48,23 +48,30 @@ COMMENT_KIND = "commented"
 BATCH = 200
 # A row that keeps failing is retried this many times before the cursor steps over it.
 MAX_ATTEMPTS = 5
-# The status a kernel row lands the card in, when the row itself does not name it.
+# The status a kernel row lands the card in, when the row itself does not name it. The slice owns the
+# authoritative table (``adapters.kanban_events._KIND_STATUS``); this copy is only the fallback for a
+# checkout where the slice is absent, so the two can never disagree about a claim or a create.
 _KIND_STATUS: dict[str, str] = {
     "promoted": "ready",
     "promoted_manual": "ready",
+    "unblocked": "ready",
+    "claimed": "running",
     "completed": "done",
     "review_requested": "review",
     "review_reopened": "ready",
-    "changes_requested": "ready",
     "blocked": "blocked",
+    "block_loop_detected": "triage",
+    "dependency_wait": "todo",
     "scheduled": "scheduled",
     "archived": "archived",
-    "created": "triage",
 }
 # Payload fields that name the status a row lands in, in priority order.
 _PAYLOAD_STATUS = ("status", "retry_status", "resume_status", "to_status")
 # Payload fields that name the status the card had before the row.
 _PAYLOAD_PRIOR = ("from_status", "previous_status")
+# The status a card holds before its first row: ``create_task`` writes the ``created`` row in the same
+# transaction that inserts the card, so no earlier row can name it.
+BEFORE_FIRST = "triage"
 # Ledger table for the per-board cursor: one row per board, nothing else.
 CURSOR_TABLE = "kanban_ingest"
 
@@ -96,25 +103,50 @@ def _first_str(data: dict[str, Any], fields) -> str | None:
     return None
 
 
+def _slice():
+    """The slice module (``adapters.kanban_events``), or None when it is not on this branch.
+
+    Resolved through the package the adapter itself lives in, so it works however the plugin is
+    mounted (``hermcp`` or ``hermes_plugins.<slug>``).
+    """
+    try:
+        from .adapters import kanban_events as slice_
+
+        return slice_
+    except Exception:  # noqa: BLE001 - the slice is not on this branch
+        return None
+
+
 def _landed_status(row: sqlite3.Row) -> str | None:
     """The status kernel row ``row`` landed the card in, or None when the row did not move it.
 
     A row that names its own landing (``status``/``retry_status``/``resume_status``) or whose kind
-    implies one (``completed`` -> ``done``, ``promoted`` -> ``ready``, …) is authoritative. A row
-    that names nothing (``claimed``, ``heartbeat``, ``commented``, …) did not move the card: it
-    reports no landing, never the card's current column, which may be several transitions ahead.
+    implies one (``completed`` -> ``done``, ``claimed`` -> ``running``, …) is authoritative. A row
+    that names nothing (``heartbeat``, ``commented``, …) did not move the card: it reports no
+    landing, never the card's current column, which may be several transitions ahead.
+
+    The slice owns that table (``adapters.kanban_events._KIND_STATUS``); the local copy below is
+    only the fallback for a checkout without the slice, so the two can never disagree about a claim.
     """
     data = _payload(row["payload"]) or {}
+    slice_ = _slice()
+    if slice_ is not None:
+        return slice_._status_of(row["kind"], data)
     return _KIND_STATUS.get(row["kind"]) or _first_str(data, _PAYLOAD_STATUS)
 
 
 def _prior_before(con: sqlite3.Connection, row: sqlite3.Row) -> str | None:
     """The status the card held immediately before row ``row``, from the card's own history.
 
-    The newest earlier row that moved the card is authoritative; a row that did not move it (claim,
-    heartbeat, comment) is transparent — its own ``from_status``/``previous_status`` when it names
-    one, else the answer for the row before it.
+    The slice replays the card's earlier rows oldest→newest and keeps the last landing each one made
+    (``adapters.kanban_events._previous_status``): a row that did not move the card (claim, heartbeat,
+    comment) is transparent there, and the card's own ``created`` row is the first row rather than a
+    transition out of nothing. This adapter must not keep a second, divergent copy of that rule — a
+    stale table here is exactly what made every claim report the create's landing.
     """
+    slice_ = _slice()
+    if slice_ is not None:
+        return slice_._previous_status(None, row["task_id"], None, row["id"], con=con)
     try:
         earlier = con.execute(
             "SELECT id, task_id, kind, payload FROM task_events WHERE task_id=? AND id<? ORDER BY id DESC LIMIT 1",
@@ -123,7 +155,7 @@ def _prior_before(con: sqlite3.Connection, row: sqlite3.Row) -> str | None:
     except sqlite3.Error:
         return None
     if earlier is None:
-        return None
+        return BEFORE_FIRST
     moved = _landed_status(earlier)
     if moved is not None:
         return moved

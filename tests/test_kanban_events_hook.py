@@ -93,7 +93,7 @@ def test_a_moved_row_reports_its_landing_and_where_it_came_from(board, box):
     rec = Recorder()
     hook.ingest_board(box, BOARD, board, rec)
     assert [(c["status"], c["previous_status"]) for c in rec.calls] == [
-        ("triage", None), ("ready", "triage"), ("running", "ready"), ("done", "running"),
+        ("triage", "triage"), ("ready", "triage"), ("running", "ready"), ("done", "running"),
     ]
 
 
@@ -106,10 +106,12 @@ def test_a_row_that_did_not_move_the_card_reports_no_transition(board, box):
     rec = Recorder()
     hook.ingest_board(box, BOARD, board, rec)
     assert [(c["kind"], c["status"], c["previous_status"]) for c in rec.calls] == [
-        ("created", "triage", None),
-        ("claimed", "triage", "triage"),
-        ("heartbeat", "triage", "triage"),
-        ("completed", "done", "triage"),
+        ("created", "triage", "triage"),
+        # The claim is a real landing (``running``) and the heartbeat did not move the card: it
+        # reports the status the card already had on both sides, so the producer's guard suppresses it.
+        ("claimed", "running", "triage"),
+        ("heartbeat", "running", "running"),
+        ("completed", "done", "running"),
     ]
 
 

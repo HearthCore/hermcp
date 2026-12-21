@@ -14,16 +14,18 @@ Two event names, one exact selector kind (``kanban_card`` with the keys ``board`
   the current key's profile scope may see it, ``author_id``. Never the comment body, never a command.
 
 Where the events come from: Hermes' Kanban kernel already records every status landing and every
-comment in the card's own ``task_events`` table. This slice does not poll that table. It reads the
-row a write just created, at the write itself, and appends it to the ledger:
+comment in the card's own ``task_events`` table. This slice does not poll that table. The shared
+ingestion adapter (``kanban_events_hook``, driven by the existing Run Watcher tick) reads the new
+rows and hands each one to this module's producer:
 
 * :func:`emit_status_change` / :func:`emit_comment` are the two producer calls. They take the
   kernel's own ``task_events`` id (and, for a comment, the comment id), so retrying the same write
   produces the same ledger identity and nothing is emitted twice.
-* :func:`hermes_kanban_hook` is the one adapter call the integration owner places at the native
-  Kanban ingestion boundary. It is best effort and never raises, so a ledger problem cannot fail a
-  card write. The status before the write is read from the board database, because the kernel's
-  ``status`` event row does not carry it.
+* :func:`hermes_kanban_hook` is the one adapter call the shared ingestion makes per kernel row. It is
+  best effort and never raises, so a ledger problem cannot fail a card write. The status before the
+  write is read from the card's own earlier rows, because the kernel's ``status`` event row does not
+  carry it; the adapter takes those facts from this module (:func:`_status_of`,
+  :func:`_previous_status`) rather than keeping a second table that could drift.
 
 A write hermcp itself makes (``kanban_comment``) goes through the same producer call, so an MCP
 comment and a native comment look identical to a subscriber.
