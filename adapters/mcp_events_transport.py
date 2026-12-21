@@ -1,6 +1,8 @@
 """DNS-pinned HTTPS transport for MCP event callbacks (stdlib only)."""
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import http.client
 import ipaddress
 import socket
@@ -26,7 +28,8 @@ def canonicalize_url(url: str) -> tuple[str, str, int, str]:
             raise ValueError
         host = parts.hostname
         port = parts.port or 443
-        if not host or port < 1 or port > 65535 or "\\" in parts.netloc or "%" in host:
+        if (not host or parts.port == 0 or port < 1 or port > 65535 or "\\" in parts.netloc or "%" in host or
+                any(ord(c) < 32 or ord(c) == 127 for c in url)):
             raise ValueError
         host = host.encode("idna").decode("ascii").lower()
         if len(host) > 253 or not all(label and len(label) <= 63 and label[0].isalnum() and label[-1].isalnum() and all(c.isalnum() or c == "-" for c in label) for label in host.rstrip(".").split(".")):
@@ -51,10 +54,14 @@ def _resolve(host: str, port: int):
     validated = []
     try:
         for family, socktype, proto, _canon, sockaddr in answers:
-            address = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
+            address = ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0])
             if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
                 raise ValueError
-            if not address.is_global:
+            # Keep the deny policy explicit rather than relying only on the
+            # Python version's evolving is_global classifications.
+            if (address.is_private or address.is_link_local or address.is_loopback or
+                    address.is_reserved or address.is_multicast or address.is_unspecified or
+                    not address.is_global):
                 raise ValueError
             validated.append((family, socktype, proto, sockaddr))
     except (ValueError, IndexError, TypeError):
@@ -65,15 +72,27 @@ def _resolve(host: str, port: int):
 def post(url: str, body: bytes, headers: dict[str, str], *, timeout: float = DEFAULT_TIMEOUT,
          max_response: int = MAX_RESPONSE) -> tuple[int, bytes]:
     """POST to one validated numeric endpoint; never proxy or follow redirects."""
-    if not 0 < timeout <= 30 or not 0 <= max_response <= MAX_RESPONSE:
+    if (not 0 < timeout <= 30 or not 0 <= max_response <= MAX_RESPONSE or
+            not isinstance(body, bytes) or len(body) > MAX_RESPONSE or not isinstance(headers, dict)):
         raise TransportError("Invalid callback transport bounds")
+    start = time.monotonic()
+    deadline = start + timeout
     canonical, host, port, target = canonicalize_url(url)
-    endpoints = _resolve(host, port)
-    deadline = time.monotonic() + timeout
+    # getaddrinfo is synchronous, so isolate it behind a worker and bound its wait.
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(_resolve, host, port)
+    try:
+        endpoints = future.result(timeout=max(0.01, deadline - time.monotonic()))
+    except concurrent.futures.TimeoutError:
+        future.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise TransportError("Callback DNS resolution timed out") from None
+    else:
+        pool.shutdown(wait=True)
     context = ssl.create_default_context()
     error = "Callback request failed"
     for family, socktype, proto, sockaddr in endpoints:
-        raw = wrapped = None
+        raw = wrapped = conn = response = None
         try:
             raw = socket.socket(family, socktype, proto)
             raw.settimeout(max(0.01, deadline - time.monotonic()))
@@ -96,16 +115,34 @@ def post(url: str, body: bytes, headers: dict[str, str], *, timeout: float = DEF
             response = conn.getresponse()
             if 300 <= response.status < 400:
                 raise TransportError("Callback redirect rejected")
-            data = response.read(max_response + 1)
-            if len(data) > max_response:
-                raise TransportError("Callback response too large")
-            return response.status, data
+            chunks = []
+            size = 0
+            while True:
+                remaining = max_response + 1 - size
+                if remaining <= 0:
+                    raise TransportError("Callback response too large")
+                chunk = response.read(min(8192, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > max_response:
+                    raise TransportError("Callback response too large")
+                if time.monotonic() >= deadline:
+                    raise TransportError("Callback request timed out")
+            return response.status, b"".join(chunks)
         except TransportError:
             raise
         except (OSError, ssl.SSLError, http.client.HTTPException):
             error = "Callback request failed"
         finally:
-            if wrapped is not None:
+            if response is not None:
+                with contextlib.suppress(Exception):
+                    response.close()
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+            elif wrapped is not None:
                 wrapped.close()
             elif raw is not None:
                 raw.close()
