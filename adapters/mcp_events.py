@@ -154,3 +154,10 @@ def signed_delivery(subscription_id: str, secret: str, event: dict, signed_at: i
     return body, {"Content-Type": "application/json", "webhook-id": event_id,
                   "webhook-timestamp": stamp, "webhook-signature": f"v1,{signature}",
                   "X-MCP-Subscription-Id": subscription_id}
+
+
+# Session registrations (#130). Installed here, after every definition above exists, so the
+# producer module can import this one normally instead of racing a half-initialised module.
+from . import session_events  # noqa: E402 - deliberately last: it depends on everything above
+
+SELECTORS.update(session_events.registrations())
