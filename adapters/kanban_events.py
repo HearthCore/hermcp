@@ -51,6 +51,22 @@ from .inbox_store import Inbox
 
 log = logging.getLogger("hermcp.events")
 
+# The shared module installs this slice at its own end; when this module is the one that starts the
+# import, ``mcp_events`` has already finished by the time it imports us back, so the entry is
+# re-asserted here (a no-op in the normal direction). It is defined before any other import so the
+# shared module can always reach it, even mid-initialisation.
+_INSTALLED = False
+
+
+def _install_when_imported_first() -> None:
+    """Register this slice in the shared ``SELECTORS`` table, once per process."""
+    global _INSTALLED
+    if _INSTALLED:
+        return
+    _INSTALLED = True
+    _install_selector_kinds()
+
+
 STATUS_CHANGED = "hermes.kanban.task.status_changed"
 COMMENT_ADDED = "hermes.kanban.task.comment_added"
 KIND = "kanban_card"
@@ -123,6 +139,15 @@ def validate_selector(keys: dict) -> bool:
 def filter_keys(keys: dict) -> dict:
     """The exact card keys of a selector, without the optional status filter."""
     return {k: keys[k] for k in ("board", "card_id")}
+
+
+def selector_kind(keys: dict) -> str:
+    """The selector kind a subscription with these keys is stored under.
+
+    The shared fan-out joins on ``selector_kind = <kind key>`` and ``selector_keys = <its keys>``, so
+    a subscription that carries the optional status filter is stored under the filtered variant kind.
+    """
+    return KIND + ":" + FILTER if isinstance(keys, dict) and FILTER in keys else KIND
 
 
 # -- payload validators -------------------------------------------------------------------------
@@ -245,6 +270,47 @@ def card_status(board: str, card_id: str) -> str | None:
     return row["status"] if row is not None else None
 
 
+def _previous_status(board: str, card_id: str, landed: str, event_id: int | str | None = None) -> str | None:
+    """The status a card held before the kernel row ``event_id`` landed it in ``landed``.
+
+    The kernel's rows do not carry a uniform prior-status field: a dashboard drag writes
+    ``{"status": <landed>, "requested_status": …}``, ``promoted``/``review_requested``/``completed``
+    carry no status at all, and only some rows name a ``from_status``/``previous_status``. The card
+    row already holds the landed status, so the prior status is read from the card's own history: the
+    landed status of the newest *earlier* row that recorded one. ``None`` when there is no such row,
+    so a first-ever move reports nothing rather than inventing a from-value.
+    """
+    db = board_db_path(board)
+    if db is None:
+        return None
+    try:
+        con = _connect(db)
+        try:
+            if event_id is None:
+                rows = con.execute(
+                    "SELECT id, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 20",
+                    (card_id,),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT id, payload FROM task_events WHERE task_id = ? AND id < ? ORDER BY id DESC LIMIT 20",
+                    (card_id, int(event_id)),
+                ).fetchall()
+        finally:
+            con.close()
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    for row in rows:
+        data = _payload(row["payload"])
+        if not isinstance(data, dict):
+            continue
+        for field in ("from_status", "previous_status", *_PAYLOAD_STATUS):
+            prior = data.get(field)
+            if isinstance(prior, str) and prior in STATUSES and prior != landed:
+                return prior
+    return None
+
+
 # -- comment authors ----------------------------------------------------------------------------
 def _author_profile(author: str | None) -> str | None:
     """The profile a comment author belongs to, when the author names one (``hermcp:<profile>``)."""
@@ -254,33 +320,68 @@ def _author_profile(author: str | None) -> str | None:
     return author[len(prefix) :] if author.startswith(prefix) and len(author) > len(prefix) else None
 
 
-def author_profile(author: str | None, keystore=None) -> str | None:
+def _known_profile(name: str) -> bool:
+    """Whether a profile home exists for this name (``<home>/profiles/<name>``)."""
+    try:
+        return (_hermes_home() / "profiles" / name).is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def author_profile(author: str | None, keystore=None, key=None) -> str | None:
     """The profile a comment author acts in.
 
     ``hermcp:<profile>`` names the profile directly. ``hermcp:<key name>`` (what the MCP write tools
     stamp) is resolved through the key store: a key restricted to profiles acts in the one profile it
-    is bound to. An author that names neither stays unresolved, and then no key is told who wrote it.
+    is bound to. A name that is not a known profile is looked up in the key store first, so a key
+    called like a profile cannot shadow it. An author that names neither stays unresolved, and then no
+    key is told who wrote it.
+
+    ``key`` is the delivery-time key record. The shared worker hands the delivery check only that
+    record, never its store, so when the author names *this* key (by id or by name) the record's own
+    scopes answer — no store read, and no dependence on which home the process happens to run in.
     """
     named = _author_profile(author)
-    if named is not None:
-        return named
-    if keystore is None or not isinstance(author, str) or not author.startswith("hermcp:"):
+    if named is None:
         return None
+    if key is not None and named in (getattr(key, "id", None), getattr(key, "name", None)):
+        return key.scopes.bound_profile()
+    if _known_profile(named):
+        return named
+    if keystore is None:
+        return named
     try:
-        record = keystore.get(author[len("hermcp:") :])
+        record = keystore.get(named)
     except Exception:  # noqa: BLE001 - an unreadable key store resolves nothing
         return None
     return record.scopes.bound_profile()
 
 
-def _may_see_author(scopes, author: str | None, keystore=None) -> bool:
-    profile = author_profile(author, keystore)
-    return bool(profile) and scopes.profile_allowed(profile)
+def _may_see_author(key, author: str | None, keystore=None) -> bool:
+    """Whether this key may be told who wrote the comment.
+
+    The author's profile is resolved through the key store when the author names a key rather than a
+    profile, so a profile-restricted key still recognises its own writes (``hermcp:<key name>``).
+    """
+    profile = author_profile(author, keystore, key)
+    return bool(profile) and key.scopes.profile_allowed(profile)
 
 
 def _owns_card(key, assignee: str | None) -> bool:
     """A card without an assignee belongs to nobody in particular: only an unrestricted key sees it."""
     return key.scopes.profile_allowed(assignee) if assignee else key.scopes.all_profiles
+
+
+def _delivery_keystore(key):
+    """The key store the delivery path uses, so a key-named author resolves without one on the key.
+
+    The shared worker hands ``authorize_delivery`` only the key record, never its own ``KeyStore``,
+    and re-reading the store from process settings would be wrong (an embedded server or a test
+    points at its own home). So nothing is re-read here: :func:`author_profile` resolves the author
+    through the key record's own id, which the worker's key already carries. ``None`` therefore means
+    "no store needed", never "guess one".
+    """
+    return None
 
 
 # -- authorization ------------------------------------------------------------------------------
@@ -321,8 +422,9 @@ def authorize_delivery(inbox, key, keys: dict, event_name: str, payload: dict, n
     # ``author_id`` is optional payload data. The contract allows either dropping it for a key that
     # may not see the author's profile or refusing the delivery; the shared worker has no hook for
     # payload narrowing, so this slice refuses instead. The event stays in the ledger (source data)
-    # and the subscription keeps receiving events it is allowed to see in full.
-    if "author_id" in payload and not _may_see_author(key.scopes, payload["author_id"], getattr(key, "keystore", None)):
+    # and the subscription keeps receiving events it is allowed to see in full. The key store is the
+    # one the delivery worker holds, so a key named author resolves even without a keystore on the key.
+    if "author_id" in payload and not _may_see_author(key, payload["author_id"], getattr(key, "keystore", None) or _delivery_keystore(key)):
         return False
     return True
 
@@ -345,15 +447,34 @@ def registrations() -> dict[str, mcp_events.SelectorDefinition]:
 def _event_selectors(board: str, card_id: str, to_status: str | None = None) -> dict[str, dict]:
     """The selector mapping an event is filed under.
 
-    The shared fan-out matches a subscription's whole ``selector_keys`` against this mapping, so a
-    status event is filed under both the exact card selector and its status-filtered variant: a
-    subscription narrowed to one target status matches the latter, a plain card subscription the
-    former. Comment events carry no target status and are filed under the exact card selector alone.
+    The shared fan-out joins a subscription on ``selector_kind = <kind key>`` and
+    ``selector_keys = <its keys>``, so a status event is filed under both the exact card selector and
+    its status-filtered variant: a subscription narrowed to one target status matches the latter, a
+    plain card subscription the former. Comment events carry no target status and are filed under the
+    exact card selector alone.
     """
     filed = {KIND: {"board": board, "card_id": card_id}}
     if to_status is not None:
         filed[KIND + ":" + FILTER] = {"board": board, "card_id": card_id, FILTER: to_status}
     return filed
+
+
+def _install_filtered_variant() -> None:
+    """Register the status-filtered selector variant with the shared table.
+
+    The shared layer resolves a selector kind to exactly one definition and the fan-out joins a
+    subscription on ``selector_kind = <kind key>``, so the filtered variant needs its own kind entry
+    with the same definition. It is installed next to the plain kind and nowhere else.
+    """
+    shared = mcp_events._shared("hermcp.adapters.mcp_events")
+    shared.SELECTORS[KIND + ":" + FILTER] = definition()
+
+
+def _install_selector_kinds() -> None:
+    """Install both selector kinds of this slice: the exact card and its status-filtered variant."""
+    shared = mcp_events._shared("hermcp.adapters.mcp_events")
+    shared.SELECTORS.update(registrations())
+    _install_filtered_variant()
 
 
 def _status_of(kind: str, payload: dict | None) -> str | None:
@@ -502,7 +623,12 @@ def hermes_kanban_hook(
         landed = _status_of(kind, data) or status
         if landed is None:
             return
-        prior = previous_status if previous_status is not None else card_status(board, card_id)
+        if previous_status is not None:
+            prior = previous_status
+        else:
+            # The kernel's rows do not carry a uniform prior status, and the card row already holds
+            # the landed one: read the prior status from the card's own earlier history.
+            prior = _previous_status(board, card_id, landed, event_id)
         if prior is None or landed == prior:
             return
         emit_status_change(
@@ -516,3 +642,6 @@ def hermes_kanban_hook(
         )
     except Exception:  # noqa: BLE001 - a ledger problem must never fail a card write
         log.warning("Kanban event emission failed for board=%s kind=%s", board, kind)
+
+
+_install_when_imported_first()

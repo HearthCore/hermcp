@@ -31,11 +31,7 @@ class SelectorDefinition:
 
 
 # Built-in extensions only; populate at module load, never from RPC data.
-SELECTORS: dict[str, SelectorDefinition] = {
-    # Session registration
-    # Approval registrations
-    # Kanban registration
-}
+SELECTORS: dict[str, SelectorDefinition] = {}
 
 
 def _shared(name: str):
@@ -164,12 +160,12 @@ def signed_delivery(subscription_id: str, secret: str, event: dict, signed_at: i
 
 
 # Slice registrations, installed at the end so every shared name above exists. A slice that cannot
-# be imported raises here instead of silently disappearing from the catalog. A slice imported first
-# (its own module imports this one) installs its entry itself: it must not be imported again here,
-# or the second import would see a half-initialised module.
+# be imported raises here instead of silently disappearing from the catalog. A slice that is already
+# being imported (it imports this module first) is skipped: it installs its own entry when it
+# finishes, so the table is filled either way and no half-initialised module is read.
 import sys as _sys  # noqa: E402
 
-if not any(m.startswith("hermcp.adapters.kanban_events") for m in _sys.modules):
+if "hermcp.adapters.kanban_events" not in _sys.modules:
     from . import kanban_events as _kanban_events  # noqa: E402
 
-    SELECTORS.update(_kanban_events.registrations())
+    _kanban_events._install_selector_kinds()

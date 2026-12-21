@@ -89,7 +89,7 @@ def subscribe(box, key, keys, types, sub_id="sub_card"):
         signing_secret=SECRET,
         expires_at=now + 600,
         now=now,
-        selector_kind=KE.KIND,
+        selector_kind=KE.selector_kind(keys),
         selector_keys=keys,
         event_types=tuple(types),
     )
@@ -118,9 +118,9 @@ def ledger(box):
         return [json.loads(r[0]) for r in db.execute("SELECT event_payload FROM events WHERE origin='mcp_event' ORDER BY id").fetchall()]
 
 
-def key_for(tmp_path, profiles=("*",)):
+def key_for(tmp_path, profiles=("*",), name="subscriber"):
     store = KeyStore(tmp_path / "keys.json")
-    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=list(profiles)))
+    key, _ = store.create(name, Scopes(toolsets=["inbox"], profiles=list(profiles)))
     return store, key
 
 
@@ -141,7 +141,7 @@ def test_registration_fills_the_kanban_slot_and_catalog():
     names = {e["name"] for e in mcp_events.catalog()["events"]}
     assert {KE.STATUS_CHANGED, KE.COMMENT_ADDED} <= names
     entry = next(e for e in mcp_events.catalog()["events"] if e["name"] == KE.STATUS_CHANGED)
-    assert entry["selectorKinds"] == [KE.KIND]
+    assert entry["selectorKinds"] == [KE.KIND, KE.KIND + ":" + KE.FILTER]
 
 
 @pytest.mark.parametrize(
@@ -432,7 +432,7 @@ def test_a_profile_restricted_key_receives_its_own_comment(board, tmp_path):
     A key bound to one profile must still be told about the comment it wrote itself: the author is
     resolved through the key record to the profile the key acts in.
     """
-    store, key = key_for(tmp_path, profiles=["developer"])
+    store, key = key_for(tmp_path, profiles=["developer"], name="dev-key")
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.COMMENT_ADDED])
     author = f"hermcp:{key.name}"  # exactly what tools/kanban.py:_author stamps
@@ -481,10 +481,24 @@ def test_the_hook_reads_the_prior_status_when_the_kernel_row_does_not_carry_it(b
     store, key = key_for(tmp_path)
     box = Inbox(tmp_path / "inbox.db")
     subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
-    event_id = kernel(board, CARD, "status", {"status": "running"}, status="running")
+    # The card's history: it was created in todo, then a dashboard drag landed it in running. The
+    # drag's own row carries only ``{"status": "running", "requested_status": "running"}`` — no prior.
+    kernel(board, CARD, "created", {"status": "todo"}, status="todo")
+    event_id = kernel(board, CARD, "status", {"status": "running", "requested_status": "running"}, status="running")
     KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="status", event_id=event_id, payload={"status": "running"}, inbox=box)
     sent = sent_events(box, store)
     assert [(e["data"]["from_status"], e["data"]["to_status"]) for e in sent] == [("todo", "running")]
+
+
+def test_a_card_with_no_earlier_history_reports_no_transition(board, tmp_path):
+    """A first-ever landing has no prior status to name: nothing is invented and nothing is sent."""
+    store, key = key_for(tmp_path)
+    box = Inbox(tmp_path / "inbox.db")
+    subscribe(box, key, {"board": BOARD, "card_id": CARD}, [KE.STATUS_CHANGED])
+    event_id = kernel(board, CARD, "status", {"status": "running"}, status="running")
+    KE.hermes_kanban_hook(board=BOARD, card_id=CARD, kind="status", event_id=event_id, payload={"status": "running"}, inbox=box)
+    assert ledger(box) == []
+    assert sent_events(box, store) == []
 
 
 def test_typed_events_stay_out_of_the_normal_inbox(board, tmp_path):
