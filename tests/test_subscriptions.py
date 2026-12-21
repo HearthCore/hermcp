@@ -104,33 +104,66 @@ def test_existing_cascade_schema_migrates_without_losing_pending_delivery(tmp_pa
     import sqlite3
 
     path = tmp_path / "legacy.db"
-    box = Inbox(path)
     keys, key = _key(tmp_path)
-    _watch(box, key)
-    box.upsert_subscription(subscription_id="sub_legacy", run_id="run_A", profile="default", owner_key_id=key.id,
-                           key_fingerprint=owner_fingerprint(key.hash), callback_url="https://callback.invalid/hook",
-                           signing_secret="whsec_fake", expires_at=time.time() + 600)
-    event = box.push_system(kind="run_finished", summary="done", run_id="run_A", profile="default",
-                            requester=key.name, dedupe_key="run_A:done")
+    now = time.time()
+    # Build the actual bd73a659 Slice-1 table definitions (including the old cascade FK).
     with sqlite3.connect(path) as db:
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("CREATE TABLE old_outbox (subscription_id TEXT REFERENCES subscriptions(id) ON DELETE CASCADE, "
-                   "event_id INTEGER REFERENCES events(id) ON DELETE CASCADE, payload TEXT NOT NULL, "
-                   "state TEXT NOT NULL, attempts INTEGER NOT NULL, next_attempt_at REAL NOT NULL, "
+        db.execute("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, source TEXT NOT NULL, "
+                   "kind TEXT NOT NULL, summary TEXT NOT NULL, ref TEXT, severity TEXT NOT NULL DEFAULT 'info', "
+                   "acked INTEGER NOT NULL DEFAULT 0, acked_at TEXT, pushed_by TEXT, run_id TEXT, profile TEXT, "
+                   "origin TEXT, dedupe_key TEXT)")
+        db.execute("CREATE TABLE watches (run_id TEXT PRIMARY KEY, profile TEXT NOT NULL, session_id TEXT, "
+                   "key_id TEXT NOT NULL, key_name TEXT NOT NULL, started_at REAL NOT NULL, expires_at REAL NOT NULL, "
+                   "done INTEGER NOT NULL DEFAULT 0, done_at REAL, last_status TEXT)")
+        db.execute("CREATE TABLE subscriptions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES watches(run_id) "
+                   "ON DELETE CASCADE, profile TEXT NOT NULL, owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL, "
+                   "callback_url TEXT NOT NULL, signing_secret TEXT NOT NULL, expires_at REAL NOT NULL, "
+                   "created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(run_id, owner_key_id))")
+        db.execute("CREATE TABLE event_outbox (subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE, "
+                   "event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE, payload TEXT NOT NULL, "
+                   "state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL, "
                    "created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(subscription_id,event_id))")
-        db.execute("INSERT INTO old_outbox SELECT ?,?, '{}','pending',0,?,?,?", ("sub_legacy", event["id"], time.time(), time.time(), time.time()))
-        db.execute("ALTER TABLE event_outbox RENAME TO fresh_outbox")
-        db.execute("ALTER TABLE old_outbox RENAME TO event_outbox")
-        db.execute("DROP TABLE fresh_outbox")
+        db.execute("INSERT INTO watches VALUES('run_A','default','session',?,?,?, ?,1,?, 'completed')",
+                   (key.id, key.name, now - 100, now + 1000, now - 10))
+        db.execute("INSERT INTO events(ts,source,kind,summary,run_id,profile,origin,dedupe_key) "
+                   "VALUES('2026-01-01T00:00:00Z','hermes','run_finished','done','run_A','default','watcher','done')")
+        event_id = db.execute("SELECT id FROM events").fetchone()[0]
+        db.execute("INSERT INTO subscriptions VALUES('sub_legacy','run_A','default',?,?,?, ?,?, ?,?)",
+                   (key.id, owner_fingerprint(key.hash), "https://callback.invalid/hook", "whsec_fake", now + 600, now, now))
+        db.execute("INSERT INTO event_outbox VALUES('sub_legacy',?,'{}','pending',0,?,?,?)", (event_id, now, now, now))
+        db.commit()
     migrated = Inbox(path)
     with migrated._session() as db:
-        assert db.execute("PRAGMA foreign_key_list(event_outbox)").fetchall() == []
-        assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id='sub_legacy'").fetchone()
         assert db.execute("PRAGMA foreign_key_list(subscriptions)").fetchall() == []
-    assert migrated.unsubscribe("sub_legacy", owner_key_id=key.id)
-    with migrated._session() as db:
         assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id='sub_legacy'").fetchone()
+    migrated.settle_watches(now=now + 9 * 86400)
+    reopened = Inbox(path)
+    with reopened._session() as db:
+        assert db.execute("SELECT 1 FROM subscriptions WHERE id='sub_legacy'").fetchone()
+        assert db.execute("SELECT 1 FROM event_outbox WHERE subscription_id='sub_legacy' AND event_id=?", (event_id,)).fetchone()
+    assert reopened.terminal_event("run_A") is not None
 
+
+def test_event_retention_and_capacity_preserve_pending_terminal_identity(tmp_path):
+    box = Inbox(tmp_path / "retention.db", retention_days=0.00001, max_events=1)
+    keys, key = _key(tmp_path)
+    _watch(box, key)
+    box.upsert_subscription(subscription_id="sub_pending", run_id="run_A", profile="default", owner_key_id=key.id,
+                            key_fingerprint=owner_fingerprint(key.hash), callback_url="https://callback.invalid/hook",
+                            signing_secret="whsec_fake", expires_at=time.time() + 600)
+    terminal = box.push_system(kind="run_finished", summary="done", run_id="run_A", profile="default",
+                               requester=key.name, dedupe_key="run_A:done")
+    box.update_watch("run_A", last_status="completed", done=True)
+    assert box.enqueue_terminal_deliveries(terminal["id"]) == 0  # already atomically inserted on settlement
+    for n in range(3):
+        box.push_system(kind="noise", summary=f"pressure {n}", run_id=f"noise-{n}", profile="default",
+                        requester=key.name, dedupe_key=f"noise:{n}")
+    with box._session() as db:
+        assert db.execute("SELECT id FROM events WHERE id=?", (terminal["id"],)).fetchone()
+        row = db.execute("SELECT payload,state FROM event_outbox WHERE subscription_id='sub_pending' "
+                         "AND event_id=?", (terminal["id"],)).fetchone()
+    assert row and row["state"] == "pending"
+    assert row["payload"] == '{"run_id":"run_A","profile":"default","status":"completed"}'
 
 
 def test_exact_watch_owner_profile_and_alias_rejection(tmp_path):

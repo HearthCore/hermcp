@@ -216,6 +216,19 @@ class Inbox:
         sub_cols = {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}
         if "unsubscribed_at" not in sub_cols:
             db.execute("ALTER TABLE subscriptions ADD COLUMN unsubscribed_at REAL")
+        # Slice-1 databases had a cascading watch FK; rebuild in-place so cleanup cannot erase subscriptions.
+        if db.execute("PRAGMA foreign_key_list(subscriptions)").fetchall():
+            db.execute("ALTER TABLE subscriptions RENAME TO subscriptions_cascade_legacy")
+            db.execute("""CREATE TABLE subscriptions (
+                id TEXT PRIMARY KEY, run_id TEXT NOT NULL, profile TEXT NOT NULL,
+                owner_key_id TEXT NOT NULL, key_fingerprint TEXT NOT NULL, callback_url TEXT NOT NULL,
+                signing_secret TEXT NOT NULL, expires_at REAL NOT NULL, created_at REAL NOT NULL,
+                updated_at REAL NOT NULL, unsubscribed_at REAL,
+                UNIQUE(run_id, owner_key_id))""")
+            db.execute("INSERT INTO subscriptions SELECT id,run_id,profile,owner_key_id,key_fingerprint,"
+                       "callback_url,signing_secret,expires_at,created_at,updated_at,unsubscribed_at "
+                       "FROM subscriptions_cascade_legacy")
+            db.execute("DROP TABLE subscriptions_cascade_legacy")
         db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_expiry ON subscriptions(expires_at)")
         db.execute("""CREATE TABLE IF NOT EXISTS event_outbox (
             subscription_id TEXT NOT NULL, event_id INTEGER NOT NULL,
@@ -534,11 +547,14 @@ class Inbox:
     def _rotate(self, db: sqlite3.Connection) -> None:
         cutoff = (_now().timestamp() - self.retention_days * 86400)
         old = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        db.execute("DELETE FROM events WHERE ts < ?", (old,))      # read state is per consumer: age decides
+        # A terminal event is the durable source for a pending callback; never rotate it away.
+        pending_guard = "NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.event_id=events.id AND o.state='pending')"
+        db.execute(f"DELETE FROM events WHERE ts < ? AND {pending_guard}", (old,))  # noqa: S608
         over = db.execute("SELECT COUNT(*) FROM events").fetchone()[0] - self.max_events
-        if over > 0:   # events somebody has read first (oldest), then the rest (oldest) as the last resort
-            db.execute("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY (acked=1 OR EXISTS "
-                       "(SELECT 1 FROM reads r WHERE r.event_id=events.id)) DESC, id ASC LIMIT ?)", (over,))
+        if over > 0:   # preserve pending terminal payloads even when the soft size cap is exceeded
+            db.execute("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE " + pending_guard +
+                       " ORDER BY (acked=1 OR EXISTS (SELECT 1 FROM reads r WHERE r.event_id=events.id)) "
+                       "DESC, id ASC LIMIT ?)", (over,))
         db.execute("DELETE FROM reads WHERE event_id NOT IN (SELECT id FROM events)")
         db.execute("DELETE FROM consumers WHERE last_seen < ?", (old,))   # a consumer back after a long gap starts fresh
 
