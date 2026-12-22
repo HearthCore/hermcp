@@ -192,7 +192,11 @@ def orchestration_overview(ctx, skills=True, plugins_exact=False, debug=False):
 
 
 # A live agent row of that kind is another toolset's data: without the toolset no row and no count.
-_KIND_TOOLSET = {"cron": "cron"}
+# `managed` is the gateway's out-of-process session worker (gateway/session_runtime_workers.py: `'kind':
+# 'managed'` per live entry of `_managed_workers`), and a Kanban turn is exactly the case that always
+# runs that way: `policy_if_managed` returns the policy unconditionally when `policy.kanban_json is not
+# None` (gateway/session_managed_worker.py). Its row is therefore the Kanban worker's.
+_KIND_TOOLSET = {"cron": "cron", "managed": "kanban"}
 
 
 def narrow_live_agents(snap: dict, scopes) -> dict:

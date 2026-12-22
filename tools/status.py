@@ -10,7 +10,7 @@ from ..adapters import overview as OV
 from ..adapters.common import cli_text, hermes_scope, list_profile_names, profile_home  # noqa: F401
 from ..adapters.served import served_info, split_profiles
 from ..settings import hermes_home, ignored_profiles
-from ..toolsets import holds, scope_view
+from ..toolsets import holds
 from . import reg
 
 DEBUG_PROP = {"type": "boolean", "default": False,

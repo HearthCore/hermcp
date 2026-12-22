@@ -53,9 +53,9 @@ def named(scopes: Any) -> list[str]:
 def pinned_profile(scopes: Any) -> str | None:
     """The one profile a key with exactly ONE named toolset is confined to, or None.
 
-    `*` keys, multi-toolset keys and keys without a profile restriction keep the profile rule they
-    already had; only the single-toolset key is narrowed, because that key exists for exactly that
-    toolset's work and nothing else.
+    `*` keys and multi-toolset keys keep the profile rule they already had; only the single-toolset
+    key is narrowed, because that key exists for exactly that toolset's work and nothing else. A key
+    that names one toolset but no profile (`profiles=['*']`) is restricted by neither and stays None.
     """
     try:
         profiles = getattr(scopes, "profiles", None)
