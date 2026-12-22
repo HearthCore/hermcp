@@ -269,7 +269,12 @@ def _settings():
 
 
 def test_page_and_digest_report_the_same_numbers(box, monkeypatch):
-    """The parity test the brief asks for: same data, same numbers, in both directions."""
+    """The parity test the brief asks for: same data, same numbers, in both directions.
+
+    The principal holds the separate ``approvals`` scope: ``*`` never implies it (issue #159), so a
+    key without it draws no waiting approval row at all — see
+    ``test_page_without_the_approvals_scope_draws_no_waiting_row`` for that side.
+    """
     _event(box, kind="run_failed", run_id="run_open", hours_ago=1)
     _event(box, kind="run_failed", run_id="run_settled", hours_ago=2)
     _settle(box, "run_settled")
@@ -277,7 +282,7 @@ def test_page_and_digest_report_the_same_numbers(box, monkeypatch):
     _approval(box, "ap-wait", "waiting")
     _approval(box, "ap-done", "approved")
 
-    principal = Principal("k1", "parity", Scopes(access="admin", profiles=["*"]))
+    principal = Principal("k1", "parity", Scopes(access="admin", profiles=["*"], approvals=True))
     payload = LB.build_overview(_StubRegistry(box), principal, _settings(), {}, "")
     att = payload["attention"]
     dg = box.digest(consumer="k1")
@@ -295,6 +300,22 @@ def test_page_and_digest_report_the_same_numbers(box, monkeypatch):
     assert [r["run_id"] for r in att["interrupted"]] == ["run_int"]
     # total = what needs a human, nothing else
     assert att["total"] == 2
+
+
+def test_page_without_the_approvals_scope_draws_no_waiting_row(box):
+    """The control: same data, same key, only the approval scope missing — no row, no count."""
+    _event(box, kind="run_failed", run_id="run_open", hours_ago=1)
+    _approval(box, "ap-wait", "waiting")
+
+    principal = Principal("k1", "parity", Scopes(access="admin", profiles=["*"], approvals=False))
+    att = LB.build_overview(_StubRegistry(box), principal, _settings(), {}, "")["attention"]
+
+    assert att["waiting"] == []
+    assert att["approvals_waiting"] == 0
+    assert att["counts"]["approvals_waiting"] == 0      # same shape, no count of them
+    assert att["digest"]["approvals_waiting"] == 0
+    assert att["failed_chat_runs"]                                  # the inbox half is untouched
+    assert att["total"] == 1
 
 
 def test_a_settled_run_is_not_drawn_but_stays_in_the_tool(box):

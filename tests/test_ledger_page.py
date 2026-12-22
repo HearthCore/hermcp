@@ -122,14 +122,16 @@ class FakeRegistry:
 
 
 def make_principal(**sc):
-    """The page's usual caller: read access over every profile and toolset (`*`), unless a test says otherwise.
+    """The page's usual caller: read access over every profile and toolset, plus the approvals scope.
 
-    The Ledger is served to admin and private-network principals; both hold `*`, so a section that is
-    another toolset's data is present. A test that wants the narrow case passes `toolsets=[...]` itself.
+    The Ledger is served to admin and private-network principals, both of which hold `*` and — when
+    approval rows are expected — the separate `approvals` scope; `*` never implies it. A test that
+    wants either the narrow or the no-approvals case passes `toolsets=[...]` / `approvals=False`.
     """
     sc.setdefault("access", "read")
     sc.setdefault("profiles", ["*"])
     sc.setdefault("toolsets", ["*"])
+    sc.setdefault("approvals", True)
     return Principal("k1", "ledger test", Scopes(**sc))
 
 

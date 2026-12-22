@@ -633,12 +633,31 @@ def test_peek_run_with_inbox_takes_the_row_from_the_store(home):
     assert out["title"] == "peek free text"                      # the inbox row was read
 
 
+def test_ledger_page_without_the_approvals_scope_shows_no_approval_rows(home, monkeypatch):
+    """`*` never implies `approvals`: the control for the page fixture."""
+    from hermcp.ledger_page import build_overview
+    _seed_approval(home)
+    principal, st = _ledger_call(home, ["*"], profiles=("*",), approvals=False)
+    out = build_overview(load_all(), principal, st, {}, "", )
+    assert out["sections"]["approvals"]["count"] == 0
+    assert "appr_x" not in json.dumps(out)
+    assert [a for a in out["attention"]["waiting"]] == []
+
+
+def test_ledger_page_with_the_approvals_scope_shows_the_waiting_row(home):
+    from hermcp.ledger_page import build_overview
+    _seed_approval(home)
+    principal, st = _ledger_call(home, ["*"], profiles=("*",), approvals=True)
+    out = build_overview(load_all(), principal, st, {}, "")
+    assert [a["approval_key"] for a in out["attention"]["waiting"]] == ["appr_x"]
+
+
 # --------------------------------------------------------------------------- ledger attention: window and read state
 def test_ledger_attention_keeps_the_hours_window_for_every_key(home):
     """A row outside the window is not a failure of today — for `*` keys too.
 
-    `_inbox_rows` reads the one classification (``attention_view``) instead of the raw store, so the
-    page and ``inbox_attention(hours=24)`` agree about the same data (issue #159).
+    The page asks the shared tool (``inbox_attention``) for its buckets, so the window and the read
+    state are the tool's and cannot drift from what a key calling it directly sees (issue #159).
     """
     from hermcp.ledger_page import _attention, inbox_profiles
     box = get_inbox(_ledger_settings(home))
@@ -647,11 +666,12 @@ def test_ledger_attention_keeps_the_hours_window_for_every_key(home):
     with box._session() as db:                       # age the row past every window
         db.execute("UPDATE events SET ts = ? WHERE run_id = 'run_old'", (0.0,))
         db.commit()
+    reg = load_all()
     for toolsets in (["*"], ["inbox"]):
         principal = Principal("k1", "k", _scopes(toolsets, (PROFILE,)))
         errors: dict = {}
         profiles = inbox_profiles(principal.scopes, [PROFILE])
-        out = _attention(load_all(), principal, _ledger_settings(home), profiles, {}, 24, errors)
+        out = _attention(reg, principal, _ledger_settings(home), profiles, {}, 24, errors)
         assert out["failed_runs_24h"] == 0, toolsets
         assert out["attention"] == [] and out["waiting"] == [] and out["interrupted"] == []
         assert "old failure" not in json.dumps(out) and "run_old" not in json.dumps(out)
@@ -664,9 +684,9 @@ def test_ledger_attention_and_the_tool_agree_on_a_fresh_failure(home):
                     requester="k", dedupe_key="run_new:failed")
     principal = Principal("k1", "k", _scopes(["*"], (PROFILE,)))
     errors: dict = {}
-    out = _attention(load_all(), principal, _ledger_settings(home),
-                     inbox_profiles(principal.scopes, [PROFILE]), {}, 24, errors)
     reg = load_all()
+    out = _attention(reg, principal, _ledger_settings(home),
+                     inbox_profiles(principal.scopes, [PROFILE]), {}, 24, errors)
     tool = reg.invoke("inbox_attention", {"hours": 24}, principal, _ledger_settings(home), None)
     assert out["failed_runs_24h"] == 1
     assert out["failed_runs_24h"] == (tool["result"]["counts"]["failed_runs_24h"])

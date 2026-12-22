@@ -760,10 +760,16 @@ def _attention(registry, principal, settings, profiles, targets, window_hours, e
 
     `profiles` is the inbox toolset's view (see :func:`inbox_profiles`): a key without the inbox
     reads no rows, and a single-toolset key only its own profile.
+
+    Approvals are their own scope, never part of the inbox toolset. A key without it sees the same
+    inbox narrowed by the shared classification (passing ``approvals=False``), but no waiting
+    approval row and no count of them — the rows are dropped here, before any view is built.
     """
     from .adapters import attention as AT
 
-    rows, dropped = narrow_event_kinds(_inbox_rows(settings, profiles, approvals=principal.scopes.approvals is True,
+    wants_approvals = principal.scopes.approvals is True
+    rows, dropped = narrow_event_kinds(_inbox_rows(registry, principal, settings, profiles,
+                                                   approvals=wants_approvals,
                                                    hours=float(window_hours)), principal.scopes)
     out = {
         "waiting": [approval_view(e, e.get("profile")) for e in rows if e.get("_bucket") == "waiting"],
@@ -771,6 +777,14 @@ def _attention(registry, principal, settings, profiles, targets, window_hours, e
         "interrupted": [interrupted_run_view(e, targets) for e in rows if e.get("_bucket") == "interrupted"],
         "counts": AT.counts(AT.bucket(rows)),
     }
+    # The page draws what needs a human; the approvals are their own scope, never implied by '*'
+    # (issue #159): a key without it sees the same inbox, but no waiting approval row and no count
+    # of them, in the counters or the digest numbers the page reports.
+    if not wants_approvals:
+        waiting_n = int(out["counts"].get("approvals_waiting") or 0)
+        out["counts"]["approvals_waiting"] = 0
+        out["counts"]["attention_total"] = max(0, int(out["counts"].get("attention_total") or 0) - waiting_n)
+        out["waiting"] = []
     if dropped:
         errors["attention_toolsets"] = f"{dropped} inbox rows belong to a toolset this key does not hold"
     out["approvals_waiting"] = out["counts"].get("approvals_waiting", 0)
@@ -784,29 +798,36 @@ def inbox_profiles(scopes, profiles: List[str]) -> List[str]:
     return scope_view(scopes, "inbox", profiles).profiles
 
 
-def _inbox_rows(settings, profiles, approvals: bool = False, hours: float = 24.0) -> List[Dict[str, Any]]:
-    """Open inbox rows of the given profiles, classified once by the shared classification.
+def _inbox_rows(registry, principal, settings, profiles, approvals: bool = False,
+                hours: float = 24.0) -> List[Dict[str, Any]]:
+    """Open inbox rows of the page, as the shared tool classifies them, then narrowed by toolset.
 
-    ``attention_view`` is the ONE classification of inbox rows: same profile scope, same window
-    (``hours``) and same read state as ``inbox_attention``/``hermes_status``, so the page, the tools
-    and the digest cannot disagree about the same data. Reading the store directly here would drop
-    the window and the read state and let a 2020 row count as today's failure (issue #159).
-
-    A caller without the inbox toolset passes no profiles, which reads nothing.
+    The page asks ``inbox_attention`` — the one classification with its window and read state — so
+    ``attention_view`` is asked once, by the tool, instead of the page reading the store a second time
+    (issue #159). A caller without the inbox toolset reads nothing, so the tool is not asked at all.
     """
     from .adapters import attention as AT
 
     if not profiles:
         return []
-    try:
-        view = get_inbox(settings).attention_view(profiles=list(profiles), hours=float(hours),
-                                                  history_limit=0, approvals=approvals)
-    except Exception:  # noqa: BLE001 - an unreadable store is an empty page, not a broken one
-        return []
+    res = _inbox_attention(registry, principal, settings, int(hours)) or {}
     rows = []
     for name, bucket in (("waiting", "waiting"), ("attention", AT.ATTENTION), ("interrupted", "interrupted")):
-        rows += [{**row, "_bucket": bucket} for row in view.get(name) or [] if isinstance(row, dict)]
+        rows += [{**row, "_bucket": bucket} for row in res.get(name) or [] if isinstance(row, dict)]
     return rows
+
+
+def _inbox_attention(registry, principal, settings, hours: int) -> Optional[Dict[str, Any]]:
+    """``inbox_attention``'s buckets, or none when the read itself failed.
+
+    The page asks the tool, not the store, so the window, the read state and the settled rules are
+    the tool's by construction. A budget refusal surfaces through the endpoint's ``reads.refused``;
+    any other failure is the empty attention section the page always produced on a broken store.
+    """
+    try:
+        return call(registry, principal, settings, "inbox_attention", hours=hours)
+    except LedgerError:
+        return None
 
 
 # An attention row names the inbox row it came from: approvals, runs, but also jobs (a failed cron run
