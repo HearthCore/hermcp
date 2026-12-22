@@ -34,7 +34,8 @@ def settle(ctx, *, session_key=None, run_id=None, approval_id=None, choice, note
         # row and decision protocol intact. Never correlate by session alone or across profiles.
         parts = session_key.split(":", 4) if isinstance(session_key, str) else []
         if (approval_id and len(parts) == 5 and parts[0] == "agent"
-                and parts[2:4] == ["api_server", "dm"] and parts[4]):
+                and parts[2:4] == ["api_server", "dm"] and parts[4]
+                and (row is None or (row.get("origin") == "hook" and not row.get("approval_id")))):
             watched = box.find_watched_approval(profile=ctx.profile, session_id=parts[4],
                                                 approval_id=approval_id)
             if watched is not None and (row is None or watched["approval_key"] != row["approval_key"]):
