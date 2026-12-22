@@ -634,11 +634,13 @@ def chat_run_status(ctx, run_id):
     _own_run(ctx, run_id)
     require_served(ctx.profile)
     out = hapi.request(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=15)
-    # Authority runs report only `pending_controls`; expose the same `approval` view chat_run_approval answers from.
-    # Without the approvals scope neither the prompt nor the raw `pending_controls` leaves this call.
-    if isinstance(out, dict) and out.get("status") == "waiting_for_approval":
-        if not isinstance(out.get("approval"), dict) or "pending_controls" in out:
-            _approval_view(ctx, out, out)
+    # Authority runs report only `pending_controls`, legacy ones an `approval` dict; expose the same `approval`
+    # view chat_run_approval answers from. Without the approvals scope neither the prompt nor the raw
+    # `pending_controls`/`approval` leaves this call, whatever the status is — the strip does not depend on the
+    # shape the gateway used, and `_approval_view` is the one place that decides.
+    if isinstance(out, dict) and (out.get("status") == "waiting_for_approval"
+                                 or "approval" in out or "pending_controls" in out):
+        _approval_view(ctx, out, out)
     return out
 
 

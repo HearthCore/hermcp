@@ -232,6 +232,55 @@ def test_chat_run_status_shows_the_prompt_with_the_scope(mhome, monkeypatch):
     assert out["approval"]["request_id"] == "req-live" and out["approval"]["choices"] == ["once", "deny"]
 
 
+def _legacy_waiting(rid="req-legacy"):
+    """The legacy run store's shape: an `approval` dict next to the status, and no `pending_controls`."""
+    return {"status": "waiting_for_approval",
+            "approval": {"request_id": rid, "choices": ["once", "deny"],
+                         "command": SECRET_COMMAND, "command_text": SECRET_COMMAND,
+                         "description": SECRET_RATIONALE}}
+
+
+def test_chat_run_status_strips_the_legacy_shape_without_the_scope(mhome, monkeypatch):
+    """The gateway's own `approval` dict is approval content too — it must not pass through untouched."""
+    monkeypatch.setattr(chat_tools, "require_served", lambda profile: None)
+    monkeypatch.setattr(chat_tools.hapi, "request", lambda *a, **k: _legacy_waiting())
+    box = get_inbox(_settings(mhome))
+    box.add_watch(run_id=RUN, profile=PROFILE, session_id=None, key_id="k1", key_name="p1-key")
+    out = _call(mhome, False)("chat_run_status", run_id=RUN)
+    assert out["ok"], out
+    out = out["result"]
+    assert out["status"] == "waiting_for_approval"            # the run's state stays
+    assert "approval" not in out and out["approval_visible"] is False
+    assert SECRET_COMMAND not in json.dumps(out) and SECRET_RATIONALE not in json.dumps(out)
+    assert "req-legacy" not in json.dumps(out)
+
+
+def test_chat_run_status_normalises_the_legacy_shape_with_the_scope(mhome, monkeypatch):
+    monkeypatch.setattr(chat_tools, "require_served", lambda profile: None)
+    monkeypatch.setattr(chat_tools.hapi, "request", lambda *a, **k: _legacy_waiting())
+    box = get_inbox(_settings(mhome))
+    box.add_watch(run_id=RUN, profile=PROFILE, session_id=None, key_id="k1", key_name="p1-key")
+    out = _call(mhome, True)("chat_run_status", run_id=RUN)
+    assert out["ok"], out
+    out = out["result"]
+    assert out["approval"] == {"request_id": "req-legacy", "choices": ["once", "deny"]}
+
+
+def test_chat_run_status_strips_approval_fields_whatever_the_status(mhome, monkeypatch):
+    """A finished run that still carries the fields loses them too: the strip does not depend on the status."""
+    monkeypatch.setattr(chat_tools, "require_served", lambda profile: None)
+    monkeypatch.setattr(chat_tools.hapi, "request", lambda *a, **k: {
+        "status": "completed", "output": "done",
+        "approval": {"request_id": "req-old", "command": SECRET_COMMAND}})
+    box = get_inbox(_settings(mhome))
+    box.add_watch(run_id=RUN, profile=PROFILE, session_id=None, key_id="k1", key_name="p1-key")
+    out = _call(mhome, False)("chat_run_status", run_id=RUN)
+    assert out["ok"], out
+    out = out["result"]
+    assert out["status"] == "completed" and out["output"] == "done"
+    assert "approval" not in out and SECRET_COMMAND not in json.dumps(out)
+
+
 # --------------------------------------------------------------------------- ledger page: read-only principal
 def test_read_only_principal_keeps_the_scope_and_never_grants_it():
     without = read_only_principal(Principal("k1", "n", Scopes(access="admin", profiles=["*"])))
