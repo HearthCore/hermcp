@@ -92,6 +92,8 @@ FLAT_SELECTORS: dict[str, dict[tuple[str, ...], str]] = {
     "hermes.kanban.task.status_changed": {("board", "card_id"): "kanban_card",
                                           ("board", "card_id", "to_status"): "kanban_card:to_status"},
     "hermes.kanban.task.comment_added": {("board", "card_id"): "kanban_card"},
+    # Sorted argument names: flat_selector_kind matches tuple(sorted(arguments)).
+    "hermes.cron.run.settled": {("job_id", "profile"): "cron_job"},
 }
 
 
@@ -207,6 +209,11 @@ SELECTORS.update(session_events.registrations())
 from . import approval_events  # noqa: E402 - deliberately last: it depends on everything above
 
 SELECTORS.update(approval_events.registrations())
+
+# Cron run settled registrations (#143). Same ordering rule as the slices above.
+from . import cron_events  # noqa: E402 - deliberately last: it depends on everything above
+
+SELECTORS.update(cron_events.registrations())
 
 # Slice registrations, installed at the end so every shared name above exists. A slice that cannot
 # be imported raises here instead of silently disappearing from the catalog. A slice that is already

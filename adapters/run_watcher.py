@@ -82,6 +82,14 @@ class RunWatcher:
             kanban_events_hook.ingest(box)
         except Exception:  # noqa: BLE001 - the watcher must never die on a ledger/board problem
             log.debug("kanban event ingestion failed", exc_info=True)
+        # Cron run settled events (#143): the same tick reads each profile's terminal executions
+        # (read-only) into the ledger. Local, cursor-free beyond the ledger's seen-set, never gated on the gateway.
+        try:
+            from . import cron_events
+
+            cron_events.ingest(box)
+        except Exception:  # noqa: BLE001 - a cron ledger problem must never stop the watcher
+            log.debug("cron run event ingestion failed", exc_info=True)
         if now < self._gw_next:
             return 0
         emitted = 0
