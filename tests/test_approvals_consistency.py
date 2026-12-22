@@ -5,7 +5,11 @@ approvals_pending; a prompt both sources report is counted once; a waiting run i
 watcher's next tick; a dead bridge does not hide run approvals; a bridge approval is answered once.
 Fake gateway state and a fake AF_UNIX bridge only, no real gateway or ~/.hermes.
 """
+import json
+
 import pytest
+
+from hermcp.adapters import approval_events
 
 from hermcp.adapters.inbox_store import get_inbox
 from hermcp.settings import load_settings
@@ -144,3 +148,41 @@ def test_run_approvals_exclude_is_the_only_dedupe_input(mhome, gw):
     gw[RUN] = (200, _waiting("rq4"))
     assert [r["request_id"] for r in appr.run_approvals(settings, "p1")] == ["rq4"]
     assert appr.run_approvals(settings, "p1", exclude_request_ids={"rq4"}) == []
+
+
+def test_bridge_answer_settles_exact_watcher_row_for_api_session(mhome, gw):
+    """The API hook lacks an ID, the watcher lacks a bridge key; both describe this one prompt."""
+    settings = _watch(mhome)
+    box = get_inbox(settings)
+    session_id = "run_session"
+    session_key = f"agent:p1:api_server:dm:{session_id}"
+    request_id = "rq-api"
+    box.open_approval(approval_key="hook-api", summary="waiting", profile="p1", origin="hook",
+                      session_key=session_key, session_id=session_id, run_id=session_id)
+    box.open_approval(approval_key="watch-api", summary="waiting", profile="p1", origin="watcher",
+                      run_id=RUN, session_id=session_id, approval_id=request_id)
+    box.open_approval(approval_key="foreign-profile", summary="waiting", profile="other", origin="watcher",
+                      run_id="run_foreign", session_id=session_id, approval_id=request_id)
+    box.open_approval(approval_key="foreign-session", summary="waiting", profile="p1", origin="watcher",
+                      run_id="run_other", session_id="run_other", approval_id=request_id)
+    box.open_approval(approval_key="other-request", summary="waiting", profile="p1", origin="watcher",
+                      run_id="run_other2", session_id=session_id, approval_id="rq-other")
+    FakeBridge(owner(mhome, "p1"), pending=[{"session_key": session_key, "request_id": request_id,
+                                           "command": "synthetic", "allowed_choices": ["once", "deny"]}])
+    gw[RUN] = (200, _waiting(request_id))
+    r = caller(mhome)("p1", "approvals_answer", session_key=session_key, request_id=request_id, choice="deny")
+    assert r["ok"] and r["result"]["applied"]
+    assert box.get_approval("hook-api")["approval_state"] == "denied"
+    assert box.get_approval("watch-api")["approval_state"] == "denied"
+    for other in ("foreign-profile", "foreign-session", "other-request"):
+        assert box.get_approval(other)["approval_state"] == "waiting"
+    # The next watcher pass must not emit expired for the answered prompt.
+    assert box.close_run_approvals(RUN) == []
+    with box._session() as db:
+        events = [(row["kind"], json.loads(row["event_payload"])) for row in db.execute(
+            "SELECT kind,event_payload FROM events WHERE origin='mcp_event' ORDER BY id")]
+    scoped = [(kind, payload) for kind, payload in events if
+              (payload["profile"], payload["session_id"], payload["approval_id"]) ==
+              ("p1", session_id, request_id)]
+    assert [kind for kind, _ in scoped] == [approval_events.REQUESTED, approval_events.DECIDED]
+    assert scoped[-1][1]["decision"] == "deny"
