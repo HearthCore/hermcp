@@ -56,6 +56,17 @@ def open_db(profile: str, read_only: bool = True) -> Iterator[Any]:
                 db.close()
 
 
+def has_store(profile: str) -> bool:
+    """Whether *profile* has a session store at all. A profile without one has no named chats —
+    that is an empty answer, not a failure (``store()`` would raise on the missing file)."""
+    try:
+        return (profile_home(profile) / "state.db").exists()
+    except ToolError:
+        raise
+    except Exception:  # noqa: BLE001 - an unreadable home answers "no store", never a traceback
+        return False
+
+
 def resolve(db, session_id: str) -> str:
     sid = call_inproc(db.resolve_session_id, session_id)
     if not sid:

@@ -7,7 +7,7 @@ The tool catalog, the meta tools, the server instructions a client receives, and
 ---
 
 <!-- tool-counts:tool-surface -->
-**150 tools in the catalog — 146 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly** (42 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
+**151 tools in the catalog — 147 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly** (42 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
 <!-- /tool-counts:tool-surface --> Models (and especially voice modes) degrade with huge tool
 lists, so the long tail is reachable through meta tools:
 
@@ -68,7 +68,7 @@ or `"unknown"` (file unreadable, field missing, or gateway dead — nothing is g
 are included. The chat tools (`chat_send`, `chat_run_status`, `chat_run_stop`, `chat_run_cancel`, `chat_run_steer`,
 `chat_run_approval`, `chat_session_queue`, `chat_conversations`, `chat_history`) reject an inactive profile up front with code `profile_not_active`
 and the list of reachable profiles, instead of the api_server's raw 404. `sessions_list`,
-`sessions_search` and `sessions_messages` still read an inactive profile's `state.db` but add `profile`
+`sessions_search`, `sessions_messages` and `chat_named_chats` still read an inactive profile's `state.db` but add `profile`
 and `profile_active`.
 
 **Hiding profiles host-wide.** `HERMCP_PROFILES_IGNORE=name1,name2` (env or the plugin's `.env`) takes
@@ -286,6 +286,12 @@ path per run and remove the heuristic. This plugin deliberately does not patch H
   session id; chat or voice any stable label). hermcp stores it with the run and in the audit log, next to a `client`
   label derived from the request headers (`x-anthropic-client`, else the User-Agent), and `runs_active` shows both.
   Attribution only, never access control, and unrelated to the Hermes `session_id`.
+  `named_chat` (optional) sends into the profile's native named chat with that exact label instead of starting a new
+  session; it is mutually exclusive with `session_id` and the resolved session id comes back as `session_id`. See
+  [Named chats](inbox-and-runs.md#named-chats-chat_named_chats-and-named_chat).
+- `chat_named_chats` — read-only. The profile's native named chats: `session_id` (the id a turn targets), `profile`,
+  `label`, `hidden`, `archived`, `ended`, `started_at`, `last_active` — never message content. Works for profiles that
+  are not served (it is a store read).
 - `runs_active` — runs that are still going, with age, status, a coarse `activity`, `idle_seconds` and `queue_position` / `queue_length` in its session. Runs of every key are listed (read-only: whoever asks may see that work is going on); `own_only=true` narrows it to the caller's key. Free text belongs to the key that owns the run: `client`, `client_session`, `session_title`, the session card (`session`: kind, purpose) and what the run is doing (`activity`, `current_tool`) are shown for the caller's own runs and to an admin key; another key's run carries its identity and timing (`run_id`, `profile`, `session_id`, times, `started_by` = key name) and `redacted: true`, with those fields `null` — hidden, not unknown.
 - `chat_run_steer` / `chat_run_cancel` / `chat_session_queue` — change a running run instead of queueing a new one; see [Steering, cancelling and replacing runs](inbox-and-runs.md#steering-cancelling-and-replacing-runs).
 

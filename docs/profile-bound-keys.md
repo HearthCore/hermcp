@@ -15,6 +15,7 @@ Regenerate with `python -m hermcp docs-bound-keys` (or `hermcp keys policy` for 
 | `approvals_pending` | read | yes (own profile) | per-profile socket; on a shared multiplex socket only the sessions whose key namespace is this profile's are listed |
 | `chat_conversations` | read | yes (own profile) | profile argument forced to the bound profile |
 | `chat_history` | read | yes (own profile) | profile argument forced to the bound profile |
+| `chat_named_chats` | read | yes (own profile) | profile argument forced to the bound profile |
 | `chat_run_approval` | write | yes (own profile) | same |
 | `chat_run_status` | read | yes (own profile) | run must belong to the key's profile (hermcp watch record) |
 | `chat_run_stop` | write | yes (own profile) | same |
