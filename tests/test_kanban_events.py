@@ -7,10 +7,13 @@ board database, so nothing here touches a live board.
 import ast
 import json
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 
 import pytest
+
+import hermcp
 
 from hermcp.adapters import kanban_events as KE
 from hermcp.adapters import mcp_events
@@ -243,23 +246,82 @@ def test_slice_registers_when_mcp_events_is_imported_first():
     and the whole slice invisible to the service and catalog. The subprocess imports the *slice*
     first (which is what pulls ``mcp_events`` in during the slice's own load) and runs with an
     explicit ``PYTHONPATH`` and cwd so it does not depend on the checkout's parent directory.
+
+    The package root comes from the imported package (``hermcp.__path__``), never from
+    ``__file__``: a suite run through a symlinked checkout (a worktree linked into a scratch dir)
+    resolves ``__file__`` into the link target's neighbourhood, so a path derived from it names the
+    wrong directory and the subprocess cannot import ``hermcp`` at all.
     """
     import os
     import subprocess
     import sys
 
-    plugins = Path(__file__).resolve().parents[2]
-    code = (
-        "import hermcp.adapters.kanban_events as k, hermcp.adapters.mcp_events as m;"
-        "print(sorted(m.SELECTORS));"
-        "print(sorted(k.EVENTS))"
-    )
-    env = {**os.environ, "PYTHONPATH": str(plugins)}
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, cwd=str(plugins), env=env)
+    plugin_dir = Path(hermcp.__path__[0])
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "plugins"
+        root.mkdir()
+        (root / "hermcp").symlink_to(plugin_dir, target_is_directory=True)
+        code = (
+            "import hermcp.adapters.kanban_events as k, hermcp.adapters.mcp_events as m;"
+            "print(sorted(m.SELECTORS));"
+            "print(sorted(k.EVENTS))"
+        )
+        env = {**os.environ, "PYTHONPATH": str(root)}
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+                             cwd=str(root), env=env)
     assert out.returncode == 0, out.stderr
     kinds, events = out.stdout.strip().splitlines()
     assert {KE.KIND, KE.KIND + ":" + KE.FILTER} <= set(ast.literal_eval(kinds))
     assert events == str(sorted([KE.STATUS_CHANGED, KE.COMMENT_ADDED]))
+
+
+def test_the_filtered_kind_lands_in_the_table_the_shared_layer_reads():
+    """Regression: the slice must install into the *live* shared module, not a re-imported copy.
+
+    Under Hermes the plugin is mounted as ``hermes_plugins.<slug>``. When the plain package name
+    (``hermcp``) is importable as well — it is, whenever the plugin's parent directory is on
+    ``sys.path`` — a hard-coded ``hermcp.adapters.mcp_events`` resolves to a *different* module
+    object with its own ``SELECTORS`` table. The filtered kind then lands in a table nobody reads
+    and a ``{board, card_id, to_status}`` subscription is refused at subscribe time.
+
+    The assertion is the observable one: after the slice installs, the **mounted** module (the one
+    the service and catalog read) must accept the filtered selector. Checking table membership is
+    not enough — both modules install their own kinds at import, so membership holds either way.
+    """
+    import os
+    import subprocess
+    import sys
+
+    plugin_dir = Path(hermcp.__path__[0])
+    # The subprocess needs the checkout under test importable under the *name* `hermcp`, and it must
+    # not pick up an installed copy instead. A checkout whose directory is not called `hermcp` (a
+    # worktree, a scratch clone) gets a link of that name in a temp parent, and that parent goes
+    # first on the path.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "plugins"
+        root.mkdir()
+        (root / "hermcp").symlink_to(plugin_dir, target_is_directory=True)
+        code = (
+            "import sys, types, importlib;"
+            "sys.path.insert(0, sys.argv[2]);"
+            "pkg = types.ModuleType('hermes_plugins'); pkg.__path__ = [sys.argv[2]]; sys.modules['hermes_plugins'] = pkg;"
+            "plain = importlib.import_module('hermcp.adapters.mcp_events');"
+            "mounted = importlib.import_module('hermes_plugins.hermcp.adapters.mcp_events');"
+            "k = importlib.import_module('hermes_plugins.hermcp.adapters.kanban_events');"
+            "assert plain.__file__.startswith(sys.argv[2]), plain.__file__;"
+            # Drop the kind from both tables so only a fresh install can put it back.
+            "[mod.SELECTORS.pop('kanban_card:to_status', None) for mod in (plain, mounted)];"
+            "k._INSTALLED = False; k._install_selector_kinds();"
+            "keys = {'board': 'default', 'card_id': 't_abc12345', 'to_status': 'done'};"
+            "evts = ['hermes.kanban.task.status_changed'];"
+            "mounted.validated_selector('kanban_card:to_status', keys, evts);"
+            "print('accepted')"
+        )
+        env = {**os.environ, "PYTHONPATH": str(root)}
+        out = subprocess.run([sys.executable, "-c", code, str(plugin_dir), str(root)],
+                             capture_output=True, text=True, timeout=120, cwd=str(root), env=env)
+    assert out.returncode == 0, (out.stderr, str(plugin_dir), str(root), env.get("PYTHONPATH"))
+    assert out.stdout.strip() == "accepted"
 
 
 def test_event_types_are_limited_to_this_slice():
