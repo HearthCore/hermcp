@@ -221,10 +221,12 @@ def hermes_status(ctx, consumer=None):
     try:                                    # Teil 4: the open approvals themselves, not just a count
         waiting = get_inbox(ctx.settings).open_approvals(_profiles(ctx))
         if waiting:
-            out["inbox"]["open_approvals"] = [
-                {k: a[k] for k in ("approval_key", "ts", "profile", "surface", "summary") if a.get(k)}
-                | {"action": a.get("action"), "run_id": a.get("run_id"), "session_key": a.get("session_key")}
-                for a in waiting[:10]]
+            rows = [{k: a[k] for k in ("approval_key", "ts", "profile", "surface") if a.get(k)} for a in waiting[:10]]
+            if ctx.principal.scopes.approvals:   # the text of what would run needs the explicit scope
+                rows = [r | {k: a[k] for k in ("summary",) if a.get(k)}
+                        | {"action": a.get("action"), "run_id": a.get("run_id"), "session_key": a.get("session_key")}
+                        for r, a in zip(rows, waiting)]
+            out["inbox"]["open_approvals"] = rows
     except Exception:  # noqa: BLE001
         pass
     nxt = []
