@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 import hermcp
-
 from hermcp.adapters import kanban_events as KE
 from hermcp.adapters import mcp_events
 from hermcp.adapters.inbox_store import Inbox
