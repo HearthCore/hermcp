@@ -873,6 +873,15 @@ class Inbox:
                     return self._row(r)
         return None
 
+    def find_watched_approval(self, *, profile: str, session_id: str, approval_id: str) -> dict[str, Any] | None:
+        """Resolve the watcher's exact approval for a verified API session, without a fuzzy fallback."""
+        with self._session() as db:
+            rows = db.execute(
+                "SELECT * FROM events WHERE origin='watcher' AND approval_key IS NOT NULL "
+                "AND profile=? AND session_id=? AND approval_id=? LIMIT 2",
+                (profile, session_id, approval_id)).fetchall()
+        return self._row(rows[0]) if len(rows) == 1 else None
+
     def find_waiting_approval(self, *, session_key: str | None = None, run_id: str | None = None,
                               approval_id: str | None = None) -> dict[str, Any] | None:
         return self.find_approval(session_key=session_key, run_id=run_id, approval_id=approval_id)

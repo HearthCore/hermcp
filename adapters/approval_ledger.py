@@ -27,6 +27,23 @@ def settle(ctx, *, session_key=None, run_id=None, approval_id=None, choice, note
         box = get_inbox(ctx.settings)
         row = box.find_approval(session_key=session_key, run_id=run_id, approval_id=approval_id)
         surface = surface_of(ctx)
+        watched_out = None
+        # The gateway's API-session hook may lack the request ID; the watcher has it, but its
+        # row lacks the bridge session_key. Settle that exact row first so the next watcher tick
+        # cannot mistake an acknowledged decision for a vanished prompt. Keep the hook's legacy
+        # row and decision protocol intact. Never correlate by session alone or across profiles.
+        parts = session_key.split(":", 4) if isinstance(session_key, str) else []
+        if (approval_id and len(parts) == 5 and parts[0] == "agent"
+                and parts[2:4] == ["api_server", "dm"] and parts[4]
+                and (row is None or (row.get("origin") == "hook" and not row.get("approval_id")))):
+            watched = box.find_watched_approval(profile=ctx.profile, session_id=parts[4],
+                                                approval_id=approval_id)
+            if watched is not None and (row is None or watched["approval_key"] != row["approval_key"]):
+                out, applied = box.settle_approval(
+                    approval_key=watched["approval_key"], decision=choice, surface=surface,
+                    actor=ctx.principal.name, note=note, run_id=watched.get("run_id"))
+                if applied:
+                    watched_out = out
         if row is None:
             settled = box.find_approval(session_key=session_key, run_id=run_id, approval_id=approval_id,
                                         waiting_only=False)
@@ -34,10 +51,10 @@ def settle(ctx, *, session_key=None, run_id=None, approval_id=None, choice, note
                 box.record_decision(approval_key=settled["approval_key"], outcome="too_late_already_decided",
                                     surface=surface, decision=choice, actor=ctx.principal.name, note=note,
                                     run_id=run_id)
-            return None
+            return watched_out
         out, applied = box.settle_approval(approval_key=row["approval_key"], decision=choice, surface=surface,
                                            actor=ctx.principal.name, note=note, run_id=run_id)
-        return out if applied else None
+        return out if applied else watched_out
     except Exception:  # noqa: BLE001 - bookkeeping must never break an answer that went through
         return None
 
