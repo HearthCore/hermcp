@@ -455,6 +455,11 @@ def read_only_principal(principal: Principal) -> Principal:
     `toolsets`, `profiles` and `deny_tools` are kept: they are what the caller may SEE, and the page
     must not widen them. Only the write capabilities (`access`, `secrets_write`, `dangerous`,
     `approvals_always`, `inbox_push`) are dropped — answering an approval needs write access.
+
+    `approvals` is a read capability on this page and is kept as the caller holds it: the read-only
+    principal buys nothing for a key without the scope, and granting it was how every key's page got
+    approval rows (issue #159). The page's own read-only identities (the private-network principal,
+    a view key) carry the flag themselves.
     """
     scopes = principal.scopes
     return Principal(
@@ -462,7 +467,7 @@ def read_only_principal(principal: Principal) -> Principal:
         principal.name,
         Scopes(access="read", toolsets=list(scopes.toolsets), profiles=list(scopes.profiles),
                deny_tools=list(scopes.deny_tools),
-               approvals=True,   # opens approvals_pending (listing only); answering needs write access
+               approvals=scopes.approvals is True,   # kept, never granted: listing needs the scope too
                ),
     )
 

@@ -197,6 +197,11 @@ def _message_rows(messages: List[Dict[str, Any]], limit_text: int = MSG_TEXT) ->
     return out
 
 
+def _approvals_visible(principal: Principal) -> bool:
+    """Does this caller's key hold the approvals scope? Decides approval content on every sub-page."""
+    return principal.scopes.approvals is True
+
+
 def _scoped(registry, principal: Principal, settings) -> tuple[Principal, List[str], Dict[str, str]]:
     """The read-only principal, the profiles to read, and the (mutable) error map."""
     errors: Dict[str, str] = {}
@@ -283,7 +288,9 @@ def _runs_of(settings, profile: str, session_id: str, allowed: Optional[set]) ->
     return out
 
 
-def _open_approvals(settings, profile: str, session_id: str) -> int:
+def _open_approvals(settings, profile: str, session_id: str, *, approvals: bool = True) -> int:
+    if not approvals:
+        return 0
     try:
         rows = get_inbox(settings).open_approvals([profile])
     except Exception:  # noqa: BLE001
@@ -357,44 +364,48 @@ def build_peek(registry, principal: Principal, settings, hermes_config: Dict[str
         })
         return out
 
-    # approval
-    key = ident
-    try:
-        res = call(registry, ro, settings, "approval_detail", approval_key=key) or {}
-    except Exception as exc:  # noqa: BLE001
-        return {**out, "ok": False, "error": f"Freigabe nicht lesbar: {clean(str(exc), 160)}"}
-    approval = res.get("approval") if isinstance(res, dict) else None
-    if not isinstance(approval, dict):
-        return {**out, "ok": False, "error": "Freigabe nicht gefunden"}
-    state = clean(approval.get("approval_state"), 20) or "?"
-    tone = {"waiting": "warn", "approved": "ok", "denied": "bad", "expired": "muted"}.get(state, "muted")
-    action = clean(redacted(approval.get("action")), 200)
-    out.update(tone=tone, symbol=sym(tone), title=action or "Freigabe",
-               type_label="FREIGABE WARTET" if state == "waiting" else "FREIGABE ENTSCHIEDEN")
-    out["facts"].update(profile=clean(approval.get("profile"), 40) or prof,
-                        surface=surface_label(approval.get("approval_surface")),
-                        last_active=iso(approval.get("approval_closed_at") or approval.get("ts")))
-    out["approval"] = {
-        "approval_key": safe_token(approval.get("approval_key")),
-        "state": state,
-        "decision": clean(approval.get("approval_decision"), 20),
-        "surface": surface_label(approval.get("approval_surface")),
-        "rationale": clean(redacted(approval.get("rationale")), 200),
-        "protocol": _protocol(res.get("protocol")),
-    }
-    out["actions"] = [{"at": p["at"], "role": "user" if p.get("outcome") == "applied" else "system",
-                       "text": p["text"]} for p in out["approval"]["protocol"][:PEEK_ACTIONS]]
-    sid = safe_token(approval.get("session_id"))
-    out["session_id"] = sid
-    if sid:
-        _peek_session(registry, ro, settings, out["facts"]["profile"], sid, targets, out, silent=True)
-    out["links"].update(session=f"/ledger/session/{quote(sid, safe='')}" if sid else None,
-                        **app_links(settings, targets, out["facts"]["profile"], sid))
-    _attach_ask(out, settings, "approval", {
-        "approval_key": key, "profile": out["facts"]["profile"], "surface": out["facts"]["surface"],
-        "age_s": _age_s(approval.get("ts")), "command": approval.get("action"),
-    })
-    return out
+    if kind == "approval":
+        # An approval is addressed by its key: without the approvals scope there is nothing to show,
+        # and the answer must not confirm that such a key exists (issue #159).
+        if not _approvals_visible(principal):
+            return {**out, "ok": False, "error": "Freigabe nicht gefunden"}
+        key = ident
+        try:
+            res = call(registry, ro, settings, "approval_detail", approval_key=key) or {}
+        except Exception as exc:  # noqa: BLE001
+            return {**out, "ok": False, "error": f"Freigabe nicht lesbar: {clean(str(exc), 160)}"}
+        approval = res.get("approval") if isinstance(res, dict) else None
+        if not isinstance(approval, dict):
+            return {**out, "ok": False, "error": "Freigabe nicht gefunden"}
+        state = clean(approval.get("approval_state"), 20) or "?"
+        tone = {"waiting": "warn", "approved": "ok", "denied": "bad", "expired": "muted"}.get(state, "muted")
+        action = clean(redacted(approval.get("action")), 200)
+        out.update(tone=tone, symbol=sym(tone), title=action or "Freigabe",
+                   type_label="FREIGABE WARTET" if state == "waiting" else "FREIGABE ENTSCHIEDEN")
+        out["facts"].update(profile=clean(approval.get("profile"), 40) or prof,
+                            surface=surface_label(approval.get("approval_surface")),
+                            last_active=iso(approval.get("approval_closed_at") or approval.get("ts")))
+        out["approval"] = {
+            "approval_key": safe_token(approval.get("approval_key")),
+            "state": state,
+            "decision": clean(approval.get("approval_decision"), 20),
+            "surface": surface_label(approval.get("approval_surface")),
+            "rationale": clean(redacted(approval.get("rationale")), 200),
+            "protocol": _protocol(res.get("protocol")),
+        }
+        out["actions"] = [{"at": p["at"], "role": "user" if p.get("outcome") == "applied" else "system",
+                           "text": p["text"]} for p in out["approval"]["protocol"][:PEEK_ACTIONS]]
+        sid = safe_token(approval.get("session_id"))
+        out["session_id"] = sid
+        if sid:
+            _peek_session(registry, ro, settings, out["facts"]["profile"], sid, targets, out, silent=True)
+        out["links"].update(session=f"/ledger/session/{quote(sid, safe='')}" if sid else None,
+                            **app_links(settings, targets, out["facts"]["profile"], sid))
+        _attach_ask(out, settings, "approval", {
+            "approval_key": key, "profile": out["facts"]["profile"], "surface": out["facts"]["surface"],
+            "age_s": _age_s(approval.get("ts")), "command": approval.get("action"),
+        })
+        return out
 
 
 def _protocol(rows: Any) -> List[Dict[str, Any]]:
@@ -510,7 +521,7 @@ def build_session(registry, principal: Principal, settings, hermes_config: Dict[
     rows = _message_rows(messages)
     state = session_status(meta, _now())
     runs = _runs_of(settings, used_profile, sid, None)
-    open_approvals = _open_approvals(settings, used_profile, sid)
+    open_approvals = _open_approvals(settings, used_profile, sid, approvals=_approvals_visible(principal))
 
     usage: Dict[str, int] = {}
     for row in messages:
@@ -739,10 +750,15 @@ def list_sessions(registry, principal: Principal, settings, hermes_config: Dict[
             "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")}
 
 
-def _events(settings, profiles: Optional[List[str]], limit: int = RUNS_FETCH) -> tuple:
-    """Inbox rows of every profile, classified with the shared function."""
+def _events(settings, profiles: Optional[List[str]], limit: int = RUNS_FETCH,
+            approvals: bool = True) -> tuple:
+    """Inbox rows of every profile, classified with the shared function.
+
+    `approvals=False` is the query for a caller without the approvals scope: no approval row reaches
+    the classifier, so no approval gets a row, an id or a place in any count of the page.
+    """
     try:
-        res = get_inbox(settings).list(limit=limit, profiles=profiles, status="all")
+        res = get_inbox(settings).list(limit=limit, profiles=profiles, status="all", approvals=approvals)
     except Exception as exc:  # noqa: BLE001
         return [], {"inbox": str(exc)}
     rows = []
@@ -816,7 +832,8 @@ def list_runs(registry, principal: Principal, settings, hermes_config: Dict[str,
     offset, limit = page_args(query)
     ro, profiles, errors = _scoped(registry, principal, settings)
     targets = _links(settings, hermes_config, request_base)
-    events, ev_errors = _events(settings, profiles if profiles != ["*"] else None)
+    events, ev_errors = _events(settings, profiles if profiles != ["*"] else None,
+                                approvals=_approvals_visible(principal))
     errors.update(ev_errors)
     meta = session_meta.Resolver(settings)
     for prof in {e.get("profile") for e in events if e.get("profile")}:
@@ -859,7 +876,8 @@ def list_approvals(registry, principal: Principal, settings, hermes_config: Dict
     offset, limit = page_args(query)
     ro, profiles, errors = _scoped(registry, principal, settings)
     targets = _links(settings, hermes_config, request_base)
-    events, ev_errors = _events(settings, profiles if profiles != ["*"] else None)
+    shown = _approvals_visible(principal)
+    events, ev_errors = _events(settings, profiles if profiles != ["*"] else None, approvals=shown)
     errors.update(ev_errors)
     want_state = clean(query.get("state"), 20) or clean(query.get("status"), 20)
     want_profile = clean(query.get("profile"), 40)

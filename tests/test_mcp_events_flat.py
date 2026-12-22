@@ -48,7 +48,7 @@ def env(happ, home, tmp_path, monkeypatch):
     box.open_approval(approval_key="k1", summary="synthetic", profile="default", origin="hook",
                       session_id="sess1", approval_id="req1", action="synthetic", rationale="synthetic")
     keys = KeyStore(tmp_path / "keys.json")
-    key, token = keys.create("events", Scopes(toolsets=["inbox"], profiles=["default"]))
+    key, token = keys.create("events", Scopes(toolsets=["inbox"], profiles=["default"], approvals=True))
 
     def post(url, body, headers, **kwargs):
         return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()

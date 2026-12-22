@@ -355,7 +355,8 @@ def test_inbox_attention_cuts_only_the_closed_lists(monkeypatch):
 
     monkeypatch.setattr(TI, "get_inbox", lambda settings: Box())
     ctx = SimpleNamespace(settings=None, restricted=False,
-                          principal=SimpleNamespace(id="k", scopes=SimpleNamespace(profiles=["*"], access="read")))
+                          principal=SimpleNamespace(id="k", scopes=SimpleNamespace(profiles=["*"], access="read",
+                                                                                    approvals=True)))
     monkeypatch.setattr(TI, "_profiles", lambda c: None)
     monkeypatch.setattr(TI, "_consumer", lambda c, consumer: "k")
 

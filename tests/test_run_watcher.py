@@ -496,12 +496,27 @@ def test_chat_run_status_exposes_the_authority_approval(home, gateway):
     app, tok, call = make_app(home)
     app.settings.hermes_api_url = f"http://127.0.0.1:{srv.server_port}"
     served(home, ["default"])
-    t = tok("claude", Scopes(access="read", toolsets=["chat"]))
+    t = tok("claude", Scopes(access="read", toolsets=["chat"], approvals=True))   # the prompt needs the scope
     gw.routes[("GET", "/v1/runs/run_1")] = authority_pending("rq9", gen=3, choices=("once", "session", "deny"))
     get_inbox(app.settings).add_watch(run_id="run_1", profile="default", session_id=None, key_id="k", key_name="claude")
     ok, r = call(t, "chat_run_status", run_id="run_1")
     assert ok and r["approval"] == {"request_id": "rq9", "choices": ["once", "session", "deny"]}
     assert r["pending_controls"][0]["prompt_id"] == "rq9" and r["execution_generation"] == 3
+
+
+def test_chat_run_status_keeps_the_state_and_drops_the_prompt_without_the_scope(home, gateway):
+    """A read key without `approvals` sees that the run waits — not the prompt, not `pending_controls`."""
+    srv, gw = gateway
+    app, tok, call = make_app(home)
+    app.settings.hermes_api_url = f"http://127.0.0.1:{srv.server_port}"
+    served(home, ["default"])
+    t = tok("claude", Scopes(access="read", toolsets=["chat"]))
+    gw.routes[("GET", "/v1/runs/run_1")] = authority_pending("rq9", gen=3, choices=("once", "session", "deny"))
+    get_inbox(app.settings).add_watch(run_id="run_1", profile="default", session_id=None, key_id="k", key_name="claude")
+    ok, r = call(t, "chat_run_status", run_id="run_1")
+    assert ok and r["status"] == "waiting_for_approval" and r["execution_generation"] == 3
+    assert "approval" not in r and "pending_controls" not in r and r["approval_visible"] is False
+    assert "rq9" not in json.dumps(r)
 
 
 def test_authority_approval_opens_an_inbox_row_and_closes_when_the_run_moves_on(rig):

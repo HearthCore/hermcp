@@ -180,7 +180,7 @@ def orchestration_overview(ctx, skills=True, plugins_exact=False, debug=False):
                                    "description": "Same consumer label you pass to inbox_poll (see there)"}})
 def hermes_status(ctx, consumer=None):
     from ..adapters.inbox_store import get_inbox
-    from .inbox import _consumer, _profiles, runs_active
+    from .inbox import _approvals, _consumer, _profiles, runs_active
     gw = scope_gateway(_gateway_state(profile_home("default")), ctx)
     info = served_info()
     names = [n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)]
@@ -217,9 +217,11 @@ def hermes_status(ctx, consumer=None):
         out["approvals_pending"] = {"total": sum(counts.values()), **({"by_profile": counts} if counts else {})}
     else:
         out["approvals_pending"] = "not visible to this key"
-    out["inbox"] = get_inbox(ctx.settings).digest(profiles=_profiles(ctx), consumer=_consumer(ctx, consumer))
+    scoped = _approvals(ctx)                 # query-level: no approval row, id or count without the scope
+    out["inbox"] = get_inbox(ctx.settings).digest(profiles=_profiles(ctx), consumer=_consumer(ctx, consumer),
+                                                  approvals=scoped)
     try:                                    # Teil 4: the open approvals themselves, not just a count
-        waiting = get_inbox(ctx.settings).open_approvals(_profiles(ctx))
+        waiting = get_inbox(ctx.settings).open_approvals(_profiles(ctx), approvals=scoped)
         if waiting:
             rows = [{k: a[k] for k in ("approval_key", "ts", "profile", "surface") if a.get(k)} for a in waiting[:10]]
             if ctx.principal.scopes.approvals:   # the text of what would run needs the explicit scope

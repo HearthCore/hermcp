@@ -200,9 +200,10 @@ def test_read_only_principal_never_keeps_write_access():
     admin = Principal("k1", "admin", Scopes(access="admin", profiles=["*"], approvals_always=True))
     ro = LB.read_only_principal(admin)
     assert ro.scopes.access == "read"
-    assert ro.scopes.approvals is True          # listing only; answering needs write access
+    assert ro.scopes.approvals is False          # never granted: approval listing needs the scope itself
     assert ro.scopes.approvals_always is False
     assert ro.id == "k1"
+    assert LB.read_only_principal(make_principal(approvals=True)).scopes.approvals is True   # kept when held
 
 
 # ---------------------------------------------------------------------------
