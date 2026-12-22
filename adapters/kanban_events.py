@@ -51,6 +51,7 @@ from typing import Any
 
 from . import mcp_events
 from .inbox_store import Inbox
+from ..toolsets import holds
 
 log = logging.getLogger("hermcp.events")
 
@@ -479,7 +480,12 @@ def _owns_card(key, assignee: str | None) -> bool:
 
 # -- authorization ------------------------------------------------------------------------------
 def authorize_subscribe(inbox, key, keys: dict, event_types, now: float) -> bool:
-    """Current ownership of the exact card, plus the exact event types this slice defines."""
+    """Current ownership of the exact card, plus the exact event types this slice defines.
+
+    The card signal is the Kanban toolset's: a key without `kanban` cannot subscribe to it (issue #159).
+    """
+    if not holds(key.scopes, "kanban"):
+        return False
     if not isinstance(event_types, (list, tuple)) or not event_types:
         return False
     if any(t not in EVENTS for t in event_types):
@@ -499,8 +505,11 @@ def authorize_delivery(inbox, key, keys: dict, event_name: str, payload: dict, n
 
     Local reads only: one bounded read-only query against the board database. A card that moved to
     another profile, a payload that does not belong to this selector, or a status filter the payload
-    does not satisfy refuses delivery.
+    does not satisfy refuses delivery. The Kanban toolset is rechecked here too, so a key whose
+    toolsets were narrowed after subscribing stops receiving card signals (issue #159).
     """
+    if not holds(key.scopes, "kanban"):
+        return False
     if event_name not in EVENTS or not EVENTS[event_name].validate_payload(payload):
         return False
     if not validate_selector(keys):

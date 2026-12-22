@@ -174,8 +174,8 @@ def test_subscribe_and_delivery_checks_follow_the_profile_scope(ledger, box):
     ledger.add("run_auth", JOB_A, "completed", NOW + 1, started=NOW + 1, finished=NOW + 2)
     ce.ingest(box, now=NOW + 5)
     keys = {"profile": "default", "job_id": JOB_A}
-    allowed = _Rec(Scopes(toolsets=["inbox"], profiles=["default"]))
-    other = _Rec(Scopes(toolsets=["inbox"], profiles=["researcher"]))
+    allowed = _Rec(Scopes(toolsets=["inbox", "cron"], profiles=["default"]))
+    other = _Rec(Scopes(toolsets=["inbox", "cron"], profiles=["researcher"]))
     assert ce.authorize_subscribe(box, allowed, keys, [ce.RUN_SETTLED], NOW)
     assert not ce.authorize_subscribe(box, other, keys, [ce.RUN_SETTLED], NOW)
     assert not ce.authorize_subscribe(box, allowed, {"profile": "default"}, [ce.RUN_SETTLED], NOW)
@@ -199,7 +199,7 @@ def test_catalog_and_flat_selector_advertise_the_new_family():
 def rpc(happ, home, tmp_path):
     box = Inbox(tmp_path / "inbox.db")
     keys = KeyStore(tmp_path / "keys.json")
-    key, token = keys.create("events", Scopes(toolsets=["inbox"], profiles=["default"]))
+    key, token = keys.create("events", Scopes(toolsets=["inbox", "cron"], profiles=["default"]))
 
     def post(url, body, headers, **kwargs):
         return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()

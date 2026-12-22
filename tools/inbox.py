@@ -23,6 +23,7 @@ from ..adapters import session_queue
 from ..adapters import session_meta
 from ..client_id import clean_handle
 from ..registry import ToolError
+from ..toolsets import holds
 from . import reg
 
 SRC = {"type": "string", "minLength": 1, "maxLength": MAX_SOURCE, "pattern": TOKEN_RE,
@@ -356,6 +357,8 @@ def _gateway_progress(ctx, runs: list[dict]) -> None:
     Join it by run_id; runs the gateway lists without detail (kind api) keep their watcher-based fields."""
     if not runs:
         return
+    if not holds(ctx.principal.scopes, "inbox"):
+        return                             # a run started through hermcp is the inbox toolset's data (#159)
     from ..adapters import active_work as AW
     snap = AW.snapshot(allowed_profiles=set(ctx.principal.scopes.profiles) if ctx.restricted else None)
     if not snap.get("available"):

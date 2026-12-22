@@ -25,7 +25,7 @@ SESSION = "agent:orchy:local:dm:dot"
 def _setup(tmp_path, profiles=("orchy",)):
     box = Inbox(tmp_path / "inbox.db")
     store = KeyStore(tmp_path / "keys.json")
-    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=list(profiles)))
+    key, _ = store.create("subscriber", Scopes(toolsets=["inbox", "sessions"], profiles=list(profiles)))
     return box, store, key, Principal(key.id, key.name, key.scopes)
 
 
@@ -134,12 +134,12 @@ def test_delivery_rechecks_authorization_and_revocation(tmp_path):
     sub = _subscribe(service, principal)
     worker = DeliveryWorker(box, store, post=lambda url, body, headers, **kw: (sent.append(json.loads(body)), (200, b""))[1])
     # Narrowing the key's profile scope after subscribing stops the delivery.
-    store.update_scopes(key.id, Scopes(toolsets=["inbox"], profiles=["dot"]))
+    store.update_scopes(key.id, Scopes(toolsets=["inbox", "sessions"], profiles=["dot"]))
     session_events.emit_settled_turn(box, profile=PROFILE, session_id=SESSION,
                                      run_id="run_1", turn_id="turn_1", status="completed")
     assert worker.tick() and sent == []
     # Restoring the scope does not resurrect the cancelled attempt; a new turn is delivered again.
-    store.update_scopes(key.id, Scopes(toolsets=["inbox"], profiles=[PROFILE]))
+    store.update_scopes(key.id, Scopes(toolsets=["inbox", "sessions"], profiles=[PROFILE]))
     session_events.emit_settled_turn(box, profile=PROFILE, session_id=SESSION,
                                      run_id="run_2", turn_id="turn_2", status="completed")
     assert worker.tick()

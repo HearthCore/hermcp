@@ -10,6 +10,7 @@ from ..adapters import overview as OV
 from ..adapters.common import cli_text, hermes_scope, list_profile_names, profile_home  # noqa: F401
 from ..adapters.served import served_info, split_profiles
 from ..settings import hermes_home, ignored_profiles
+from ..toolsets import holds, scope_view
 from . import reg
 
 DEBUG_PROP = {"type": "boolean", "default": False,
@@ -46,6 +47,8 @@ def hermes_health(ctx, detail=False, skills=True, debug=False):
         ver = cli_text(["--version"], timeout=20).strip().splitlines()[0]
     except Exception as exc:  # noqa: BLE001
         ver = f"unavailable: {exc}"
+    full = OV.profile_details(sp["ordered"], gw, with_skills=bool(skills) and holds(ctx.principal.scopes, "skills"),
+                              debug=debug) if detail else {}
     return {"hermcp": __version__, "hermes_version": ver,
             **({} if ctx.restricted else {"hermes_home": str(hermes_home())}),
             "gateway": gw, "profiles": sp["ordered"], "reachable_profiles": sp["reachable_profiles"],
@@ -54,7 +57,26 @@ def hermes_health(ctx, detail=False, skills=True, debug=False):
             "profiles_note": "profiles lists all on disk, active first; only reachable_profiles are served by the "
                              "running gateway (inactive ones are settings only; unknown = not determinable).",
             "time": time.time(),
-            **({"profile_details": OV.profile_details(sp["ordered"], gw, with_skills=skills, debug=debug)} if detail else {})}
+            **({"profile_details": _profile_view(full, ctx.principal.scopes)} if detail else {})}
+
+
+def _profile_view(details: dict, scopes) -> dict:
+    """Per-profile details without the MCP set and the skill counts a key's toolsets do not cover.
+
+    Both are another toolset's data: without `mcp` no server list and no count, without `skills` no
+    skill count (issue #159). Model, fallback chain, toolsets, adapters and served/parked stay.
+    """
+    mcp_on, skills_on = holds(scopes, "mcp"), holds(scopes, "skills")
+    out: dict = {}
+    for name, d in (details or {}).items():
+        row = {k: v for k, v in d.items() if k not in ("mcp", "skills")}
+        if mcp_on:
+            row["mcp"] = {"enabled_count": len((d.get("mcp") or {}).get("enabled") or []),
+                          "disabled_count": len((d.get("mcp") or {}).get("disabled") or [])}
+        if skills_on:
+            row["skills"] = d.get("skills")
+        out[name] = row
+    return out
 
 
 def hide_ignored(gw: dict, debug: bool = False) -> dict:
@@ -228,12 +250,16 @@ def status_gateway(ctx, debug=False):
                                   "description": "Only this profile's work (default: all served profiles)"}})
 def agents_live(ctx, profile=None):
     from ..adapters import active_work as AW
+    from .orch import narrow_live_agents
     allowed = set(ctx.principal.scopes.profiles) if ctx.restricted else None
     if profile and allowed is not None and profile not in allowed:
         from ..registry import ToolError
         raise ToolError("forbidden", f"profile {profile!r} not in key scope (allowed: {', '.join(sorted(allowed))})")
     meta.note_source("socket")
-    return AW.snapshot(allowed_profiles=allowed, profile=profile, settings=ctx.settings)
+    snap = AW.snapshot(allowed_profiles=allowed, profile=profile, settings=ctx.settings)
+    # A managed unit runs a Kanban worker and a cron row a cron job: those rows, and every count derived
+    # from them, exist only for a key that holds the toolset (issue #159).
+    return narrow_live_agents(snap, ctx.principal.scopes)
 
 
 @reg.tool("status_doctor", toolset="status",

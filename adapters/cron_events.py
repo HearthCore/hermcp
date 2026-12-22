@@ -75,6 +75,20 @@ def _ident(value: Any) -> str | None:
     return value if isinstance(value, str) and _IDENT.fullmatch(value) else None
 
 
+def holds(scopes, toolset: str) -> bool:
+    """Does the key hold this toolset? Same rule as :func:`hermcp.toolsets.holds`, without the import.
+
+    This module is imported by the shared events module during its own load, so it keeps to the
+    standard library and looks the helper up lazily instead of importing hermcp's scope module.
+    """
+    try:
+        from ..toolsets import holds as _holds
+
+        return _holds(scopes, toolset)
+    except Exception:  # noqa: BLE001 - an unreadable scope grants nothing
+        return False
+
+
 # -- payload and validation ------------------------------------------------------------------------
 def validate_payload(payload: Any) -> bool:
     if not isinstance(payload, dict):
@@ -98,7 +112,9 @@ def validate_selector(keys: Any) -> bool:
 
 
 def authorize_subscribe(inbox, record, keys, event_types, now) -> bool:
-    """Subscribe-time: the key must be allowed to read the selector's profile right now."""
+    """Subscribe-time: the key must hold `cron` and be allowed to read the selector's profile right now."""
+    if not holds(record.scopes, "cron"):
+        return False
     if not validate_selector(keys) or not event_types or set(event_types) != {RUN_SETTLED}:
         return False
     return record.scopes.profile_allowed(keys["profile"])
@@ -106,6 +122,8 @@ def authorize_subscribe(inbox, record, keys, event_types, now) -> bool:
 
 def authorize_delivery(inbox, record, keys, event_name, payload, now) -> bool:
     """Delivery-time recheck under the admission lock: local reads only, no writes, no network."""
+    if not holds(record.scopes, "cron"):
+        return False
     if event_name != RUN_SETTLED or not validate_payload(payload):
         return False
     if payload["profile"] != keys.get("profile") or payload["job_id"] != keys.get("job_id"):

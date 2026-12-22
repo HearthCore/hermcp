@@ -57,6 +57,7 @@ from .ratelimit import RateLimited, RateLimiter
 from .registry import Principal
 from .scopes import Scopes
 from .settings import LEDGER_LIST_MAX as LIST_LIMIT_MAX, LEDGER_LIST_MIN as LIST_LIMIT_MIN
+from .toolsets import holds, scope_view
 
 POLL_SECONDS_DEFAULT = 15
 CACHE_TTL_S = 8.0
@@ -599,14 +600,46 @@ def _approvals(registry, principal, settings, profiles: List[str], errors: Dict[
     return {"count": len(items), "hidden": hidden, "mode": mode, "items": items[:20]}
 
 
+def _take_key(item: Dict[str, Any]):
+    """The identity a row is de-duplicated by, if the row body is an object."""
+    return item.get("run_id") or item.get("job_id") or item.get("id") if isinstance(item, dict) else None
+
+
+def readable_sessions(rows, scopes) -> list:
+    """The rows whose fields the key may see (issue #159).
+
+    A row that carries a session id or a session title holds the sessions toolset's data -- even when
+    that value is null, the session id is the stable id of a run; a row that carries a job id, a job
+    name or a cron error holds the cron toolset's. Such a row is not built at all: no id, no title and
+    no count derived from it reaches the page.
+    """
+    sessions_on, cron_on = holds(scopes, "sessions"), holds(scopes, "cron")
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        # A row keeps its own identity (run id, approval key) so two runs stay distinguishable; the
+        # session title is only ever the sessions toolset's derived label.
+        if ("session_title" in row or (row.get("session_id") and not row.get("run_id"))) and not sessions_on:
+            continue
+        if (row.get("job_id") or row.get("job_name") or
+                (row.get("error") and row.get("peek") == "cron")) and not cron_on:
+            continue
+        out.append(row)
+    return out
+
+
 def _sessions(registry, principal, settings, profiles: List[str], targets, errors,
               expand=()) -> Dict[str, Any]:
-    """Sessions per profile, newest first.
+    """Sessions per profile, newest first, as (row, live) pairs.
 
     Fetches one row more than the window asks for (or the fetch ceiling when the list is expanded),
     so the payload can say exactly how many rows exist without shipping them.
     """
     now = time.time()
+    # Sessions are the sessions toolset's data: without it, no session row and no count (issue #159).
+    if not holds(principal.scopes, "sessions"):
+        return {"count": 0, "items": [], "capped": False}
     per_profile = FETCH_MAX if "sessions" in (expand or ()) else list_limit(settings, "sessions") + 1
     rows: List[Dict[str, Any]] = []
     capped = False
@@ -643,8 +676,12 @@ def _sessions(registry, principal, settings, profiles: List[str], targets, error
 
 
 def _cron(registry, principal, settings, targets, window_hours: int, errors) -> Dict[str, Any]:
+    """Cron runs of the window — one toolset's data, so a key without `cron` reads none of it."""
     since = (datetime.now(timezone.utc) - timedelta(hours=window_hours)).isoformat(timespec="seconds")
     out: Dict[str, Any] = {"window_hours": window_hours, "since": since, "runs": [], "failed": []}
+    if not holds(principal.scopes, "cron"):
+        out.update(count=0, truncated=False, failed_count=0)
+        return out
     try:
         recent = call(registry, principal, settings, "cron_runs", since=since, limit=100) or {}
         out["runs"] = [cron_run_view(r, targets) for r in recent.get("runs") or []]
@@ -720,25 +757,120 @@ def _attention(registry, principal, settings, profiles, targets, window_hours, e
     profile scope, so the buckets and the counters are the tool's. The page only DRAWS what is still
     open: settled failures and decided approvals are not rendered here (they stay in the inbox and in
     the MCP tools — `inbox_attention`, `inbox_list detail=true`, `approval_detail`).
+
+    `profiles` is the inbox toolset's view (see :func:`inbox_profiles`): a key without the inbox
+    reads no rows, and a single-toolset key only its own profile.
     """
     from .adapters import attention as AT
 
     empty = {"waiting": [], "attention": [], "interrupted": [], "counts": AT.counts({}),
              "approvals_waiting": 0, "failed_runs_24h": 0}
-    try:
-        res = call(registry, principal, settings, "inbox_attention", hours=int(window_hours)) or {}
-    except Exception as exc:  # noqa: BLE001 - a broken inbox must not take the page down
-        errors.setdefault("inbox_attention", str(exc))
-        return empty
+    rows, dropped = narrow_event_kinds(_inbox_rows(settings, profiles, approvals=principal.scopes.approvals is True,
+                                                   hours=float(window_hours)), principal.scopes)
+    if not rows:                       # nothing readable: the one classification the tools use decides
+        try:
+            view = call(registry, principal, settings, "inbox_attention", hours=int(window_hours)) or {}
+        except Exception as exc:  # noqa: BLE001 - a broken inbox must not take the page down
+            errors.setdefault("inbox_attention", str(exc))
+            return empty
+        rows = [{**row, "_bucket": bucket}
+                for bucket, key in (("waiting", "waiting"), ("attention", "attention"),
+                                    ("interrupted", "interrupted"))
+                for row in view.get(key) or [] if isinstance(row, dict)]
+        rows, dropped = narrow_event_kinds(rows, principal.scopes)
     out = {
-        "waiting": [approval_view(e, e.get("profile")) for e in res.get("waiting") or []],
-        "attention": [failed_run_view(e, targets) for e in res.get("attention") or []],
-        "interrupted": [interrupted_run_view(e, targets) for e in res.get("interrupted") or []],
-        "counts": res.get("counts") or AT.counts({}),
+        "waiting": [approval_view(e, e.get("profile")) for e in rows if e.get("_bucket") == "waiting"],
+        "attention": [failed_run_view(e, targets) for e in rows if e.get("_bucket") == "attention"],
+        "interrupted": [interrupted_run_view(e, targets) for e in rows if e.get("_bucket") == "interrupted"],
+        "counts": AT.counts(AT.bucket(rows)),
     }
+    if dropped:
+        errors["attention_toolsets"] = f"{dropped} inbox rows belong to a toolset this key does not hold"
     out["approvals_waiting"] = out["counts"].get("approvals_waiting", 0)
     out["failed_runs_24h"] = out["counts"].get("failed_runs_24h", 0)
     out["note"] = AT.describe()
+    return out
+
+
+def inbox_profiles(scopes, profiles: List[str]) -> List[str]:
+    """The profiles `inbox_attention` may read: none at all without the inbox toolset (issue #159)."""
+    return scope_view(scopes, "inbox", profiles).profiles
+
+
+def _inbox_rows(settings, profiles, approvals: bool = False, hours: float = 24.0) -> List[Dict[str, Any]]:
+    """Open inbox rows of the given profiles, classified once with the shared function."""
+    from .adapters import attention as AT
+
+    res = get_inbox(settings).list(limit=FETCH_MAX, profiles=list(profiles) or ["\0none"],
+                                   status="all", approvals=approvals)
+    if not res.get("events"):
+        # Nothing in the store: ask the one classification the tools use, so the page and the tools
+        # cannot disagree about the same (here: empty) source either.
+        from .adapters import attention as AT
+        try:
+            view = get_inbox(settings).attention_view(profiles=list(profiles) or ["\0none"],
+                                                      hours=float(hours), history_limit=0,                    
+                                                      approvals=approvals)
+        except Exception:  # noqa: BLE001 - an unreadable store is an empty page, not a broken one
+            return []
+        rows = []
+        for name in ("waiting", "attention", "interrupted"):
+            rows += [{**row, "_bucket": name if name != "attention" else AT.ATTENTION}
+                     for row in view.get(name) or [] if isinstance(row, dict)]
+        return rows
+    return [{**row, "_bucket": AT.classify(row)} for row in res.get("events") or [] if isinstance(row, dict)]
+
+
+# An attention row names the inbox row it came from: approvals, runs, but also jobs (a failed cron run
+# is the cron toolset's data) and sessions (a turn of the sessions toolset). Without the toolset, the
+# row is not built at all -- neither as a row nor in a count (issue #159).
+_EVENT_KIND_TOOLSET = {"cron": "cron", "cron_error": "cron", "session": "sessions"}
+
+
+def event_kind_toolset(event: Dict[str, Any]) -> str | None:
+    """The toolset one inbox row belongs to, when the row itself says so (None = not narrowed here)."""
+    if not isinstance(event, dict):
+        return None
+    for key in ("job_id", "job_name"):
+        if event.get(key):
+            return "cron"
+    return _EVENT_KIND_TOOLSET.get(str(event.get("kind") or ""))
+
+
+def narrow_event_kinds(rows: List[Dict[str, Any]], scopes) -> tuple[List[Dict[str, Any]], int]:
+    """The rows whose toolset the caller holds, and how many were left out.
+
+    Used wherever inbox rows are turned into another toolset's output (the Ledger's attention area,
+    `hermes_status`): a row of an unheld toolset is not listed and not counted, so no count can
+    advertise content the key may not read.
+    """
+    kept, dropped = [], 0
+    for row in rows or []:
+        owner = event_kind_toolset(row)
+        if owner and not holds(scopes, owner):
+            dropped += 1
+            continue
+        kept.append(row)
+    return kept, dropped
+
+
+def _narrow_event_kinds(out: Dict[str, Any], principal: Principal) -> Dict[str, Any]:
+    """Drop the open rows (and their counts) that belong to a toolset the caller does not hold.
+
+    Only the three lists this function's caller built are consulted. Approval rows are decided by the
+    approvals scope in the store query already, so a row that survives that filter stays.
+    """
+    from .adapters import attention as AT
+
+    dropped = 0
+    for name in ("waiting", "attention", "interrupted"):
+        out[name], left = narrow_event_kinds(out.get(name) or [], principal.scopes)
+        dropped += left
+    if dropped:
+        counts = dict(out.get("counts") or AT.counts({}))
+        counts["attention_total"] = len(out["attention"])
+        out["counts"] = counts
+        out["failed_runs_24h"] = len(out["attention"])
     return out
 
 
@@ -781,7 +913,8 @@ def build_overview(registry, principal: Principal, settings, hermes_config: Dict
         errors["profiles"] = str(exc)
         profiles = ["default"]
     payload["profiles"] = profiles
-    payload["kanban_url"] = kanban_url(settings, targets)
+    # The board is the Kanban toolset's surface: without it, no link and no board name (issue #159).
+    payload["kanban_url"] = kanban_url(settings, targets) if holds(principal.scopes, "kanban") else None
     try:
         payload["clients"] = clients_view.build(get_inbox(settings), key_id=None if see_all else caller_id,
                                                 allowed_profiles=allowed)
@@ -791,14 +924,21 @@ def build_overview(registry, principal: Principal, settings, hermes_config: Dict
     payload["gateway"] = _gateway(registry, principal, settings, errors)
     sessions = _sessions(registry, principal, settings, profiles, targets, errors, expand)
     cron = _cron(registry, principal, settings, targets, window_hours, errors)
-    attention = _attention(registry, principal, settings, profiles, targets, window_hours, errors)
+    attention = _attention(registry, principal, settings, inbox_profiles(principal.scopes, profiles),
+                           targets, window_hours, errors)
 
-    # Which rows the page actually receives (the rest is fetched again on "Mehr anzeigen").
+    # Which rows the page actually receives (the rest is fetched again on "Mehr anzeigen"). Rows that
+    # carry another toolset's fields are left out here, before a window or a count is computed.
     session_items, session_list = window_list(sessions["items"], settings, "sessions", expand)
+    session_items = readable_sessions(session_items, principal.scopes)
     cron_items, cron_list = window_list(cron.get("runs") or [], settings, "cron", expand)
+    cron_items = readable_sessions(cron_items, principal.scopes)
     failed_cron, failed_cron_list = window_list(cron.get("failed") or [], settings, "cron", expand)
+    failed_cron = readable_sessions(failed_cron, principal.scopes)
     failed_chat, failed_chat_list = window_list(attention["attention"], settings, "runs", expand)
+    failed_chat = readable_sessions(failed_chat, principal.scopes)
     interrupted, interrupted_list = window_list(attention["interrupted"], settings, "runs", expand)
+    interrupted = readable_sessions(interrupted, principal.scopes)
 
     # Approvals shown in the page come from the shared classification, not from a second read path:
     # a waiting approval is attention; a decided one is not rendered at all (the tools keep it).
@@ -829,7 +969,7 @@ def build_overview(registry, principal: Principal, settings, hermes_config: Dict
         "failed_cron_list": failed_cron_list,
         "digest": {"failed_runs_24h": attention["counts"].get("failed_runs_24h", 0),
                    "approvals_waiting": attention["counts"].get("approvals_waiting", 0)},
-        "active_sessions": sum(1 for s in sessions["items"] if s["status"] == "aktiv"),
+        "active_sessions": sum(1 for row in session_items if row["status"] == "aktiv"),
         "total": (attention["counts"].get("attention_total", 0) + len(cron.get("failed") or [])),
     }
     payload["build_ms"] = int((time.time() - started) * 1000)

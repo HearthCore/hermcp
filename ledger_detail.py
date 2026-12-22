@@ -27,8 +27,10 @@ from . import ledger_ask as ASK
 from .adapters.inbox_store import get_inbox
 from .ledger_page import (WINDOW_HOURS_DEFAULT, call, clean, dashboard_url, desktop_url,
                           iso, link_targets, build_link, read_only_principal, redacted, safe_token,
-                          session_label, session_status, _read_reachable_profiles, _gateway)
+                          session_label, session_status, _read_reachable_profiles, _gateway,
+                          kanban_url as kanban_board_url)
 from .registry import Principal
+from .toolsets import View, holds, scope_view
 
 PEEK_ACTIONS = 3
 PEEK_TEXT = 160
@@ -203,7 +205,11 @@ def _approvals_visible(principal: Principal) -> bool:
 
 
 def _scoped(registry, principal: Principal, settings) -> tuple[Principal, List[str], Dict[str, str]]:
-    """The read-only principal, the profiles to read, and the (mutable) error map."""
+    """The read-only principal, every profile it may see, and the (mutable) error map.
+
+    The profiles here are the *profile* scope (layer 1). Data of one toolset is narrowed further by
+    :func:`_view`, so a key that does not hold a toolset never gets its source read (issue #159).
+    """
     errors: Dict[str, str] = {}
     allowed = set(principal.scopes.profiles) if (principal.scopes.profiles and "*" not in principal.scopes.profiles) else None
     ro = read_only_principal(principal)
@@ -215,6 +221,15 @@ def _scoped(registry, principal: Principal, settings) -> tuple[Principal, List[s
     if allowed is not None:
         profiles = [p for p in profiles if p in allowed] or list(allowed)
     return ro, profiles, errors
+
+
+def _view(principal: Principal, toolset: str, profiles: List[str]) -> View:
+    """What this caller may read for one toolset: no reading at all without it (issue #159).
+
+    A single-toolset key is pinned to its own profile (:mod:`hermcp.toolsets`); an `*` key keeps the
+    profiles the profile scope already produced.
+    """
+    return scope_view(principal.scopes, toolset, profiles)
 
 
 def _links(settings, hermes_config: Dict[str, Any], request_base: str) -> Dict[str, Any]:
@@ -917,10 +932,16 @@ def list_approvals(registry, principal: Principal, settings, hermes_config: Dict
 
 def list_cron(registry, principal: Principal, settings, hermes_config: Dict[str, Any],
               query: Dict[str, Any], request_base: str = "") -> Dict[str, Any]:
-    """Cron runs, paged, from the same read tool the start page and the tools use."""
+    """Cron runs, paged, from the same read tool the start page and the tools use.
+
+    Cron is one toolset's data: a key without it gets no cron row and no cron count, and its source is
+    never read (issue #159). A single-toolset key reads its own profile only.
+    """
     offset, limit = page_args(query)
     hours = window_hours(query, default=168)
     ro, profiles, errors = _scoped(registry, principal, settings)
+    view = _view(principal, "cron", profiles)
+    profiles = view.profiles if view.native else []
     targets = _links(settings, hermes_config, request_base)
     want_status = clean(query.get("status"), 20)
     want_profile = clean(query.get("profile"), 40)
@@ -938,8 +959,8 @@ def list_cron(registry, principal: Principal, settings, hermes_config: Dict[str,
         except Exception as exc:  # noqa: BLE001
             return {}, str(exc)
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(profiles)))) as pool:
-        cron_results = list(pool.map(one_cron, profiles))
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(profiles)))) as pool:
+        cron_results = list(pool.map(one_cron, profiles)) if profiles else []
     for prof, (res, err) in zip(profiles, cron_results):
         if err:
             errors.setdefault("cron_runs", err)
@@ -977,6 +998,19 @@ def list_cron(registry, principal: Principal, settings, hermes_config: Dict[str,
             "has_more": offset + len(page) < len(rows), "capped": capped,
             "filters": _filters_echo(query, ("status", "profile", "job", "hours", "q")),
             "profiles": profiles, "errors": errors, "links": targets,
+            "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")}
+
+
+def list_kanban(registry, principal: Principal, settings, hermes_config: Dict[str, Any],
+                query: Dict[str, Any], request_base: str = "") -> Dict[str, Any]:
+    """The Kanban board link, or none at all.
+
+    The board is the Kanban toolset's surface: a key without it gets neither the link nor the key name
+    (issue #159). There is nothing to page here, so the answer is just the section.
+    """
+    targets = _links(settings, hermes_config, request_base)
+    url = kanban_board_url(settings, targets) if holds(principal.scopes, "kanban") else None
+    return {"kind": "kanban", "items": [], "total": 0, "kanban_url": url,
             "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")}
 
 

@@ -94,6 +94,14 @@ def counts(buckets: Dict[str, List[Dict[str, Any]]]) -> Dict[str, int]:
     }
 
 
+def bucket(rows: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """Group already-``_bucket``-classified rows by bucket (the shape :func:`counts` reads)."""
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows or []:
+        out.setdefault(str(row.get("_bucket") or ""), []).append(row)
+    return out
+
+
 def describe() -> str:
     """The wording the page and the tools both use for the default view."""
     return ("open approvals, failed or lost runs that nothing settled, and runs waiting for an approval. "

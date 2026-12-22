@@ -308,7 +308,7 @@ def test_runs_active_takes_progress_from_the_gateway(monkeypatch):
         {"kind": "chat", "run_id": "run_a", "idle_s": 0.4, "elapsed_s": 61.9, "current_tool": "terminal"},
         {"kind": "api", "pid": 1}]}
     monkeypatch.setattr(AW, "snapshot", lambda **kw: snap)
-    ctx = SimpleNamespace(restricted=False, principal=SimpleNamespace(scopes=SimpleNamespace(profiles=[])))
+    ctx = SimpleNamespace(restricted=False, principal=SimpleNamespace(scopes=SimpleNamespace(profiles=[], toolsets=["*"])))
     runs = [{"run_id": "run_a", "idle_seconds": None}, {"run_id": "run_b", "idle_seconds": None}]
     _gateway_progress(ctx, runs)
     assert runs[0] == {"run_id": "run_a", "idle_seconds": 0, "running_seconds": 61, "current_tool": "terminal",
