@@ -177,6 +177,7 @@ OVERRIDES: dict[str, str] = {
 
 #: Titles that the mechanical form of the name would get wrong or read badly.
 TITLE_OVERRIDES: dict[str, str] = {
+    "chat_named_chats": "List named chats",
     "hermes_call": "Call any tool",
     "hermes_describe_tool": "Describe a tool",
     "hermes_health": "Health overview",

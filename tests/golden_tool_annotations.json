@@ -80,6 +80,15 @@
   },
   "title": "Chat history"
  },
+ "chat_named_chats": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "title": "List named chats"
+ },
  "chat_run_approval": {
   "annotations": {
    "destructiveHint": true,

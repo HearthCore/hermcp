@@ -6,10 +6,10 @@ import re
 import time
 import uuid
 
-from ..adapters import approval_ledger, hapi, session_queue
+from ..adapters import approval_ledger, hapi, named_chats, session_queue
 from ..adapters.inbox_store import get_inbox
 from ..adapters.run_approval import pending_approval
-from ..adapters.served import reachable, require_served
+from ..adapters.served import annotate, reachable, require_served
 from ..registry import AdapterError, ToolError
 from . import reg
 from .sessions import sessions_list, sessions_messages
@@ -39,6 +39,11 @@ REGISTER_HINT = ("This run is not attributed to a session. Register once with se
 UNCONFIRMED_NEXT = ("The start request got no usable answer, so the run may or may not exist. First check "
                     "chat_conversations (newest conversation) and inbox_poll (run events); only if nothing shows up, "
                     "call chat_send again with the SAME request_key and the SAME message (it will not start a second run).")
+NAMED_CHAT = {"type": "string", "minLength": 1, "maxLength": 200,
+              "description": "Send into the profile's native named chat with this exact label (chat_named_chats lists "
+                             "them, e.g. \"Bot Chat\") instead of starting a new session. Mutually exclusive with "
+                             "session_id; refused when the profile has no such chat or the label does not resolve to "
+                             "exactly one chat. The resolved session id is returned as session_id."}
 
 
 # ---- per-run model route (model / provider / model_options) --------------------------------------------------
@@ -205,9 +210,11 @@ MODE = {"type": "string", "enum": list(MODES), "default": "queue",
                       "the same request_key and message; that never starts a second run. wait_seconds (0-20, default 0) "
                       "optionally waits for a short answer. "
                       "Optional model, provider, model_options pick the model for this run only; a request, not a guarantee "
-                      "(an existing session may keep its own): see `runtime` in chat_run_status. Refused with mode=steer.",
+                      "(an existing session may keep its own): see `runtime` in chat_run_status. Refused with mode=steer. "
+                      "named_chat targets the profile's native named chat instead of a new session (see chat_named_chats).",
           properties={"message": {"type": "string", "minLength": 1, "maxLength": 20000},
                       "session_id": {"type": "string", "description": "Continue an existing session"},
+                      "named_chat": NAMED_CHAT,
                       "mode": MODE,
                       "request_key": REQUEST_KEY,
                       "client_session": CLIENT_SESSION,
@@ -218,10 +225,15 @@ MODE = {"type": "string", "enum": list(MODES), "default": "queue",
                       "model": MODEL, "provider": PROVIDER, "model_options": MODEL_OPTIONS},
           required=["message"])
 def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, mode="queue", client_session=None,
-              force=False, model=None, provider=None, model_options=None):
+              force=False, model=None, provider=None, model_options=None, named_chat=None):
     started = time.monotonic()
     require_served(ctx.profile)
     _resolve_session(ctx, client_session)
+    if named_chat is not None and session_id:
+        raise ToolError("invalid_arguments", "named_chat and session_id are mutually exclusive: named_chat targets "
+                        "the profile's named chat, session_id continues one exact session. Nothing was sent.")
+    if named_chat is not None:
+        session_id = _resolve_named_chat(ctx, named_chat)
     mode = mode or "queue"
     if mode not in MODES:
         raise ToolError("invalid_arguments", f"mode={mode!r} is invalid: mode must be one of {list(MODES)}")
@@ -504,6 +516,36 @@ def _register_watch(ctx, run_id, session_id, client_session=None) -> dict:
     return {"registered": True, "note": "poll inbox_poll for run_finished / run_failed / needs_approval"}
 
 
+def _resolve_named_chat(ctx, named_chat) -> str:
+    """The session id of the profile's named chat *named_chat*, resolved against the native store.
+
+    Fails closed: an unknown label, a label whose exact title no longer resolves (renamed, reset
+    away, deliberately archived) or a chat whose id cannot be read is refused before anything is
+    sent. The lookup is the store's own exact-title resolution for THIS profile — never a title
+    guess, never another profile's chat.
+    """
+    label = (named_chat or "").strip()
+    if not label:
+        raise ToolError("invalid_arguments", "named_chat must be a non-empty chat label")
+    try:
+        found = named_chats.find(ctx.profile, label)
+    except ToolError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - an unreadable store is a refusal, never a guess
+        raise ToolError("named_chat_unavailable",
+                        f"cannot read profile {ctx.profile!r}'s chats to resolve named_chat {label!r} "
+                        f"({type(exc).__name__}); nothing was sent") from None
+    if found is None:
+        raise ToolError("named_chat_not_found",
+                        f"profile {ctx.profile!r} has no chat named {label!r} (renamed, reset away or archived "
+                        "chats are gone; chat_named_chats lists the current ones). Nothing was sent.",
+                        profile=ctx.profile, label=label)
+    if not found.get("session_id"):
+        raise ToolError("named_chat_unavailable",
+                        f"chat {label!r} of profile {ctx.profile!r} has no readable session id; nothing was sent")
+    return str(found["session_id"])
+
+
 def _resolve_session(ctx, client_session):
     """A client_session must be a handle hermcp issued to THIS key. Returns the card (None when no handle given)."""
     if not client_session:
@@ -673,6 +715,23 @@ def chat_conversations(ctx, limit=15, source=None):
 def chat_history(ctx, session_id, limit=20):
     require_served(ctx.profile)
     return sessions_messages(ctx, session_id=session_id, limit=limit, latest=True, max_chars=1500)
+
+
+@reg.tool("chat_named_chats", toolset="chat", profile_aware=True,
+          description=("The profile's native named chats — conversations whose title is their identity, Bot Mode's "
+                       "\"Bot Chat\" first. Read-only: session_id (the id a turn targets), profile, label and lifecycle "
+                       "(hidden, archived, ended); no message content. Use a label as chat_send named_chat to send into "
+                       "that chat instead of starting a new session. Works for profiles that are not served."),
+          properties={})
+def chat_named_chats(ctx):
+    try:
+        rows = named_chats.listing(ctx.profile)
+    except ToolError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - an unreadable store is an answer, never a traceback
+        raise ToolError("named_chat_unavailable",
+                        f"cannot read profile {ctx.profile!r}'s chats ({type(exc).__name__})") from None
+    return annotate({"count": len(rows), "named_chats": rows}, ctx.profile)
 
 
 ALLOWED_CHOICES = ("once", "session", "deny")

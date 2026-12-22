@@ -342,6 +342,37 @@ since Hermes would let one of them win unseen. Credentials always come from the 
   adding or dropping them) is refused as `request_key_conflict` and never confirmed as a repeat. Use a new `request_key`
   for another model choice.
 
+### Named chats (chat_named_chats and named_chat)
+
+A *named chat* is a Hermes conversation whose **title is its identity** — Bot Mode's `Bot Chat` is the canonical one,
+and every delivery door in Hermes (`hermes peer dm`, `bot_relay.deliver`, `hermes -p <bot> chat -c "Bot Chat"`) finds it
+by that exact title. hermcp adds no registry of its own: `chat_named_chats` and `chat_send named_chat` ask the profile's
+own store the same question those doors ask (`get_by_title` / `resolve_by_title` in the storage interface,
+`persistence/conversation/sessions.py`), through the in-process handle `sessions_*` already uses.
+
+**What the native surface gives (verified against the installed Hermes, not assumed):**
+
+| Question | Native answer |
+|---|---|
+| Stable identity | The exact title. `resolve_by_title("Bot Chat")` resolves the canonical chat **exactly** and never to a `Bot Chat #N` sibling; any other label prefers its newest numbered continuation, then the exact title. |
+| The id a turn targets | The compression **tip** of the resolved row (`store.lineage.tip`). A reset or a compression moves the tip; the title stays. |
+| Profile ownership | The lookup runs inside one profile's store (`profile_scope(home=<profile home>)`), so a chat of another profile is simply not found. |
+| Rename | Any named chat can be retitled (`set_title`); the canonical `Bot Chat` cannot (`CanonicalTitleLocked`: its name is its identity). |
+| Reset | A reset lineage shows as its untitled tip; the old title then resolves to nothing — it does not fall through to a numbered sibling. |
+| Retirement | A deliberate archive releases the canonical title (`get_by_title` reads it as absent), so Hermes mints a fresh chat under the same name on the next delivery. A recoverable auto-archive stays visible. |
+| Hidden | Bot Mode's canonical chats are hidden from listings; the exact-title lookup sees them, the plain listing does not. |
+
+**The named chat is a logical target.** The row behind a label can change while hermcp keeps running — a reset moves
+the tip, a retirement plus a re-mint replaces the chat under the same name. So the label is resolved **fresh from the
+store on every dispatch**; there is no startup map and no cached session id. The result is the concrete `session_id`
+that was actually used, which is what an exact session-turn subscription needs: a subscription on the old id does not
+silently follow a rebind, and the next `chat_send named_chat` picks the new one.
+
+**Fails closed, before anything is sent:** an unknown label (`named_chat_not_found`), a label whose exact title no
+longer resolves (renamed, reset away, deliberately archived), a chat of another profile, an unreadable store
+(`named_chat_unavailable`), and `named_chat` together with `session_id` (`invalid_arguments`). An exact `session_id`
+keeps meaning exactly that session: a retired chat is never swapped for its successor behind the caller's back.
+
 ### Steering, cancelling and replacing runs
 
 Hermes 0.22.5 gives the api_server native control doors, and hermcp uses exactly those (nothing is reimplemented):
