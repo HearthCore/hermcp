@@ -83,9 +83,14 @@ def skill_counts(profile: str) -> dict[str, Any]:
 
 
 def profile_details(names: list[str], gw: dict[str, Any], *, with_skills: bool = True,
-                    debug: bool = False) -> dict[str, dict[str, Any]]:
+                    debug: bool = False, with_mcp: bool = True) -> dict[str, dict[str, Any]]:
     """name -> compact details (model, fallbacks, toolsets, mcp, adapters, served/parked, skills).
-    Stale adapter leftovers of dead gateway processes only appear with debug=True."""
+
+    `with_skills` and `with_mcp` decide whether the source is read at all: a caller that may not see
+    the MCP server set or the skill counts passes False, so the data is never built for the answer
+    rather than dropped from it afterwards (issue #159). A missing key is `None` for skills and an
+    absent key for mcp. Stale adapter leftovers of dead gateway processes only appear with debug=True.
+    """
     info = served_info()
     served = set(info["served"]) if info["status"] == "known" else None
     parked = gw.get("parked_profiles") if isinstance(gw.get("parked_profiles"), dict) else {}
@@ -107,7 +112,7 @@ def profile_details(names: list[str], gw: dict[str, Any], *, with_skills: bool =
             "served": None if served is None else n in served, "parked": n in parked,
             "adapters": adapters_of(n, gw.get("platforms") or {}, gw.get("stale_platforms") or {},
                                     include_stale=debug),
-            "mcp": mcp_sets(cfg),
+            **({"mcp": mcp_sets(cfg)} if with_mcp else {}),
             "skills": skills.get(n) if with_skills else None,
             "config_source": str(profile_home(n) / "config.yaml"),
         }

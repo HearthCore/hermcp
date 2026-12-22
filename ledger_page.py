@@ -751,33 +751,20 @@ def _split_superseded(registry, principal, settings, rows, since, errors) -> tup
 
 
 def _attention(registry, principal, settings, profiles, targets, window_hours, errors) -> Dict[str, Any]:
-    """The inbox half of the page: one call to the shared classification (`inbox_attention`).
+    """The inbox half of the page: the shared classification, narrowed to the key's toolsets.
 
-    The page does no grouping of its own. It asks the same tool a key would call, with the same
-    profile scope, so the buckets and the counters are the tool's. The page only DRAWS what is still
-    open: settled failures and decided approvals are not rendered here (they stay in the inbox and in
-    the MCP tools — `inbox_attention`, `inbox_list detail=true`, `approval_detail`).
+    The page does no grouping of its own: ``_inbox_rows`` asks ``attention_view`` — the same
+    classification, profile scope, window and read state a key's ``inbox_attention`` uses — so the
+    buckets and the counters are the tool's. The page only DRAWS what is still open: settled failures
+    and decided approvals are not rendered here (they stay in the inbox and in the MCP tools.
 
     `profiles` is the inbox toolset's view (see :func:`inbox_profiles`): a key without the inbox
     reads no rows, and a single-toolset key only its own profile.
     """
     from .adapters import attention as AT
 
-    empty = {"waiting": [], "attention": [], "interrupted": [], "counts": AT.counts({}),
-             "approvals_waiting": 0, "failed_runs_24h": 0}
     rows, dropped = narrow_event_kinds(_inbox_rows(settings, profiles, approvals=principal.scopes.approvals is True,
                                                    hours=float(window_hours)), principal.scopes)
-    if not rows:                       # nothing readable: the one classification the tools use decides
-        try:
-            view = call(registry, principal, settings, "inbox_attention", hours=int(window_hours)) or {}
-        except Exception as exc:  # noqa: BLE001 - a broken inbox must not take the page down
-            errors.setdefault("inbox_attention", str(exc))
-            return empty
-        rows = [{**row, "_bucket": bucket}
-                for bucket, key in (("waiting", "waiting"), ("attention", "attention"),
-                                    ("interrupted", "interrupted"))
-                for row in view.get(key) or [] if isinstance(row, dict)]
-        rows, dropped = narrow_event_kinds(rows, principal.scopes)
     out = {
         "waiting": [approval_view(e, e.get("profile")) for e in rows if e.get("_bucket") == "waiting"],
         "attention": [failed_run_view(e, targets) for e in rows if e.get("_bucket") == "attention"],
@@ -798,27 +785,28 @@ def inbox_profiles(scopes, profiles: List[str]) -> List[str]:
 
 
 def _inbox_rows(settings, profiles, approvals: bool = False, hours: float = 24.0) -> List[Dict[str, Any]]:
-    """Open inbox rows of the given profiles, classified once with the shared function."""
+    """Open inbox rows of the given profiles, classified once by the shared classification.
+
+    ``attention_view`` is the ONE classification of inbox rows: same profile scope, same window
+    (``hours``) and same read state as ``inbox_attention``/``hermes_status``, so the page, the tools
+    and the digest cannot disagree about the same data. Reading the store directly here would drop
+    the window and the read state and let a 2020 row count as today's failure (issue #159).
+
+    A caller without the inbox toolset passes no profiles, which reads nothing.
+    """
     from .adapters import attention as AT
 
-    res = get_inbox(settings).list(limit=FETCH_MAX, profiles=list(profiles) or ["\0none"],
-                                   status="all", approvals=approvals)
-    if not res.get("events"):
-        # Nothing in the store: ask the one classification the tools use, so the page and the tools
-        # cannot disagree about the same (here: empty) source either.
-        from .adapters import attention as AT
-        try:
-            view = get_inbox(settings).attention_view(profiles=list(profiles) or ["\0none"],
-                                                      hours=float(hours), history_limit=0,                    
-                                                      approvals=approvals)
-        except Exception:  # noqa: BLE001 - an unreadable store is an empty page, not a broken one
-            return []
-        rows = []
-        for name in ("waiting", "attention", "interrupted"):
-            rows += [{**row, "_bucket": name if name != "attention" else AT.ATTENTION}
-                     for row in view.get(name) or [] if isinstance(row, dict)]
-        return rows
-    return [{**row, "_bucket": AT.classify(row)} for row in res.get("events") or [] if isinstance(row, dict)]
+    if not profiles:
+        return []
+    try:
+        view = get_inbox(settings).attention_view(profiles=list(profiles), hours=float(hours),
+                                                  history_limit=0, approvals=approvals)
+    except Exception:  # noqa: BLE001 - an unreadable store is an empty page, not a broken one
+        return []
+    rows = []
+    for name, bucket in (("waiting", "waiting"), ("attention", AT.ATTENTION), ("interrupted", "interrupted")):
+        rows += [{**row, "_bucket": bucket} for row in view.get(name) or [] if isinstance(row, dict)]
+    return rows
 
 
 # An attention row names the inbox row it came from: approvals, runs, but also jobs (a failed cron run

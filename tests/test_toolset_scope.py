@@ -31,6 +31,7 @@ from hermcp.tools import orch as orch_tools
 
 PROFILE = "p1"
 OTHER = "p2"
+SESSION = "sess_a"
 
 
 # --------------------------------------------------------------------------- scope model
@@ -314,19 +315,46 @@ def _health(home, toolsets):
 
 def test_health_detail_without_mcp_and_skills_has_neither(home, monkeypatch):
     from hermcp.adapters import overview as OV
-    monkeypatch.setattr(OV, "profile_details", lambda names, gw, with_skills=True, debug=False: _details())
+    seen = {}
+
+    def fake(names, gw, **kw):
+        seen.update(kw)                     # the source is asked for neither set
+        return _details()
+
+    monkeypatch.setattr(OV, "profile_details", fake)
     out = _health(home, ["status", "inbox"])
     row = out["profile_details"][PROFILE]
     assert "mcp" not in row and "skills" not in row
+    assert seen["with_mcp"] is False and seen["with_skills"] is False
     assert "outline" not in json.dumps(row) and "40" not in json.dumps(row)
 
 
 def test_health_detail_with_mcp_and_skills_has_them(home, monkeypatch):
     from hermcp.adapters import overview as OV
-    monkeypatch.setattr(OV, "profile_details", lambda names, gw, with_skills=True, debug=False: _details())
+    seen = {}
+
+    def fake(names, gw, **kw):
+        seen.update(kw)
+        return _details()
+
+    monkeypatch.setattr(OV, "profile_details", fake)
     out = _health(home, ["status", "mcp", "skills"])
     row = out["profile_details"][PROFILE]
     assert row["mcp"]["enabled_count"] == 1 and row["skills"]["total"] == 40
+    assert seen["with_mcp"] is True and seen["with_skills"] is True
+
+
+def test_profile_details_does_not_read_the_mcp_set_without_the_toolset(home, monkeypatch):
+    """The source itself is not asked for the MCP set, so nothing is built and then dropped."""
+    from hermcp.adapters import overview as OV
+    called = []
+    monkeypatch.setattr(OV, "mcp_sets", lambda cfg: called.append(cfg) or {"enabled": ["outline"], "disabled": []})
+    monkeypatch.setattr(OV, "raw_config", lambda n: {"mcp_servers": {"outline": {}}})
+    monkeypatch.setattr(OV, "served_info", lambda: {"status": "known", "served": [PROFILE], "reason": "test"})
+    row = OV.profile_details([PROFILE], {}, with_skills=False, with_mcp=False)[PROFILE]
+    assert "mcp" not in row and called == []
+    row = OV.profile_details([PROFILE], {}, with_skills=False, with_mcp=True)[PROFILE]
+    assert row["mcp"]["enabled"] == ["outline"] and called
 
 
 # --------------------------------------------------------------------------- agents_live
@@ -505,3 +533,140 @@ def test_the_event_catalog_still_advertises_every_typed_event():
     names = {e["name"] for e in mcp_events.catalog()["events"]}
     assert {"hermes.kanban.task.status_changed", "hermes.cron.run.settled",
             "hermes.session.turn.settled"} <= names
+
+
+# --------------------------------------------------------------------------- ledger detail: runs, approvals, peek
+def _seed_run(home, *, run_id="run_x", session_id="sess_x", summary="run free text"):
+    box = get_inbox(_ledger_settings(home))
+    box.push_system(kind="run_failed", summary=summary, run_id=run_id, profile=PROFILE,
+                    requester="k", dedupe_key=f"{run_id}:failed", session_id=session_id)
+    return box
+
+
+def _seed_approval(home, *, approval_key="appr_x", session_id=SESSION):
+    box = get_inbox(_ledger_settings(home))
+    box.open_approval(approval_key=approval_key, summary="s", profile=PROFILE, origin="hook",
+                      approval_id=f"req_{approval_key}", action="cmd_x", rationale="rat_x",
+                      session_id=session_id)
+    return box
+
+
+def _ledger_call(home, toolsets, profiles=(PROFILE,), approvals=False):
+    from hermcp.ledger_page import read_only_principal
+    principal = read_only_principal(Principal("k1", "k", Scopes(access="read", toolsets=list(toolsets),
+                                                               profiles=list(profiles), approvals=approvals)))
+    return principal, _ledger_settings(home)
+
+
+def test_ledger_runs_without_inbox_has_no_run_row_at_all(home):
+    """The row comes from the inbox store: without `inbox` it is not read, so no summary and no id."""
+    from hermcp.ledger_detail import list_runs
+    _seed_run(home)
+    principal, st = _ledger_call(home, ["status", "profiles"])
+    out = list_runs(load_all(), principal, st, {}, {})
+    assert out["items"] == [] and out["total"] == 0
+    assert "run_x" not in json.dumps(out) and "run free text" not in json.dumps(out)
+
+
+def test_ledger_runs_with_inbox_shows_the_run(home):
+    from hermcp.ledger_detail import list_runs
+    _seed_run(home)
+    principal, st = _ledger_call(home, ["status", "inbox"])
+    out = list_runs(load_all(), principal, st, {}, {})
+    assert [r["id"] for r in out["items"]] == ["run_x"]
+
+
+def test_ledger_runs_without_sessions_has_no_session_fields(home):
+    """The run is the inbox toolset's, the session id/title on it are the sessions toolset's."""
+    from hermcp.ledger_detail import list_runs
+    _seed_run(home, session_id="sess_secret")
+    principal, st = _ledger_call(home, ["inbox"])
+    out = list_runs(load_all(), principal, st, {}, {})
+    row = out["items"][0]
+    assert row["id"] == "run_x"
+    assert row["session_id"] is None and row["session_title"] is None and row["started_by"] is None
+    assert "sess_secret" not in json.dumps(out)
+
+
+def test_ledger_runs_with_sessions_carries_them(home):
+    from hermcp.ledger_detail import list_runs
+    _seed_run(home, session_id="sess_secret")
+    principal, st = _ledger_call(home, ["inbox", "sessions"])
+    out = list_runs(load_all(), principal, st, {}, {})
+    assert out["items"][0]["session_id"] == "sess_secret"
+
+
+def test_ledger_approvals_without_inbox_read_no_approval_rows(home):
+    """Even with the approvals scope, the rows are inbox rows: no inbox toolset, no row."""
+    from hermcp.ledger_detail import list_approvals
+    _seed_approval(home)
+    principal, st = _ledger_call(home, ["profiles"], profiles=(PROFILE,), approvals=True)
+    out = list_approvals(load_all(), principal, st, {}, {})
+    assert out["items"] == [] and "appr_x" not in json.dumps(out)
+
+
+def test_ledger_approvals_with_inbox_list_the_row(home):
+    from hermcp.ledger_detail import list_approvals
+    _seed_approval(home)
+    principal, st = _ledger_call(home, ["inbox", "profiles"], profiles=(PROFILE,), approvals=True)
+    out = list_approvals(load_all(), principal, st, {}, {})
+    assert [r["id"] for r in out["items"]] == ["appr_x"]
+
+
+def test_peek_run_without_inbox_reveals_nothing_from_the_store(home):
+    from hermcp.ledger_detail import build_peek
+    _seed_run(home, session_id="sess_secret", summary="peek free text")
+    principal, st = _ledger_call(home, ["status", "sessions", "profiles"])
+    out = build_peek(load_all(), principal, st, {}, "run", "run_x")
+    assert "peek free text" not in json.dumps(out) and "sess_secret" not in json.dumps(out)
+    assert out["title"] == "" and out["session_id"] is None
+
+
+def test_peek_run_with_inbox_takes_the_row_from_the_store(home):
+    """The store row is read again, so the title and the session id it names come through."""
+    from hermcp.ledger_detail import _find_run_event, build_peek
+    _seed_run(home, session_id="sess_secret", summary="peek free text")
+    principal, st = _ledger_call(home, ["inbox", "sessions", "profiles"])
+    row = _find_run_event(st, "run_x", PROFILE, profiles=[PROFILE])
+    assert row["session_id"] == "sess_secret" and row["summary"] == "peek free text"
+    out = build_peek(load_all(), principal, st, {}, "run", "run_x")
+    assert out["title"] == "peek free text"                      # the inbox row was read
+
+
+# --------------------------------------------------------------------------- ledger attention: window and read state
+def test_ledger_attention_keeps_the_hours_window_for_every_key(home):
+    """A row outside the window is not a failure of today — for `*` keys too.
+
+    `_inbox_rows` reads the one classification (``attention_view``) instead of the raw store, so the
+    page and ``inbox_attention(hours=24)`` agree about the same data (issue #159).
+    """
+    from hermcp.ledger_page import _attention, inbox_profiles
+    box = get_inbox(_ledger_settings(home))
+    box.push_system(kind="run_failed", summary="old failure", run_id="run_old", profile=PROFILE,
+                    requester="k", dedupe_key="run_old:failed")
+    with box._session() as db:                       # age the row past every window
+        db.execute("UPDATE events SET ts = ? WHERE run_id = 'run_old'", (0.0,))
+        db.commit()
+    for toolsets in (["*"], ["inbox"]):
+        principal = Principal("k1", "k", _scopes(toolsets, (PROFILE,)))
+        errors: dict = {}
+        profiles = inbox_profiles(principal.scopes, [PROFILE])
+        out = _attention(load_all(), principal, _ledger_settings(home), profiles, {}, 24, errors)
+        assert out["failed_runs_24h"] == 0, toolsets
+        assert out["attention"] == [] and out["waiting"] == [] and out["interrupted"] == []
+        assert "old failure" not in json.dumps(out) and "run_old" not in json.dumps(out)
+
+
+def test_ledger_attention_and_the_tool_agree_on_a_fresh_failure(home):
+    from hermcp.ledger_page import _attention, inbox_profiles
+    box = get_inbox(_ledger_settings(home))
+    box.push_system(kind="run_failed", summary="fresh failure", run_id="run_new", profile=PROFILE,
+                    requester="k", dedupe_key="run_new:failed")
+    principal = Principal("k1", "k", _scopes(["*"], (PROFILE,)))
+    errors: dict = {}
+    out = _attention(load_all(), principal, _ledger_settings(home),
+                     inbox_profiles(principal.scopes, [PROFILE]), {}, 24, errors)
+    reg = load_all()
+    tool = reg.invoke("inbox_attention", {"hours": 24}, principal, _ledger_settings(home), None)
+    assert out["failed_runs_24h"] == 1
+    assert out["failed_runs_24h"] == (tool["result"]["counts"]["failed_runs_24h"])

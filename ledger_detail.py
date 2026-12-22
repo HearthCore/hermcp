@@ -217,7 +217,8 @@ def _scoped(registry, principal: Principal, settings) -> tuple[Principal, List[s
         profiles = _read_reachable_profiles(registry, ro, settings)
     except Exception as exc:  # noqa: BLE001
         errors["profiles"] = str(exc)
-        profiles = ["default"]
+        # Unknown reachable set: a key limited to profiles still reads its own, never someone else's.
+        profiles = list(allowed) if allowed else ["default"]
     if allowed is not None:
         profiles = [p for p in profiles if p in allowed] or list(allowed)
     return ro, profiles, errors
@@ -340,13 +341,22 @@ def build_peek(registry, principal: Principal, settings, hermes_config: Dict[str
 
     if kind in ("session", "run"):
         sid = ident
+        event = None
         if kind == "run":
-            event = _find_run_event(settings, ident, prof)
-            sid = safe_token((event or {}).get("session_id")) or ident
+            # The run row comes from the inbox store: without the inbox toolset it is not read at
+            # all, and without `sessions` the session fields on it are not taken (issue #159).
+            inbox = _view(principal, "inbox", profiles)
+            with_sessions = holds(principal.scopes, "sessions")
+            event = _find_run_event(settings, ident, prof, profiles=inbox.profiles) if inbox.native else None
+            sid = (safe_token((event or {}).get("session_id")) or ident) if with_sessions else None
             if event:
                 out["facts"]["profile"] = clean(event.get("profile"), 40) or prof
                 out["title"] = clean(redacted(event.get("summary")), PEEK_TEXT) or ""
-        detail = _peek_session(registry, ro, settings, out["facts"]["profile"] or prof, sid, targets, out)
+            if not inbox.native or not with_sessions:
+                # No session lookup for a caller that may not see the run or the session: the dialog
+                # stays a head with the facts it is allowed to have.
+                return out
+        detail = _peek_session(registry, ro, settings, out["facts"]["profile"] or prof, sid or "", targets, out)
         ask_kind = _ask_kind_for_event(event) if kind == "run" else "session"
         _attach_ask(out, settings, ask_kind, {
             "session_id": sid, "run_id": ident, "profile": out["facts"]["profile"],
@@ -471,11 +481,18 @@ def _peek_session(registry, principal, settings, profile: str, session_id: str,
     return {}
 
 
-def _find_run_event(settings, run_id: str, profile: str) -> Optional[Dict[str, Any]]:
-    """The inbox row of one run (hermcp's own store, read-only) — for the session id and the summary."""
+def _find_run_event(settings, run_id: str, profile: str,
+                    profiles: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+    """The inbox row of one run (hermcp's own store, read-only) — for the session id and the summary.
+
+    ``profiles`` is the inbox view the caller may read; an empty view reads nothing, so a key without
+    the inbox toolset gets no row here (issue #159).
+    """
+    if profiles is not None and not profiles:
+        return None
     try:
         box = get_inbox(settings)
-        res = box.list(run_id=run_id, limit=5)
+        res = box.list(run_id=run_id, limit=5, profiles=list(profiles) if profiles else None)
     except Exception:  # noqa: BLE001
         return None
     for row in res.get("events") or []:
@@ -784,7 +801,9 @@ def _events(settings, profiles: Optional[List[str]], limit: int = RUNS_FETCH,
     return rows, {}
 
 
-def _run_row(event: Dict[str, Any], targets: Dict[str, Any], meta=None) -> Dict[str, Any]:
+def _run_row(event: Dict[str, Any], targets: Dict[str, Any], meta=None, *,
+             with_sessions: bool = True) -> Dict[str, Any]:
+    """One run row. Session fields belong to the sessions toolset: without it they are not built."""
     bucket = str(event.get("_bucket") or "")
     settled = event.get("settled_reason")
     state = {"waiting": "Freigabe wartet", "attention": "offen", "interrupted": "unterbrochen",
@@ -792,7 +811,7 @@ def _run_row(event: Dict[str, Any], targets: Dict[str, Any], meta=None) -> Dict[
     tone = {"waiting": "warn", "attention": "bad", "interrupted": "warn",
             "settled": "muted", "history": "ok"}.get(bucket, "muted")
     profile = clean(event.get("profile"), 40)
-    sid = safe_token(event.get("session_id"))
+    sid = safe_token(event.get("session_id")) if with_sessions else None
     row = {
         "id": safe_token(event.get("run_id")) or safe_token(event.get("id")),
         "peek": "run", "kind": "run", "bucket": bucket, "state": state, "tone": tone,
@@ -809,7 +828,7 @@ def _run_row(event: Dict[str, Any], targets: Dict[str, Any], meta=None) -> Dict[
         "session_title": None,
         "started_by": None,
     }
-    if meta is not None:
+    if meta is not None and with_sessions:
         # started_by from the run's watch record / the session's door; the label is built from
         # structured fields, and the free-text session title the resolver read is dropped here
         meta.enrich(row, profile=profile or None, session_id=sid, run_id=event.get("run_id"))
@@ -843,16 +862,25 @@ def _filters_echo(query: Dict[str, Any], names) -> Dict[str, Any]:
 
 def list_runs(registry, principal: Principal, settings, hermes_config: Dict[str, Any],
               query: Dict[str, Any], request_base: str = "") -> Dict[str, Any]:
-    """Run history, paged: open failures, restart interruptions and settled ones (with the reason)."""
+    """Run history, paged: open failures, restart interruptions and settled ones (with the reason).
+
+    Runs are the inbox toolset's data and the session fields on a row are the sessions toolset's, so a
+    key without `inbox` reads no run at all and a key without `sessions` gets the row without
+    `session_id`, `session_title` and `started_by` (issue #159). The source is not read for a key
+    without `inbox`, so no count can advertise rows it may not see.
+    """
     offset, limit = page_args(query)
     ro, profiles, errors = _scoped(registry, principal, settings)
     targets = _links(settings, hermes_config, request_base)
-    events, ev_errors = _events(settings, profiles if profiles != ["*"] else None,
-                                approvals=_approvals_visible(principal))
+    inbox = _view(principal, "inbox", profiles)
+    with_sessions = holds(principal.scopes, "sessions")
+    events, ev_errors = _events(settings, inbox.profiles,
+                                approvals=_approvals_visible(principal)) if inbox.native else ([], {})
     errors.update(ev_errors)
-    meta = session_meta.Resolver(settings)
-    for prof in {e.get("profile") for e in events if e.get("profile")}:
-        meta.prime(prof, [e.get("session_id") for e in events if e.get("profile") == prof])
+    meta = session_meta.Resolver(settings) if with_sessions else None
+    if meta is not None:
+        for prof in {e.get("profile") for e in events if e.get("profile")}:
+            meta.prime(prof, [e.get("session_id") for e in events if e.get("profile") == prof])
     want_status = clean(query.get("status"), 20)
     want_profile = clean(query.get("profile"), 40)
     want_surface = clean(query.get("surface"), 30)
@@ -861,7 +889,7 @@ def list_runs(registry, principal: Principal, settings, hermes_config: Dict[str,
     for event in events:
         if event.get("_bucket") not in ("attention", "interrupted", "settled"):
             continue
-        row = _run_row(event, targets, meta)
+        row = _run_row(event, targets, meta, with_sessions=with_sessions)
         if since and (row.get("at") or "") < since:
             continue
         if want_status and row["bucket"] != want_status:
@@ -887,12 +915,17 @@ def list_runs(registry, principal: Principal, settings, hermes_config: Dict[str,
 
 def list_approvals(registry, principal: Principal, settings, hermes_config: Dict[str, Any],
                    query: Dict[str, Any], request_base: str = "") -> Dict[str, Any]:
-    """Approval history, paged, with the decision protocol (who decided, where, what lost)."""
+    """Approval history, paged, with the decision protocol (who decided, where, what lost).
+
+    Approval rows are inbox rows: a key without `inbox` reads none of them, whatever its approvals
+    scope says, and the source is not read at all (issue #159).
+    """
     offset, limit = page_args(query)
     ro, profiles, errors = _scoped(registry, principal, settings)
     targets = _links(settings, hermes_config, request_base)
     shown = _approvals_visible(principal)
-    events, ev_errors = _events(settings, profiles if profiles != ["*"] else None, approvals=shown)
+    inbox = _view(principal, "inbox", profiles)
+    events, ev_errors = _events(settings, inbox.profiles, approvals=shown) if inbox.native else ([], {})
     errors.update(ev_errors)
     want_state = clean(query.get("state"), 20) or clean(query.get("status"), 20)
     want_profile = clean(query.get("profile"), 40)

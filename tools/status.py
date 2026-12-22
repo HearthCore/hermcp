@@ -47,8 +47,10 @@ def hermes_health(ctx, detail=False, skills=True, debug=False):
         ver = cli_text(["--version"], timeout=20).strip().splitlines()[0]
     except Exception as exc:  # noqa: BLE001
         ver = f"unavailable: {exc}"
-    full = OV.profile_details(sp["ordered"], gw, with_skills=bool(skills) and holds(ctx.principal.scopes, "skills"),
-                              debug=debug) if detail else {}
+    sc = ctx.principal.scopes
+    full = (OV.profile_details(sp["ordered"], gw, with_skills=bool(skills) and holds(sc, "skills"),
+                               debug=debug, with_mcp=holds(sc, "mcp"))
+            if detail else {})
     return {"hermcp": __version__, "hermes_version": ver,
             **({} if ctx.restricted else {"hermes_home": str(hermes_home())}),
             "gateway": gw, "profiles": sp["ordered"], "reachable_profiles": sp["reachable_profiles"],
