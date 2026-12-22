@@ -10,11 +10,9 @@ Two functions carry the whole decision:
 * :func:`holds` -- does this key hold that toolset?
 * :func:`scope_view` -- the profile-narrowed view the data is built from, per toolset.
 
-The contract per toolset is deliberately coarse and matches the callers' own rule: an `*` key sees
-everything, a key with several named toolsets sees the profiles it may see, and a key with exactly one
-named toolset is *pinned* -- it sees only its own profile. That is the state a producer key is in
-(`profiles=[one], toolsets=[one]`, e.g. a cron-watch or kanban key), and it is the state in which the
-other toolsets' content must not leak. A read-only Ledger view (`toolsets=['*']`) is unaffected.
+The profile rule is the key's own profile scope, for every toolset and every number of toolsets: a key
+reads the rows of all the profiles it is authorized for, and the same rows in every view (status,
+inbox, orchestration, ledger). A key without a toolset reads nothing of that toolset's source.
 """
 from __future__ import annotations
 
@@ -50,24 +48,6 @@ def named(scopes: Any) -> list[str]:
     return [t for t in toolsets if isinstance(t, str) and t and t != "*"]
 
 
-def pinned_profile(scopes: Any) -> str | None:
-    """The one profile a key with exactly ONE named toolset is confined to, or None.
-
-    `*` keys and multi-toolset keys keep the profile rule they already had; only the single-toolset
-    key is narrowed, because that key exists for exactly that toolset's work and nothing else. A key
-    that names one toolset but no profile (`profiles=['*']`) is restricted by neither and stays None.
-    """
-    try:
-        profiles = getattr(scopes, "profiles", None)
-        if not isinstance(profiles, (list, tuple)) or not profiles or "*" in profiles:
-            return None
-        if len(named(scopes)) != 1 or not isinstance(profiles[0], str) or not profiles[0]:
-            return None
-        return profiles[0]
-    except Exception:  # noqa: BLE001
-        return None
-
-
 @dataclass(frozen=True)
 class View:
     """What one key may read for one toolset.
@@ -85,14 +65,11 @@ def scope_view(scopes: Any, toolset: str, profiles: Iterable[str] | None) -> Vie
     """The read view for ``toolset``, derived from the same profiles the caller already collected.
 
     ``profiles`` is what the caller gathered under the key's profile scope; it is reused, never
-    widened. A pinned key (see :func:`pinned_profile`) is cut down to its own profile.
+    widened and never narrowed further by the number of toolsets the key names.
     """
     base = [p for p in (profiles or []) if isinstance(p, str) and p]
     if not holds(scopes, toolset):
         return View(profiles=[], native=False)
-    own = pinned_profile(scopes)
-    if own is not None:
-        base = [p for p in base if p == own]
     return View(profiles=base, native=True)
 
 

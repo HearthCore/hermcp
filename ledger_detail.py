@@ -366,7 +366,8 @@ def build_peek(registry, principal: Principal, settings, hermes_config: Dict[str
         return {**out, **detail}
 
     if kind == "cron":
-        row = _find_cron_run(registry, ro, settings, ident, prof, job)
+        # The cron run is the cron toolset's data: without it the source is not read at all (F3, #159).
+        row = _find_cron_run(registry, ro, settings, ident, prof, job) if _view(principal, "cron", profiles).native else None
         if row is None:
             return {**out, "ok": False, "error": "Cron-Lauf nicht gefunden (oder außerhalb des Fensters)"}
         status = clean(row.get("status"), 24) or "?"

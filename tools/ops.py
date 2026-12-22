@@ -69,6 +69,12 @@ def _systemctl(argv: list[str], timeout: float = 60.0, scope: str = "system") ->
         raise ToolError("timeout", f"systemctl {' '.join(argv)} timed out after {timeout}s") from exc
 
 
+def _restricted_profiles(ctx) -> set[str] | None:
+    """The profiles a profile-restricted key may see in restart plans; None for unrestricted keys (F4, #159)."""
+    scopes = ctx.principal.scopes
+    return set(scopes.profiles) if scopes.restricted else None
+
+
 @reg.tool("gateway_restart", toolset="ops", access="admin", core=True,
           description=(("Restart the Hermes gateway unit. DESTRUCTIVE: running agent sessions are drained for a while and then "
                         "interrupted mid-turn (approval prompts included), and runs started with chat_send end as "
@@ -84,7 +90,8 @@ def gateway_restart(ctx, unit="hermes-gateway.service", confirm=False):
     from ..adapters import active_work as AW
     scope = _scope(ctx.settings)
     cmd = " ".join(["systemctl", *_manager_flags(scope), "restart", unit])
-    agents = AW.restart_preview(settings=ctx.settings)          # taken BEFORE anything happens: who is running
+    # taken BEFORE anything happens: who is running. A restricted key sees only its own profiles' rows (#159, F4)
+    agents = AW.restart_preview(allowed_profiles=_restricted_profiles(ctx), settings=ctx.settings)
     if ctx.dry_run or not confirm:
         return ctx.plan(
             f"would run: {cmd}",
@@ -111,6 +118,9 @@ def gateway_restart(ctx, unit="hermes-gateway.service", confirm=False):
                       "unit": {**UNIT, "default": "hermes-gateway.service"},
                       "since": {"type": "string", "description": "journalctl --since value"}})
 def ops_gateway_logs(ctx, lines=120, unit="hermes-gateway.service", since=None):
+    # The gateway journal carries every profile's lines: a profile-restricted key gets none of it (F4, #159).
+    if ctx.principal.scopes.restricted:
+        raise ToolError("forbidden", "the gateway journal is shared by every profile; not available to profile-restricted keys")
     scope = _scope(ctx.settings)          # a user-unit gateway logs to the user journal: journalctl --user
     argv = ["journalctl", *_manager_flags(scope), "-u", unit, "-n", str(lines), "--no-pager", "--output=short-iso"]
     if since:
@@ -228,7 +238,7 @@ def hermcp_restart(ctx, confirm=False):
                       "_meta.hermcp_older_than_hermes_build == false"}
     if ctx.dry_run or not confirm:
         from ..adapters import active_work as AW
-        prev = AW.restart_preview(settings=ctx.settings)
+        prev = AW.restart_preview(allowed_profiles=_restricted_profiles(ctx), settings=ctx.settings)
         base["running_agents"] = ({"available": True, "active_agents": prev["active_agents"],
                                    "by_kind": prev["by_kind"], "by_profile": prev["by_profile"],
                                    "interrupted_by_this_restart": 0,

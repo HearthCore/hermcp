@@ -114,7 +114,9 @@ def orchestration_overview(ctx, skills=True, plugins_exact=False, debug=False):
                              else (_plugins_summary if plugins_exact else _plugins_config_summary))
         f_kan = meta.submit(ex, (lambda: {"hidden": "kanban config and boards are global; use kanban_list (own tasks)"})
                             if (ctx.restricted or not kanban_on) else _kanban_summary)
-        f_prof = meta.submit(ex, OV.profile_details, names, gw, with_skills=skills_on, debug=debug)
+        # with_mcp gates the MCP read at the source: without the mcp toolset the set is never built (F1, #159)
+        f_prof = meta.submit(ex, OV.profile_details, names, gw, with_skills=skills_on, debug=debug,
+                             with_mcp=mcp_on)
         for key, fut in (("plugins", f_plug), ("kanban", f_kan), ("profiles", f_prof)):
             try:
                 out[key] = fut.result()

@@ -47,22 +47,28 @@ def test_star_covers_every_toolset_but_approvals():
     assert TS.holds(_scopes(["*"], approvals=True), "approvals") is True
 
 
-def test_a_pinned_key_is_the_one_with_exactly_one_named_toolset():
-    assert TS.pinned_profile(_scopes(["cron"], [PROFILE])) == PROFILE
-    assert TS.pinned_profile(_scopes(["cron", "kanban"], [PROFILE])) is None
-    assert TS.pinned_profile(_scopes(["*"], [PROFILE])) is None
-    assert TS.pinned_profile(_scopes(["cron"], ["*"])) is None
-    # a single-toolset key restricted to several profiles still acts in its first one
-    assert TS.pinned_profile(_scopes(["cron"], [PROFILE, OTHER])) == PROFILE
+def test_no_key_is_pinned_by_its_number_of_toolsets():
+    """F2 (#159): a single named toolset does not narrow the profile rule; all authorized profiles count."""
+    assert not hasattr(TS, "pinned_profile")
+    assert TS.named(_scopes(["cron"], [PROFILE, OTHER])) == ["cron"]
 
 
 def test_scope_view_drops_the_source_without_the_toolset_and_keeps_the_own_profile():
     view = TS.scope_view(_scopes(["inbox"]), "cron", [PROFILE, OTHER])
     assert view.native is False and view.profiles == []
+    # a single-toolset key reads every profile it is authorized for, like any other key
     view = TS.scope_view(_scopes(["cron"], [PROFILE, OTHER]), "cron", [PROFILE, OTHER])
-    assert view.native is True and view.profiles == [PROFILE]
+    assert view.native is True and view.profiles == [PROFILE, OTHER]
     view = TS.scope_view(_scopes(["*"]), "cron", [PROFILE, OTHER])
     assert view.profiles == [PROFILE, OTHER]
+
+
+def test_single_toolset_inbox_view_matches_status_view_across_profiles():
+    """F2: every view (inbox included) uses the same profile set for a single-toolset multi-profile key."""
+    from hermcp.ledger_page import inbox_profiles
+    sc = _scopes(["inbox"], [PROFILE, OTHER])
+    assert inbox_profiles(sc, [PROFILE, OTHER]) == [PROFILE, OTHER]
+    assert TS.scope_view(sc, "inbox", [PROFILE, OTHER]).profiles == [PROFILE, OTHER]
 
 
 # --------------------------------------------------------------------------- fixtures
@@ -103,7 +109,7 @@ def _ov_stubs(monkeypatch, details):
     monkeypatch.setattr(OV, "cron_summary", lambda profile: _OV_CRON)
     monkeypatch.setattr(OV, "mcp_sets", lambda cfg: {"enabled": ["outline", "openviking"], "disabled": []})
     monkeypatch.setattr(OV, "raw_config", lambda profile: {"mcp_servers": {"outline": {}, "openviking": {}}})
-    monkeypatch.setattr(OV, "profile_details", lambda names, gw, with_skills=True, debug=False: details)
+    monkeypatch.setattr(OV, "profile_details", lambda names, gw, with_skills=True, debug=False, with_mcp=True: details)
     monkeypatch.setattr(orch_tools, "_gateway_state", lambda home: {"state": "running", "pid": 1, "pid_alive": True,
                                                                    "health": "ok", "platforms": {}, "attention": []})
     monkeypatch.setattr(orch_tools, "served_info", lambda: {"status": "known", "served": [PROFILE, OTHER],
@@ -424,8 +430,9 @@ def test_ledger_cron_page_needs_the_cron_toolset(home, monkeypatch):
 
     def spy(name, args, principal, settings, audit, via=""):
         calls.append((name, dict(args or {})))
-        return {"ok": True, "result": {"count": 1, "runs": [{"run_id": "cr-1", "job_id": "j-1", "job_name": "nightly",
-                                                             "status": "completed", "started_at": "2026-12-22T10:00:00Z"}]}}
+        runs = [{"run_id": "cr-1", "job_id": "j-1", "job_name": "nightly",
+                 "status": "completed", "started_at": "2026-12-22T10:00:00Z"}] if (args or {}).get("profile") == PROFILE else []
+        return {"ok": True, "result": {"count": len(runs), "runs": runs}}
 
     class R:
         invoke = staticmethod(spy)
@@ -435,7 +442,8 @@ def test_ledger_cron_page_needs_the_cron_toolset(home, monkeypatch):
     assert out["items"] == [] and out["total"] == 0 and not [c for c in calls if c[0] == "cron_runs"]
     out = list_cron(R(), Principal("k1", "k", _scopes(["cron"], (PROFILE, OTHER))), st, {}, {})
     assert [r["job_id"] for r in out["items"]] == ["j-1"]
-    assert [args.get("profile") for name, args in calls if name == "cron_runs"] == [PROFILE]
+    # the key holds two profiles: the cron toolset reads both (F2, #159); the stub answers for PROFILE only
+    assert [args.get("profile") for name, args in calls if name == "cron_runs"] == [PROFILE, OTHER]
 
 
 def test_ledger_overview_without_sessions_and_cron_reports_neither(home, monkeypatch):
