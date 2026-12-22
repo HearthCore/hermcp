@@ -576,14 +576,19 @@ def _install_filtered_variant() -> None:
     The shared layer resolves a selector kind to exactly one definition and the fan-out joins a
     subscription on ``selector_kind = <kind key>``, so the filtered variant needs its own kind entry
     with the same definition. It is installed next to the plain kind and nowhere else.
+
+    The name is derived from this module's own package, never spelled out: under Hermes the plugin is
+    mounted as ``hermes_plugins.<slug>``, so a hard-coded ``hermcp.adapters.mcp_events`` resolves to a
+    *different* module object than the one the shared layer reads — the filtered kind would land in a
+    table nobody fans out from. ``_shared`` keeps one table for both sides either way.
     """
-    shared = mcp_events._shared("hermcp.adapters.mcp_events")
+    shared = mcp_events._shared(f"{__package__}.mcp_events")
     shared.SELECTORS[KIND + ":" + FILTER] = filtered_definition()
 
 
 def _install_selector_kinds() -> None:
     """Install both selector kinds of this slice: the exact card and its status-filtered variant."""
-    shared = mcp_events._shared("hermcp.adapters.mcp_events")
+    shared = mcp_events._shared(f"{__package__}.mcp_events")
     shared.SELECTORS.update(registrations())
     _install_filtered_variant()
 

@@ -233,17 +233,26 @@ def test_importing_the_producer_first_does_not_race_the_shared_module():
     """
     import subprocess
     import sys
+    import tempfile
     from pathlib import Path
 
-    root = Path(__file__).resolve().parents[1]
-    probe = (
-        "import sys; sys.path.insert(0, %r);"
-        "import hermcp.adapters.session_events as s;"
-        "import hermcp.adapters.mcp_events as m;"
-        "assert 'session_turn' in m.SELECTORS, m.SELECTORS;"
-        "print('ok')" % str(root.parent)
-    )
-    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, cwd=str(root.parent))
+    import hermcp
+
+    # The checkout under test, named `hermcp` in a temp parent: `__file__` resolves through a
+    # symlinked checkout (a worktree linked into a scratch dir) into the wrong directory, and the
+    # subprocess must not fall back to an installed copy of the plugin instead.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "plugins"
+        root.mkdir()
+        (root / "hermcp").symlink_to(Path(hermcp.__path__[0]), target_is_directory=True)
+        probe = (
+            "import sys; sys.path.insert(0, %r);"
+            "import hermcp.adapters.session_events as s;"
+            "import hermcp.adapters.mcp_events as m;"
+            "assert 'session_turn' in m.SELECTORS, m.SELECTORS;"
+            "print('ok')" % str(root)
+        )
+        done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, cwd=str(root))
     assert done.returncode == 0, done.stderr
     assert "ok" in done.stdout
 
