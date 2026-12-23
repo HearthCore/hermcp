@@ -754,6 +754,7 @@ def test_a_completed_frame_with_a_stale_queued_status_is_finished(rig, monkeypat
     ok, r = rig.call(rig.tok(), "chat_send", message="x")   # GW.runs[...] stays "queued"
     assert r["start"]["state"] == "finished"
     assert r["status"] == "completed"                       # never `queued` beside `finished`
+    assert r["start"]["status"] == "completed"              # and never inside the start block either
 
 
 def test_an_approval_frame_with_a_stale_queued_status_is_waiting(rig, monkeypatch):
@@ -761,6 +762,7 @@ def test_an_approval_frame_with_a_stale_queued_status_is_waiting(rig, monkeypatc
     ok, r = rig.call(rig.tok(), "chat_send", message="x")   # GW.runs[...] stays "queued"
     assert r["start"]["state"] == "waiting_for_approval"
     assert r["status"] == "waiting_for_approval"            # never `queued`, never `request`
+    assert r["start"]["status"] == "waiting_for_approval"   # and never inside the start block either
 
 
 def test_slow_headers_do_not_start_a_second_window(rig, monkeypatch):

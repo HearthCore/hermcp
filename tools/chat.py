@@ -736,8 +736,14 @@ def _observe_stream(ctx, out: dict, started: float, window: float, hard_end: flo
         """Seconds this request may still spend: bounded by the observation deadline and one request."""
         return max(0.0, min(cap, end - time.monotonic()))
 
+    open_left = _left()
+    if open_left <= 0:                     # no time left: no connection, no extra timeout, no evidence
+        out["start"] = _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},
+                                     detail="the tool budget was spent before the start could be observed",
+                                     unverified=True)
+        return
     status, stream = hapi.event_stream(ctx.settings, f"/v1/runs/{run_id}/events", profile=ctx.profile,
-                                       timeout=min(STATUS_TIMEOUT, _left()) or end - t0)
+                                       timeout=min(STATUS_TIMEOUT, open_left))
     if stream is None:
         code = "unavailable" if status is None else f"HTTP {status}"
         out["start"] = _start_result("not_confirmed", round(end - t0, 1), stream=f"unavailable ({code})",
@@ -788,6 +794,10 @@ def _observe_stream(ctx, out: dict, started: float, window: float, hard_end: flo
                 summary[key] = seen[key]
         if name:
             summary["last_event"] = name
+        # the `start.status` is the same status the top level reports: a decisive frame never leaves the read's
+        # stale `queued`/`running`/`request` inside the start block beside a terminal state
+        if "status" in out:
+            summary["status"] = out["status"]
         return _start_result(state, window, evidence=evidence, status=summary, stream="events", error=error)
 
     try:
