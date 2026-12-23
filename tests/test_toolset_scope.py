@@ -332,7 +332,8 @@ def test_gateway_detail_without_mcp_and_skills_has_neither(home, monkeypatch):
         {"pid": __import__("os").getpid(), "gateway_state": "running", "platforms": {},
          "served_profiles": [PROFILE]}))
     monkeypatch.setattr(status_tools, "list_profile_names", lambda: [PROFILE, OTHER])
-    monkeypatch.setattr(status_tools, "_version_facts", lambda: {"version": "v", "available": False})
+    monkeypatch.setattr(status_tools, "_version_facts",
+                        lambda code_version=None: {"version": "v", "code_version": code_version, "available": False})
     out = _health(home, ["status", "inbox"])
     row = out["profiles"][PROFILE]
     assert "mcp" not in row and "skills" not in row and "config_source" not in row
@@ -356,7 +357,8 @@ def test_gateway_detail_with_mcp_and_skills_does_not_add_them(home, monkeypatch)
         {"pid": __import__("os").getpid(), "gateway_state": "running", "platforms": {},
          "served_profiles": [PROFILE]}))
     monkeypatch.setattr(status_tools, "list_profile_names", lambda: [PROFILE, OTHER])
-    monkeypatch.setattr(status_tools, "_version_facts", lambda: {"version": "v", "available": False})
+    monkeypatch.setattr(status_tools, "_version_facts",
+                        lambda code_version=None: {"version": "v", "code_version": code_version, "available": False})
     out = _health(home, ["status", "mcp", "skills"])
     row = out["profiles"][PROFILE]
     assert "mcp" not in row and "skills" not in row

@@ -480,9 +480,9 @@ def test_meta_is_opt_in_on_this_tool(home):
     assert "running" not in asked                                   # no inbox toolset: no run count
 
 
-def test_meta_stays_the_registry_block_on_every_other_tool(home):
-    """The opt-in is this tool's, not a global wrapper change (the card's boundary)."""
-    out = _call(home, ["status"])("gateway")["result"]
+def test_meta_stays_the_registry_block_on_unrelated_tool(home):
+    """The ledger opt-in is not a global wrapper change; gateway has its own output policy (#153)."""
+    out = _call(home, ["status"])("agents_live")["result"]
     assert isinstance(out.get("_meta"), dict)
 
 
