@@ -1,0 +1,13 @@
+name: hermcp_turn_emitter
+label: H.E.R.MCP turn-end emitter
+manifest_version: 1
+version: 0.1.0
+kind: standalone
+description: >
+  Opt-in per-profile turn-end emitter (#149). Registers one on_session_end observer that appends
+  settled-turn events to the central H.E.R.MCP inbox. Enable it only in the profile that should
+  report; it refuses the default profile and any profile that also loads full hermcp. It registers
+  no tool, CLI command, socket or approval hook.
+author: HearthCore
+platforms:
+  - linux

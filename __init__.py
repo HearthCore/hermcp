@@ -86,9 +86,8 @@ def register(ctx) -> None:
     except Exception:  # noqa: BLE001 - a plugin must never break the agent
         import logging
         logging.getLogger("hermcp").exception("approval inbox hooks not registered")
-    # Session-turn events (#130): one observer on the visible-turn completion path. `post_llm_call`
-    # fires once per finished turn -- typed, API and native Kanban-return turns alike -- which is the
-    # only fire site that covers automatic follow-up turns; the run watcher cannot.
+    # Session-turn events (#130, #149): one observer on the turn-end path. `on_session_end` fires once per
+    # turn (completed / failed / interrupted) for typed, API and native Kanban-return turns alike.
     try:
         from .adapters import session_events
         session_events.register_hooks(ctx)

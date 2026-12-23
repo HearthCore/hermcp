@@ -7,6 +7,12 @@ request, where there is one). `CONTRIBUTING.md` explains how to keep this file c
 
 ## [Unreleased]
 
+### Added
+- Opt-in turn-end emitter `hermcp_turn_emitter` (#149): one `on_session_end` observer for a single profile that appends settled-turn events to the central inbox only. It refuses the default profile, a profile that also loads full hermcp, profiles the central gateway does not serve, and profiles on `HERMCP_PROFILES_IGNORE`. It reads only the central `.env` keys for the ignore list and inbox retention.
+
+### Changed
+- Session-turn events (#149) are produced from `on_session_end` instead of `post_llm_call`: interrupted and early-return turns are handled, `interrupted` > `failed` > `completed` decides the status, lifecycle calls without a turn id and subagent turns record nothing, and the event carries no summary or text.
+
 ### Fixed
 - Managed-unit session lookup searches only the effective candidates (#150): profiles the running gateway serves, minus `HERMCP_PROFILES_IGNORE`, narrowed to a restricted key's profiles. Inactive, parked, unannounced and ignored profile stores are no longer opened by that fan-out; unknown served state is reported as `managed_resolution: degraded` instead of falling back to every on-disk profile. Explicit profile-named reads are unchanged. Active-work rows whose session key names an ignored profile are dropped before enrichment: no name, no count, no store read. Named tools are exact-profile reads and remain the explicit historical access.
 

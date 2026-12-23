@@ -192,8 +192,8 @@ def test_hook_observer_emits_for_an_automatic_turn(tmp_path, monkeypatch):
     monkeypatch.setattr(session_events, "_hook_settings", lambda: type("S", (), {"data": tmp_path})())
     monkeypatch.setattr(session_events, "get_inbox", lambda settings: box)
     monkeypatch.setattr(session_events, "_profile_name", lambda: PROFILE)
-    session_events.handle_post_llm_call(session_id=SESSION, turn_id="turn_wake", task_id="t_card_1",
-                                        assistant_response="untrusted output text", platform="local")
+    session_events.handle_turn_end(session_id=SESSION, turn_id="turn_wake", task_id="t_card_1", completed=True,
+                                   assistant_response="untrusted output text", platform="local")
     with box._session() as db:
         rows = [dict(r) for r in db.execute(
             "SELECT kind, event_payload FROM events WHERE origin='mcp_event'")]
@@ -212,8 +212,8 @@ def test_hook_registration_attaches_the_observer():
             seen.append((name, fn))
 
     assert session_events.register_hooks(Ctx()) is True
-    assert [name for name, _ in seen] == ["post_llm_call"]
-    assert seen[0][1] is session_events.handle_post_llm_call
+    assert [name for name, _ in seen] == ["on_session_end"]
+    assert seen[0][1] is session_events.handle_turn_end
 
 
 def test_typed_events_stay_out_of_the_inbox_reader(tmp_path):

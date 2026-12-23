@@ -27,8 +27,8 @@ manager = PluginManager()
 module = manager._load_directory_module(manifest, module_name=module_name or None)
 module.register(PluginContext(manifest, manager))
 
-manager.invoke_hook("post_llm_call", session_id="run_session1", task_id="run_task1", turn_id="turn1",
-                    platform="api_server")
+manager.invoke_hook("on_session_end", session_id="run_session1", task_id="run_task1", turn_id="turn1",
+                    completed=True, platform="api_server")
 prompt = dict(session_key="agent:main:api_server:dm:run_task1", session_id="run_session1",
               request_id="req1", pattern_key="synthetic", command="synthetic-command",
               description="synthetic-rationale", surface="gateway")
