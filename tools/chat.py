@@ -16,12 +16,23 @@ from .sessions import sessions_list, sessions_messages
 
 RUN = {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,120}$", "description": "Run id"}
 DONE = {"completed", "failed", "stopped", "cancelled", "canceled", "error", "interrupted"}
+# Only `completed` is a successful end. Cancelled/stopped/error/interrupted/failed all end the run as a failure.
+FINISHED_STATUSES = {"completed"}
+TERMINAL_STATUSES = {"failed", "interrupted"}
+
+
+def _terminal_state(status: str) -> str:
+    """Map a terminal run status to the `start.state` it deserves. One rule for every path."""
+    return "finished" if str(status).lower() in FINISHED_STATUSES else "failed"
 
 
 START_TIMEOUT = 10.0       # POST /v1/runs normally answers at once; one retry with the same Idempotency-Key is safe
 STATUS_TIMEOUT = 5.0
 MAX_WAIT = 20
 TOOL_BUDGET = 35.0         # hard ceiling for the whole call (the server limit is 60 s)
+START_OBSERVE = 5.0        # seconds to watch the run's event stream for proof that it really started
+OBSERVE_STEP = 0.5         # one stream read may block this long before the loop rechecks the deadline
+FIRST_ACTIVITY_GRACE = 1.0 # a live delta from a resumed run must not hide that its tools already started
 REQUEST_KEY = {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{8,80}$",
                "description": "Idempotency handle. Omit it for a new message (one is generated and returned). "
                               "Send the SAME request_key with the SAME message to retry after status "
@@ -201,17 +212,17 @@ MODE = {"type": "string", "enum": list(MODES), "default": "queue",
 
 @reg.tool("chat_send", toolset="chat", access="write", profile_aware=True, core=True,
           description="Start an agent run on a profile with reachable=true (see profiles_list) and return at once with "
-                      "run_id, session_id, status, watch and request_key; it does not wait for the answer. Read the "
-                      "result with chat_run_status or wait for run_finished / run_failed / needs_approval in "
-                      "inbox_poll (the run is registered as `watch`). Every call with a new message starts a new run "
-                      "(mode=queue; it waits behind runs of the same session). mode=steer feeds the message into the "
-                      "running run instead, mode=interrupt replaces the running run. "
-                      "If status is start_unconfirmed, check chat_conversations and inbox_poll first, then retry with "
-                      "the same request_key and message; that never starts a second run. wait_seconds (0-20, default 0) "
-                      "optionally waits for a short answer. "
-                      "Optional model, provider, model_options pick the model for this run only; a request, not a guarantee "
-                      "(an existing session may keep its own): see `runtime` in chat_run_status. Refused with mode=steer. "
-                      "named_chat targets the profile's native named chat instead of a new session (see chat_named_chats).",
+                      "run_id, session_id, status, request_key and `start` — bounded evidence that the run really "
+                      "began (no waiting for the result). Read the result with chat_run_status or wait for "
+                      "run_finished / run_failed / needs_approval in inbox_poll (registered as `watch`). A new "
+                      "message starts a new run (mode=queue, behind earlier runs of the session); mode=steer feeds "
+                      "it into the running run, mode=interrupt replaces it. `start.state`: started, failed (see "
+                      "`start.error`), waiting_for_approval, queued, not_confirmed (accepted, no activity seen — do "
+                      "NOT resend, read chat_run_status). `start.served_model` only on trusted evidence. Only "
+                      "`start_unconfirmed` (no run_id) leaves the acceptance unknown: check chat_conversations and "
+                      "inbox_poll, then retry with the same request_key (never a second run). wait_seconds (0-20) "
+                      "optionally waits for a short answer. model/provider/model_options are a request, not a "
+                      "guarantee (see `runtime`). named_chat targets the profile's named chat.",
           properties={"message": {"type": "string", "minLength": 1, "maxLength": 20000},
                       "session_id": {"type": "string", "description": "Continue an existing session"},
                       "named_chat": NAMED_CHAT,
@@ -225,7 +236,8 @@ MODE = {"type": "string", "enum": list(MODES), "default": "queue",
                       "model": MODEL, "provider": PROVIDER, "model_options": MODEL_OPTIONS},
           required=["message"])
 def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, mode="queue", client_session=None,
-              force=False, model=None, provider=None, model_options=None, named_chat=None):
+              force=False, model=None, provider=None, model_options=None, named_chat=None,
+              _explicit_wait: bool | None = None):
     started = time.monotonic()
     require_served(ctx.profile)
     _resolve_session(ctx, client_session)
@@ -302,13 +314,22 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
         out["watch"] = {"registered": False, "reason": f"{type(exc).__name__}"}
     if mode == "interrupt":
         out["interrupt"] = _interrupt_after_start(ctx, session_id, run_id, replayed)
+    # wait_seconds means "wait for the ANSWER"; the start observation then steps aside so the two windows
+    # never add up. An MCP call always carries the schema's default 0, so a caller that passed a value is
+    # recognised by the value itself (`_explicit_wait` only exists for direct handler calls and tests).
+    explicit_wait = _explicit_wait if _explicit_wait is not None else int(wait_seconds or 0) > 0
+    window = 0.0 if explicit_wait else START_OBSERVE
     try:
         wait = max(0, min(int(wait_seconds or 0), MAX_WAIT))
-        _observe(ctx, out, wait, started)
+        hard_end = started + TOOL_BUDGET - STATUS_TIMEOUT
+        _observe(ctx, out, wait, started, window, stranded=_queued_ahead(ctx, session_id, run_id, mode, out),
+                 hard_end=hard_end)
     except Exception as exc:  # noqa: BLE001
         notes.append(f"status check failed ({type(exc).__name__}); the run was started: read it with chat_run_status")
     if notes:
         out["notes"] = notes
+    out.setdefault("start", _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},
+                                          detail="the start evidence could not be read"))
     return out
 
 
@@ -496,14 +517,168 @@ def _approval_view(ctx, out: dict, st: dict) -> None:
         out["approval"] = {"request_id": pend["request_id"], "choices": pend["choices"]}
 
 
-def _observe(ctx, out: dict, wait: int, started: float) -> None:
-    """One status read right after the start (session_id, state) and, if asked, a bounded wait. Mutates `out`."""
+STARTED_EVENTS = ("tool.started", "message.interim", "reasoning.available", "subagent.start")
+PERMISSION_EVENTS = ("approval.request", "clarify.request")
+TERMINAL_FRAMES = ("run.completed", "run.failed", "run.interrupted", "run.cancelled")
+# The top-level `status` a decisive frame leaves behind when the gateway's status read says nothing usable.
+_FRAME_STATUS = {"run.completed": "completed", "run.failed": "failed", "run.interrupted": "interrupted",
+                 "run.cancelled": "cancelled", "approval.request": "waiting_for_approval",
+                 "clarify.request": "waiting_for_approval"}
+NEXT_QUEUED = ("Queued behind the run ahead in this session; there is nothing to confirm yet and nothing to resend. "
+               "check chat_run_status later or the inbox (runs ahead: chat_session_queue).")
+NEXT_STARTED = ("Started: the agent is working. no need to check the start again; read the result with "
+                "chat_run_status or the inbox (run_finished / run_failed / needs_approval).")
+NEXT_NOT_CONFIRMED = ("Accepted and running, but no activity seen within {window:g}s. Do NOT resend: check "
+                      "chat_run_status or the inbox later. Only when the whole call reported start_unconfirmed "
+                      "is a retry with the same request_key correct.")
+
+
+def _queued_ahead(ctx, session_id, run_id, mode, out) -> dict | None:
+    """What still runs or waits ahead of the new run in its session (the gateway's FIFO), read once even when
+    the caller asked for no wait: waiting out a run that is queued behind another one buys nothing."""
+    if mode == "interrupt":
+        stop = out.get("interrupt") or {}
+        if stop.get("applied") or stop.get("reason"):
+            return {}                     # the interrupt already reported what was ahead (or that nothing was)
+    if not session_id:
+        return {}
+    try:
+        _, queue = _session_running(ctx, session_id)
+    except Exception:  # noqa: BLE001 - queue knowledge is a hint, never the answer
+        return {}
+    rows = queue or []
+    ahead = [t for t in rows[:next((i for i, t in enumerate(rows) if t.get("run_id") == run_id), len(rows))]
+             if t.get("state") in ("running", "queued")]
+    if not ahead:
+        return {}
+    return {"ahead": len(ahead), "running_ahead": sum(1 for t in ahead if t["state"] == "running"),
+            "queued_ahead": sum(1 for t in ahead if t["state"] == "queued"),
+            "run_ids": [t["run_id"] for t in ahead if t.get("run_id")]}
+
+
+def _delta_has_text(event: dict) -> bool:
+    """True only for a `message.delta` that actually carries text (field present, non-empty, a string)."""
+    text = event.get("delta")
+    if text is None:
+        text = event.get("text")
+    return isinstance(text, str) and bool(text.strip())
+
+
+def _describe(event: dict) -> dict | None:
+    """The public, reduced form of one run event — NEVER its text, tool arguments or previews.
+
+    A run stream carries agent output (`message.delta.text`), tool previews, subagent goals and approval
+    prompts. So the streamed frames are classified here once and only a fixed vocabulary leaves this module:
+    event name, position, the tool NAME of a started tool, the truncated redacted error of a terminal event.
+    """
+    name = str(event.get("event") or "")
+    seen = {"seq": event.get("seq") if isinstance(event.get("seq"), int) else None, "event": name}
+    if name == "tool.started":
+        tool = event.get("tool")
+        if isinstance(tool, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", tool):
+            seen["tool"] = tool
+    elif name in TERMINAL_FRAMES:
+        # The terminal frame carries the served runtime as well as the status does (`_finish(..., runtime=...)`
+        # publishes it on both, api_server_runs.py). Only the cleaned model/provider identity leaves this
+        # module, never any other runtime field.
+        model, provider, _ = _served_model({"runtime": event.get("runtime")})
+        if model:
+            seen["served_model"], seen["served_model_known"] = model, True
+            if provider:
+                seen["served_provider"] = provider
+    if name == "run.failed":
+        err = _bounded_error(event.get("error"))
+        if err:
+            seen["error"] = err
+        reason = event.get("reason")
+        if isinstance(reason, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", reason):
+            seen["reason"] = reason
+    return seen
+
+
+def _bounded_error(value) -> str:
+    """A terminal error as the gateway already redacted it before the HTTP boundary: one line, bounded."""
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.split())
+    return text[:300] + (" ..." if len(text) > 300 else "")
+
+
+def _served_model(st: dict) -> tuple[str | None, str | None, str | None]:
+    """(served model, served provider, why it is unknown) from the terminal status ONLY.
+
+    The gateway publishes `runtime` with the terminal event/status (`_finish(..., runtime=...)`,
+    `api_server_runs.py`) and sanitizes it there; nothing earlier carries a served model, and the requested
+    value is no evidence for the served one (route ranking can pick another model)."""
+    runtime = st.get("runtime") if isinstance(st, dict) else None
+    model = provider = None
+    if isinstance(runtime, dict):
+        for key in ("model", "served_model", "actual_model"):
+            if isinstance(runtime.get(key), str) and runtime[key].strip():
+                model = runtime[key].strip()
+                break
+        for key in ("provider", "served_provider", "actual_provider"):
+            if isinstance(runtime.get(key), str) and runtime[key].strip():
+                provider = runtime[key].strip()
+                break
+    if model:
+        return model, provider, None
+    return None, provider, "the gateway publishes the served model only with the terminal event"
+
+
+def _status_summary(st: dict) -> dict:
+    """Run + serve state as the gateway reports it, without approval content."""
+    if not isinstance(st, dict):
+        return {}
+    keep = {k: st[k] for k in ("status", "last_event", "updated_at", "created_at") if st.get(k) is not None}
+    if "status" not in keep and isinstance(st.get("start"), dict) and st.get("run_id"):
+        keep["status"] = "queued"                    # the result block of a fresh send, not a gateway status
+    model, provider, _ = _served_model(st)
+    if model:
+        keep.update(served_model=model, served_model_known=True)
+        if provider:
+            keep["served_provider"] = provider
+    return keep
+
+
+def _approval_from_event(ctx, out: dict, event: dict) -> None:
+    """The approval a `approval.request` frame names — the same `approval` view chat_run_approval answers from,
+    and only with the approvals scope. The frame is read, never copied."""
+    if not _approval_visible(ctx):
+        out.pop("approval", None)
+        out["approval_visible"] = False
+        return
+    st = {"status": "waiting_for_approval", "pending_controls": [{"kind": "approval", "prompt_id": event.get("request_id"),
+                                                                   "choices": event.get("choices"),
+                                                                   # command/description never leave this call
+                                                                   }]}
+    pend = pending_approval(st)
+    if pend is not None:
+        out["approval"] = {"request_id": pend["request_id"], "choices": pend["choices"]}
+
+
+def _observe(ctx, out: dict, wait: int, started: float, window: float = 0.0, stranded: dict | None = None,
+             hard_end: float | None = None) -> None:
+    """Fill `out["status"]`, `out["start"]` and (if asked) the wait, inside the call budget.
+
+    One status read right after the start (session_id, state) and then — when nothing is ahead of the run in
+    its session — the run's own event stream for at most `window` seconds. `started`, `message.interim`,
+    `reasoning.available` and `tool.started` prove the agent is working; `run.failed` proves it is not;
+    `approval.request`/`clarify.request` mean it is waiting for a person. A full SSE replay answers at once,
+    an empty backlog costs one read timeout (`OBSERVE_STEP`). A status read never waits out a known queued-behind
+    run (the interrupt already reported what was ahead), and an explicit wait does the same.
+    """
     run_id = out["run_id"]
+    stranded = stranded or None
+    queued_ahead = bool(stranded and stranded.get("ahead"))
+    window = 0.0 if queued_ahead else max(0.0, window)
     deadline = min(started + TOOL_BUDGET - STATUS_TIMEOUT, time.monotonic() + wait)
     while True:
-        remaining = started + TOOL_BUDGET - time.monotonic()
+        remaining = started + TOOL_BUDGET - STATUS_TIMEOUT - time.monotonic()
+        if remaining <= 0:
+            break                          # no budget left: never open a request nobody can wait for
         code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile,
-                                       timeout=max(1.0, min(STATUS_TIMEOUT, remaining)))
+                                       timeout=min(STATUS_TIMEOUT, remaining))
         if code == 200 and isinstance(st, dict):
             status = str(st.get("status") or out["status"])
             out["status"] = status
@@ -513,13 +688,230 @@ def _observe(ctx, out: dict, wait: int, started: float) -> None:
                 for k in ("output", "error", "runtime"):
                     if st.get(k) is not None:
                         out[k] = st[k]
+                out["start"] = _start_result(_terminal_state(status), window, status=_status_summary(st),
+                                             error=_bounded_error(st.get("error")) or None)
                 return
             if status == "waiting_for_approval":
                 _approval_view(ctx, out, st)
+                out["start"] = _start_result("waiting_for_approval", window, status=_status_summary(st))
+                return
+            if status == "stopping":
+                out["start"] = _start_result("failed", window, status=_status_summary(st),
+                                             error="the run is being stopped")
                 return
         if time.monotonic() >= deadline:
-            return
+            break
         time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+    if queued_ahead:
+        out["start"] = _start_result("queued", window, ahead=stranded,
+                                     detail="the gateway still has it queued behind another turn of this session")
+    elif window <= 0:
+        # an explicit wait owns the budget: no stream is opened, only the status the loop above already read
+        out["start"] = _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},
+                                     stream="status",
+                                     detail="wait_seconds is set: the start is read from the status, the answer "
+                                            "from the wait")
+    else:
+        _observe_stream(ctx, out, started, window, hard_end=hard_end)
+
+
+def _observe_stream(ctx, out: dict, started: float, window: float, hard_end: float | None = None) -> None:
+    """Watch `GET /v1/runs/{id}/events` for the start evidence, bounded by `window` and the call budget.
+
+    `hard_end` is the absolute monotonic time the whole `chat_send` call may still spend (the tool budget
+    minus a reserve); the stream open, every intermediate status read and the closing status read draw on
+    the same deadline, so queue/admission time already spent cannot be added on top of the observation.
+    """
+    run_id, t0 = out["run_id"], time.monotonic()
+    budget_end = hard_end if hard_end is not None else started + TOOL_BUDGET - STATUS_TIMEOUT
+    end = min(t0 + window, budget_end)             # one observation deadline: the window AND the overall ceiling
+    if end - t0 <= 0:
+        # nothing left: do not open a connection, do not block on a status read
+        out["start"] = _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},
+                                     detail="the tool budget was spent before the start could be observed",
+                                     unverified=True)
+        return
+
+    def _left(cap: float = STATUS_TIMEOUT) -> float:
+        """Seconds this request may still spend: bounded by the observation deadline and one request."""
+        return max(0.0, min(cap, end - time.monotonic()))
+
+    open_left = _left()
+    if open_left <= 0:                     # no time left: no connection, no extra timeout, no evidence
+        out["start"] = _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},
+                                     detail="the tool budget was spent before the start could be observed",
+                                     unverified=True)
+        return
+    status, stream = hapi.event_stream(ctx.settings, f"/v1/runs/{run_id}/events", profile=ctx.profile,
+                                       timeout=min(STATUS_TIMEOUT, open_left))
+    if stream is None:
+        code = "unavailable" if status is None else f"HTTP {status}"
+        out["start"] = _start_result("not_confirmed", round(end - t0, 1), stream=f"unavailable ({code})",
+                                     detail="the run's event stream could not be read, so the start evidence is missing")
+        return
+    saw_activity = False
+    evidence: dict | None = None               # the ONE decisive frame that proved the start (name + seq)
+
+    def finish(state: str, name: str | None = None, error=None, seen: dict | None = None,
+               evidence: dict | None = None) -> dict:
+        """Close the decision with the frame that ended it; the status read only enriches the answer.
+
+        The native gateway publishes the terminal status *before* it emits the terminal event
+        (`_set_run_status(...)` then `run.put_event(run.completed|failed)`, `_execute_run`), so a terminal
+        frame is already proof that the run ended: the status read cannot talk it back down, and it must not
+        leave a stale queued/running `status` beside a terminal state either. `run.completed` is the only
+        frame that ends a run *successfully*; failed/cancelled/stopped/interrupted end it as a failure.
+        """
+        code, st = (None, None)
+        left = _left()
+        if left > 0:                                     # never open a request nobody can wait for
+            code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile,
+                                           timeout=min(STATUS_TIMEOUT, left))
+        summary = _status_summary(st) if code == 200 and isinstance(st, dict) else {}
+        status = str(summary.get("status") or "")
+        if status.lower() in DONE:                       # the status names the exact terminal cause; it wins
+            state = _terminal_state(status)
+        elif name:
+            # a terminal (or permission) frame outranks a stale queued/running status, whatever the frame was
+            status = ""
+        if state in ("finished", "failed") and st:
+            error = error or (_bounded_error((st or {}).get("error")) or None)
+            for k in ("output", "runtime"):
+                if st.get(k) is not None:
+                    out[k] = st[k]
+        elif state == "waiting_for_approval":
+            if status == "waiting_for_approval" and isinstance(st, dict):
+                _approval_view(ctx, out, st)
+        if status:
+            out["status"] = status
+        elif name:
+            # keep the top-level status and the state consistent: never `request`/`completed` beside `failed`
+            out["status"] = _FRAME_STATUS.get(name, "failed" if state == "failed" else state)
+        # the terminal frame carries the same served runtime as the status (`_finish(..., runtime=...)`
+        # publishes both); an older/pending status must not hide what the frame already proved
+        for key in ("served_model", "served_provider", "served_model_known"):
+            if seen and seen.get(key) is not None and summary.get(key) is None:
+                summary[key] = seen[key]
+        if name:
+            summary["last_event"] = name
+        # the `start.status` is the same status the top level reports: a decisive frame never leaves the read's
+        # stale `queued`/`running`/`request` inside the start block beside a terminal state
+        if "status" in out:
+            summary["status"] = out["status"]
+        return _start_result(state, window, evidence=evidence, status=summary, stream="events", error=error)
+
+    try:
+        for event in stream.events(OBSERVE_STEP, deadline=end):
+            seen = _describe(event) or {"event": ""}
+            name = seen.get("event") or ""
+            frame_run = event.get("run_id")
+            if isinstance(frame_run, str) and frame_run != run_id:
+                continue                       # another run's frame: never this run's evidence
+            if name == "message.delta":
+                # A delta is text output: it only counts when it actually carries text, and the text is never
+                # copied. It is the WEAKEST signal, so it never ends the observation by itself — a provider
+                # failure can follow it milliseconds later (`run.failed`).
+                if _delta_has_text(event):
+                    saw_activity = True
+                    evidence = evidence or {"event": name, "seq": seen.get("seq")}
+                continue
+            if name in STARTED_EVENTS:
+                saw_activity = True
+                evidence = evidence or {"event": name, "seq": seen.get("seq"), **(
+                    {"tool": seen["tool"]} if seen.get("tool") else {})}
+                if time.monotonic() - t0 >= FIRST_ACTIVITY_GRACE:
+                    break
+                continue
+            if name == "run.completed":
+                out["start"] = finish("finished", name, seen=seen,
+                                      evidence=evidence or {"event": name, "seq": seen.get("seq")})
+                return
+            if name in PERMISSION_EVENTS:
+                if name == "approval.request":
+                    _approval_from_event(ctx, out, event)
+                out["start"] = finish("waiting_for_approval", name, seen=seen,
+                                      evidence=evidence or {"event": name})
+                return
+            if name in ("run.failed", "run.interrupted", "run.cancelled"):
+                frame_ev = {"event": name, "seq": seen.get("seq")}
+                for key in ("error", "reason"):
+                    if seen.get(key):
+                        frame_ev[key] = seen[key]
+                out["start"] = finish("failed", name, seen.get("error"), seen=seen, evidence=frame_ev)
+                return
+            if name == "replay.truncated":
+                out["start"] = _start_result(
+                    "not_confirmed", window, stream="events",
+                    detail="the gateway no longer replays this run's start, so the evidence is missing",
+                    unverified=True)
+                return
+            # everything else (tool.completed, subagent.completed, run.running/queued/started, an unknown or
+            # empty event name, another run's frame) is noise: it never confirms, and its name is not echoed
+            if time.monotonic() >= end:
+                break
+    except Exception:  # noqa: BLE001 - a broken stream is a missing signal, never a failed send
+        pass
+    finally:
+        stream.close()                   # detaching the observer never stops the run
+    if _left() <= 0:                     # no budget left: do not block on another request
+        out["start"] = _start_result("started" if saw_activity else "not_confirmed", round(end - t0, 2),
+                                     evidence=evidence, stream="events",
+                                     detail=None if saw_activity else
+                                     "the tool budget was spent before a closing status could be read")
+        return
+    left = _left()
+    code, st = (None, None) if left <= 0 else hapi.request_status(
+        ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=left)
+    summary = _status_summary(st) if code == 200 and isinstance(st, dict) else {}
+    status = str(summary.get("status") or out.get("status") or "")
+    if status.lower() in DONE:
+        out["status"] = status
+        out["start"] = _start_result(_terminal_state(status), window,
+                                     evidence=evidence, status=summary, stream="events",
+                                     error=_bounded_error((st or {}).get("error")) or None)
+        return
+    if status == "waiting_for_approval" and isinstance(st, dict):
+        out["status"] = status
+        _approval_view(ctx, out, st)
+        out["start"] = _start_result("waiting_for_approval", window, evidence=evidence, status=summary,
+                                     stream="events")
+        return
+    if saw_activity:
+        out["start"] = _start_result("started", window, evidence=evidence, status=summary, stream="events")
+        return
+    out["start"] = _start_result("not_confirmed", window, evidence=None, status=summary, stream="events")
+
+
+def _start_result(state: str, window: float, *, evidence=None, status=None, stream="status", error=None,
+                  detail=None, ahead=None, unverified=False) -> dict:
+    """The uniform `start` block: what the start evidence says, never content of the run."""
+    res: dict = {"state": state, "observed_seconds": round(max(0.0, window), 1), "evidence": stream,
+                 "served_model": None, "served_model_known": False}
+    if evidence:
+        res["frame"] = evidence                   # the ONE decisive frame (name + seq [+ tool])
+    if ahead is not None:
+        res["ahead"] = ahead
+    for key in ("status", "last_event", "served_model", "served_provider", "served_model_known"):
+        if status and status.get(key) is not None:
+            res[key] = status[key]
+    if error:
+        res["error"] = error
+    if detail:
+        res["detail"] = detail
+    if unverified:
+        res["next"] = NEXT_NOT_CONFIRMED.format(window=window)
+        return res
+    res["next"] = {
+        "queued": NEXT_QUEUED,
+        "started": NEXT_STARTED,
+        "failed": ("The run failed after it started. start.error says why; decide on a retry yourself "
+                   "(chat_send with a NEW request_key starts a new run)."),
+        "waiting_for_approval": "It waits for an approval: read chat_run_status for the request_id, then answer it "
+                                "with chat_run_approval if this key may see it.",
+        "finished": ("It is already finished. Read its result with chat_run_status (or the run's completion/inbox "
+                     "event); nothing needs to be resent."),
+    }.get(state) or NEXT_NOT_CONFIRMED.format(window=window)
+    return res
 
 
 def _register_watch(ctx, run_id, session_id, client_session=None) -> dict:

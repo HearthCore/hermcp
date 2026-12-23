@@ -294,11 +294,12 @@ relay. Kanban completions have their own `kanban_task_completed` plugin hook.
 ### Starting runs (chat_send)
 
 `chat_send` does not wait for the agent. It starts the run and returns `{run_id, session_id, profile, status, watch,
-request_key}` (plus `replayed: true` on a replay; with `wait_seconds` > 0 and a short run also `output` / `error` /
-`approval`). The structure is the same in every case and `run_id` is always on the top level.
+request_key, start}` (plus `replayed: true` on a replay; with `wait_seconds` > 0 and a short run also `output` /
+`error` / `approval`). The structure is the same in every case and `run_id` is always on the top level.
 
-- **Time budget:** start request 10 s (one internal retry with the same Idempotency-Key), optional wait at most 20 s,
-  whole call at most about 35 s, far below the server's 60 s limit (`HERMCP_CALL_TIMEOUT`).
+- **Time budget:** start request 10 s (one internal retry with the same Idempotency-Key), at most 5 s of start
+  evidence (`start`), optional wait at most 20 s, whole call at most about 35 s, far below the server's 60 s limit
+  (`HERMCP_CALL_TIMEOUT`).
 - **`start_unconfirmed`:** the start got no usable answer (timeout, connection lost, HTTP 5xx, answer without
   `run_id`). The result carries `request_key`, `reason` and a `next` hint: check `chat_conversations` and
   `inbox_poll`; if nothing shows up, call `chat_send` again with the SAME `request_key` and the SAME message. A refusal
@@ -311,6 +312,41 @@ request_key}` (plus `replayed: true` on a replay; with `wait_seconds` > 0 and a 
   durable (SQLite in the Hermes home) and kept for 24 h. Limits: after 24 h, or after the gateway's API key changed, the
   same `request_key` starts a new run; a start the gateway refused before admitting the run does not consume the key.
 - Anything after the POST (watch registration, status read) is guarded: an error there never hides the `run_id`.
+
+#### Start evidence (`start`, issue [#158](https://github.com/HearthCore/hermcp/issues/158))
+
+`status: running` alone is no proof that the agent works: the gateway sets it before any provider call, so a
+provider error can surface after `chat_send` already answered. Hermcp therefore watches the run's own event stream
+(`GET /v1/runs/{id}/events`, SSE, replays from the first retained event — read from the installed Hermes
+`gateway/platforms/api_server_runs.py`) for at most 5 s and returns the first of:
+
+| `start.state` | Evidence | Meaning for the caller |
+|---|---|---|
+| `started` | exact `tool.started`, `reasoning.available`, `message.interim`, `subagent.start`, or a `message.delta` that carries non-empty text | the agent is working; no need to check the start again |
+| `failed` | `run.failed` / `run.interrupted` / `run.cancelled`, or the terminal status (`failed`, `interrupted`, `cancelled`, `stopped`, `error`) | `start.error` (as the gateway already redacted it) says why; a retry is the caller's decision. A cancelled or stopped run is a failure state, never `finished` |
+| `waiting_for_approval` | `approval.request` / `clarify.request`, or the status | a person must answer (`chat_run_approval`); the prompt itself stays behind the `approvals` scope |
+| `finished` | only `run.completed` (or the terminal `completed` status) | the run was quicker than the observation; `output` is there |
+| `queued` | nothing, and a turn of the same session still runs/queues ahead | nothing to confirm yet, nothing to resend — **the observation is skipped** for a known queued-behind run |
+| `not_confirmed` | no recognised activity in the window, or the stream is missing/truncated | accepted, do **not** resend; `chat_run_status` later. `start.evidence` says whether the stream answered |
+
+- `not_confirmed` is not `start_unconfirmed`: the latter means the acceptance itself is unknown (no `run_id`).
+- **Only exact, recognised events count.** Progress noise (`tool.completed`, `subagent.completed`,
+  `run.running`/`queued`/`started`), an unknown or empty event name, a `message.delta` without text, or a frame
+  whose `run_id` is another run never confirm a start — and their names are never echoed into the result.
+- The stream carries agent output, tool previews and approval prompts, so `start.frame` is the **one** decisive
+  frame, reduced to a fixed vocabulary: event name, `seq`, the tool **name** of a started tool, and the bounded
+  redacted error/reason of a failure. Response text, tool arguments, previews and approval command/description
+  never enter the result (the #159 permission filter decides on the approval view, as everywhere else).
+- `start.served_model` / `start.served_provider` come only from the gateway's terminal `runtime`, which it publishes
+  with the terminal event/status. Until then they are `null` with `start.served_model_known: false`; the requested
+  `model`/`provider` are never echoed as the served ones (route ranking can pick another model).
+- A non-zero `wait_seconds` keeps its meaning — wait for the *answer*: no stream is opened, `start.observed_seconds`
+  is `0`, and the evidence comes from the status reads of the wait. `wait_seconds=0` (the schema default) still runs
+  the bounded observation.
+- The whole observation draws on one deadline (tool budget minus a reserve): the queue/admission time already
+  spent is not added on top, the stream open and every status read use only the time that is left, and with no
+  budget left no connection is opened at all. Closing the observation only detaches the subscriber — it never
+  stops the run, and a stream that cannot be read fails closed to `not_confirmed`.
 
 #### Model per run (`model`, `provider`, `model_options`)
 
