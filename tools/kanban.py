@@ -161,9 +161,13 @@ def files_task_id(task_id):
           required=["task_id"])
 def kanban_show(ctx, task_id, board=None, log_lines=30):
     slug, unresolved = _canonical_board(board)
-    scope = slug or board                       # the canonical board, resolved once, for every check below
+    if slug is None and ctx.restricted:
+        # a profile-bound key cannot be checked against an unknown board: fail closed, never guess the current one
+        raise ToolError("board_unresolved", f"the board could not be resolved ({unresolved}); a profile-bound key "
+                                            "needs one canonical board. No data returned.")
+    scope = slug or board                       # the one canonical board for the ownership check, the CLI and the log
     KS.require_own_task(ctx, task_id, scope)
-    data = cli_json(_base(board) + ["show", task_id, "--json"], None, 30)
+    data = cli_json(_base(scope) + ["show", task_id, "--json"], None, 30)
     if ctx.restricted and isinstance(data, dict):
         hidden = 0
         for rel in ("parents", "children"):
@@ -188,7 +192,7 @@ def kanban_show(ctx, task_id, board=None, log_lines=30):
             except KA.Unavailable as exc:
                 data["attachments_unavailable"] = exc.reason
     if log_lines and isinstance(data, dict):
-        p = _worker_log_path(task_id, board)
+        p = _worker_log_path(task_id, scope)
         data["worker_log"] = ({"path": str(p), **safe.tail_lines(p, log_lines)} if p
                               else {"available": False, "note": "no worker log file for this task"})
     return data

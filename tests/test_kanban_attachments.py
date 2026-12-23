@@ -410,3 +410,92 @@ def test_no_response_carries_a_host_path(kb):
                    kb.ok("adm", "kanban_list")):
         text = json.dumps(result)
         assert stored not in text and str(kb.root) not in text
+
+
+# ---- review correction: descriptor containment and one resolved board ------------------------
+@pytest.mark.parametrize("which", ["task", "attachments", "kanban"])
+def test_symlink_in_any_directory_component_fails_closed(kb, which):
+    kb.task("t_own000001")
+    item = kb.file("t_own000001", "notes.md", b"real notes")
+    if which == "task":
+        alt = kb.home / "alt_task"
+        os.rename(kb.root / "t_own000001", alt)
+        os.symlink(alt, kb.root / "t_own000001")
+    elif which == "attachments":
+        alt = kb.home / "alt_attachments"
+        os.rename(kb.root, alt)
+        os.symlink(alt, kb.root)
+    else:
+        alt = kb.home / "alt_kanban"
+        os.rename(kb.home / "kanban", alt)
+        os.symlink(alt, kb.home / "kanban")
+    r = kb.ok("adm", "kanban_attachment_read", task_id="t_own000001", attachment_id=item)
+    assert r["readable"] is False and r["reason"] == "unsafe_path" and "text" not in r
+    assert "real notes" not in json.dumps(r)
+
+
+def test_directory_substituted_between_check_and_open_fails_closed(kb, monkeypatch):
+    kb.task("t_own000001")
+    item = kb.file("t_own000001", "notes.md", b"validated")
+    root = kb.root / "t_own000001"
+    outside = kb.home / "outside_dir"
+    outside.mkdir()
+    (outside / "notes.md").write_bytes(b"OUTSIDE SECRET CONTENT")
+    real_open = os.open
+    swapped = []
+
+    def swap_then_open(path, flags, *a, **kw):
+        # the moment after the task directory was verified and before the leaf is opened
+        if path == "notes.md" and kw.get("dir_fd") is not None and not swapped:
+            swapped.append(True)
+            os.rename(root, kb.home / "moved_task")
+            os.symlink(outside, root)
+        return real_open(path, flags, *a, **kw)
+
+    monkeypatch.setattr(os, "open", swap_then_open)
+    r = kb.ok("adm", "kanban_attachment_read", task_id="t_own000001", attachment_id=item)
+    assert swapped
+    assert r["readable"] is False and r["reason"] == "unsafe_path" and "text" not in r
+    assert "OUTSIDE SECRET" not in json.dumps(r)
+
+
+def test_show_uses_one_resolved_board_for_check_cli_and_log(kb, monkeypatch):
+    from hermcp.adapters import kanban_attachments as KA
+    from hermcp.tools import kanban
+    other = kb.board("other")
+    other.task("t_d0b00001", assignee="researcher")
+    other.file("t_d0b00001", "o.md", b"other board")
+    kb.task("t_d0b00001", assignee="developer")
+    kb.file("t_d0b00001", "d.md", b"default board")
+    seen = []
+    real_cli = kanban.cli_json
+
+    def spy(argv, *a, **k):
+        seen.append(list(argv))
+        return real_cli(argv, *a, **k)
+
+    monkeypatch.setattr(kanban, "cli_json", spy)
+    kb.state["current"] = "other"
+    assert kb.deny("dev", "kanban_show", task_id="t_d0b00001", log_lines=0) == "forbidden"
+    kb.state["current"] = "default"
+    shown = kb.ok("dev", "kanban_show", task_id="t_d0b00001", log_lines=0)
+    assert shown["attachments"]["items"][0]["name"] == "d.md"
+    show_calls = [a for a in seen if "show" in a]
+    assert show_calls and all(a[a.index("--board") + 1] == "default" for a in show_calls)
+
+    # the worker log follows the same resolved board
+    log_dir = kb.home / "kanban" / "boards" / "other" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "t_d0b00001.log").write_text("worker line\n")
+    kb.state["current"] = "other"
+    adm = kb.ok("adm", "kanban_show", task_id="t_d0b00001", log_lines=5)
+    assert adm["worker_log"]["path"].endswith(os.path.join("boards", "other", "logs", "t_d0b00001.log"))
+    assert adm["attachments"]["items"][0]["name"] == "o.md"
+
+    # no single current board: a profile-bound key fails closed; an admin key keeps the metadata-unavailable reply
+    monkeypatch.setattr(KA, "cli_json", lambda *a, **k: [{"slug": "default", "is_current": True},
+                                                         {"slug": "other", "is_current": True}])
+    assert kb.deny("dev", "kanban_show", task_id="t_d0b00001", log_lines=0) == "board_unresolved"
+    unresolved = kb.ok("adm", "kanban_show", task_id="t_d0b00001", log_lines=0)
+    assert "attachments" not in unresolved and unresolved["attachments_unavailable"] == "board_unresolved"
+

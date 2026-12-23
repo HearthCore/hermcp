@@ -200,20 +200,12 @@ def read_attachment(board: str, task_id: str, attachment_id: int, offset: int = 
     if not readable:
         return metadata_only(reason or "unsupported_type:unknown")
 
-    # (e) containment and file checks, still without reading a byte
-    target, why = _contained(board, task_id, row["stored_path"])
-    if target is None:
-        return metadata_only(why or "unsafe_path")
-    st, why = _stat_regular(target)
-    if st is None:
-        return metadata_only(why or "missing_file")
-    if db_size > TEXT_MAX_BYTES or st.st_size > TEXT_MAX_BYTES:
-        return metadata_only("too_large", max(db_size, st.st_size))
-
-    # (f) only now read, at most cap+1 bytes
-    raw, why = _read_regular(target, st)
+    # (e) containment and file checks by descriptor, then (f) the bounded read of that same verified file
+    if db_size > TEXT_MAX_BYTES:
+        return metadata_only("too_large", db_size)
+    raw, size, why = _read_verified(board, task_id, row["stored_path"])
     if raw is None:
-        return metadata_only(why or "unsafe_path", st.st_size)
+        return metadata_only(why or "unsafe_path", size)
     text, why = _decoded(raw)
     if text is None:
         return metadata_only(why or "binary_content", len(raw))
@@ -295,54 +287,88 @@ def classify(name: str, content_type: str | None = None) -> tuple[bool, str | No
 
 
 # -- filesystem ----------------------------------------------------------------------------------
-def _contained(board: str, task_id: str, stored_path: Any) -> tuple[str | None, str | None]:
-    """(stored path, None) when it resolves into `<root>/<task_id>`, else (None, reason)."""
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | (getattr(os, "O_NOFOLLOW", 0) or 0)
+_FILE_FLAGS = os.O_RDONLY | (getattr(os, "O_NOFOLLOW", 0) or 0) | (getattr(os, "O_NONBLOCK", 0) or 0)
+
+
+def _leaf_of(board: str, task_id: str, stored_path: Any) -> tuple[str | None, str | None]:
+    """The file name when the stored path lexically names `<root>/<task_id>/<leaf>`, else (None, reason).
+
+    Only the leaf is used afterwards; the stored path itself is never opened."""
     path = str(stored_path or "")
     if not path or not os.path.isabs(path):
         return None, "unsafe_path"
     root = _task_root(board, task_id)
-    if root is None:
+    if root is None or os.path.normpath(os.path.dirname(path)) != os.path.normpath(str(root)):
         return None, "unsafe_path"
-    try:
-        want = os.path.realpath(root)
-        real = os.path.realpath(path)
-    except (OSError, ValueError):
+    leaf = os.path.basename(path)
+    if leaf in ("", ".", "..") or "/" in leaf:
         return None, "unsafe_path"
-    if os.path.dirname(real) != want:
-        return None, "unsafe_path"                       # traversal, symlink out, or another task's file
-    return path, None
+    return leaf, None
 
 
-def _stat_regular(path: str) -> tuple[os.stat_result | None, str | None]:
-    """lstat of `path`: nothing but a regular, singly-linked, non-symlink file passes."""
+def _open_task_dir(board: str, task_id: str) -> tuple[int | None, str | None]:
+    """Descriptor of `<attachments root>/<task_id>`; every component is opened with O_NOFOLLOW."""
+    if _task_root(board, task_id) is None:
+        return None, "unsafe_path"
+    parts = attachments_root(board).relative_to(hermes_home()).parts + (task_id,)
     try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return None, "missing_file"
+        fd = os.open(str(hermes_home()), os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         return None, "unsafe_path"
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return None, "unsafe_path"
-    if st.st_nlink > 1:
-        return None, "unsafe_file"
-    return st, None
-
-
-def _read_regular(path: str, st: os.stat_result) -> tuple[bytes | None, str | None]:
-    """Read at most TEXT_MAX_BYTES+1 from the same inode `_stat_regular` saw, never through a symlink."""
-    flags = os.O_RDONLY | (getattr(os, "O_NOFOLLOW", 0) or 0)
-    try:
-        fd = os.open(path, flags)
-    except FileNotFoundError:
-        return None, "missing_file"
-    except OSError:
-        return None, "unsafe_path"
-    try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_dev != st.st_dev or fst.st_ino != st.st_ino:
+    for part in parts:
+        try:
+            nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            os.close(fd)
+            return None, "missing_file"
+        except OSError:                     # ELOOP / ENOTDIR: a symlink or a non-directory in the chain
+            os.close(fd)
             return None, "unsafe_path"
+        os.close(fd)
+        fd = nxt
+    return fd, None
+
+
+def _same_dir_now(board: str, task_id: str, held: int) -> bool:
+    """True while the task path still names the directory the held descriptor refers to."""
+    fresh, _ = _open_task_dir(board, task_id)
+    if fresh is None:
+        return False
+    try:
+        a, b = os.fstat(held), os.fstat(fresh)
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    finally:
+        os.close(fresh)
+
+
+def _read_verified(board: str, task_id: str, stored_path: Any) -> tuple[bytes | None, int | None, str | None]:
+    """(bytes, size, None) for a regular single-link file in the task directory, else (None, size or None, reason).
+
+    Reads at most TEXT_MAX_BYTES+1 bytes from the verified descriptor and never follows a symlink."""
+    leaf, why = _leaf_of(board, task_id, stored_path)
+    if leaf is None:
+        return None, None, why
+    dfd, why = _open_task_dir(board, task_id)
+    if dfd is None:
+        return None, None, why
+    fd = None
+    try:
+        try:
+            fd = os.open(leaf, _FILE_FLAGS, dir_fd=dfd)
+        except FileNotFoundError:
+            return None, None, "missing_file"
+        except OSError:                     # ELOOP on a symlink leaf, ENXIO and similar
+            return None, None, "unsafe_path"
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, None, "unsafe_path"
         if fst.st_nlink > 1:
-            return None, "unsafe_file"
+            return None, fst.st_size, "unsafe_file"
+        if fst.st_size > TEXT_MAX_BYTES:
+            return None, fst.st_size, "too_large"
+        if not _same_dir_now(board, task_id, dfd):
+            return None, None, "unsafe_path"   # the task directory was substituted: fail closed
         chunks, got = [], 0
         while got <= TEXT_MAX_BYTES:
             chunk = os.read(fd, min(65536, TEXT_MAX_BYTES + 1 - got))
@@ -351,13 +377,16 @@ def _read_regular(path: str, st: os.stat_result) -> tuple[bytes | None, str | No
             chunks.append(chunk)
             got += len(chunk)
         raw = b"".join(chunks)
+        if len(raw) > TEXT_MAX_BYTES:
+            return None, len(raw), "too_large"
+        return raw, len(raw), None
     except OSError:
-        return None, "unsafe_path"
+        return None, None, "unsafe_path"
     finally:
-        os.close(fd)
-    if len(raw) > TEXT_MAX_BYTES:
-        return None, "too_large"
-    return raw, None
+        if fd is not None:
+            os.close(fd)
+        os.close(dfd)
+
 
 
 def _decoded(raw: bytes) -> tuple[str | None, str | None]:
