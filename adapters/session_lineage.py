@@ -89,8 +89,11 @@ def _markers(raw) -> tuple[dict, bool]:
     out = {}
     for key in MARKERS:
         value = config.get(key)
-        if isinstance(value, str) and value.strip():
-            out[key] = value.strip()
+        if key not in config:
+            continue
+        if not isinstance(value, str) or not value or value != value.strip():
+            return {}, False
+        out[key] = value
     return out, True
 
 
@@ -117,7 +120,9 @@ def read_row(con: sqlite3.Connection, session_id: str) -> Optional[SessionRow]:
 
 def is_delegate_child(child: SessionRow, parent_id: str) -> bool:
     """Marked delegate of ``parent_id``: direct child whose ``_delegate_from`` names that same parent."""
-    return child.config_ok and child.parent_session_id == parent_id and child.markers.get("_delegate_from") == parent_id
+    return (child.config_ok and child.source != "tool" and child.parent_session_id == parent_id
+            and child.markers.get("_delegate_from") == parent_id
+            and not any(child.markers.get(key) == parent_id for key in ("_branched_from", "_reset_from")))
 
 
 def is_compression_child(child: SessionRow, parent: Optional[SessionRow]) -> bool:
@@ -143,8 +148,9 @@ def _children(con: sqlite3.Connection, parent_id: str) -> tuple[list[SessionRow]
     out = []
     for row in rows[:MAX_CHILDREN]:
         child = read_row(con, row["id"])
-        if child is not None:
-            out.append(child)
+        if child is None:
+            raise sqlite3.DatabaseError("child disappeared during lineage read")
+        out.append(child)
     return out, truncated
 
 
@@ -157,8 +163,9 @@ def resolve(db_path: "str | Path", member_session_id: str) -> Lineage:
     if con is None:
         return Lineage(UNREADABLE, member, detail="state.db not readable")
     try:
+        con.execute("BEGIN")  # one consistent, read-only snapshot for every segment/child read
         return _resolve(con, member)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
         return Lineage(UNREADABLE, member, detail=f"read failed: {type(exc).__name__}")
     finally:
         con.close()
@@ -177,26 +184,30 @@ def _resolve(con: sqlite3.Connection, member: str) -> Lineage:
     for _ in range(MAX_HOPS):
         kids, truncated = _children(con, current.session_id)
         if truncated:
-            return Lineage(TRUNCATED, member, tuple(segments), detail="too many children to walk")
+            return Lineage(TRUNCATED, member, detail="too many children to walk")
+        if any(not k.config_ok for k in kids):
+            return Lineage(UNREADABLE, member, detail="child model_config unreadable")
         continuations = [k for k in kids if is_compression_child(k, current)]
         if not continuations:
             break
         if len(continuations) > 1:
-            return Lineage(AMBIGUOUS, member, tuple(segments), detail="two compression continuations")
+            return Lineage(AMBIGUOUS, member, detail="two compression continuations")
         nxt = continuations[0]
         if nxt.session_id in seen:
-            return Lineage(AMBIGUOUS, member, tuple(segments), detail="cycle in compression chain")
+            return Lineage(AMBIGUOUS, member, detail="cycle in compression chain")
         seen.add(nxt.session_id)
         segments.append(nxt.session_id)
         current = nxt
     else:
-        return Lineage(TRUNCATED, member, tuple(segments), detail="compression chain longer than MAX_HOPS")
+        return Lineage(TRUNCATED, member, detail="compression chain longer than MAX_HOPS")
 
     # 2. Marked delegate children of every segment, segment by segment, in row order.
     delegates: list[str] = []
     for segment in segments:
         kids, truncated = _children(con, segment)
         if truncated:
-            return Lineage(TRUNCATED, member, tuple(segments), detail="too many children to walk")
+            return Lineage(TRUNCATED, member, detail="too many children to walk")
+        if any(not k.config_ok for k in kids):
+            return Lineage(UNREADABLE, member, detail="child model_config unreadable")
         delegates.extend(k.session_id for k in kids if is_delegate_child(k, segment))
     return Lineage(OK, member, tuple(segments), tuple(delegates))
