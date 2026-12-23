@@ -203,11 +203,9 @@ def event_stream(settings: Settings, path: str, *, profile: str = "default",
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
-        try:
-            exc.read()
-        except Exception:  # noqa: BLE001 - the body is not used
-            pass
-        finally:
+        # the body is never used: close the error response directly instead of draining it (a drain can block
+        # on a slow or large error body and would spend budget this call does not have)
+        with suppress(Exception):
             exc.close()
         return exc.code, None
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):

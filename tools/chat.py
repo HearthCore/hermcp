@@ -16,6 +16,14 @@ from .sessions import sessions_list, sessions_messages
 
 RUN = {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,120}$", "description": "Run id"}
 DONE = {"completed", "failed", "stopped", "cancelled", "canceled", "error", "interrupted"}
+# Only `completed` is a successful end. Cancelled/stopped/error/interrupted/failed all end the run as a failure.
+FINISHED_STATUSES = {"completed"}
+TERMINAL_STATUSES = {"failed", "interrupted"}
+
+
+def _terminal_state(status: str) -> str:
+    """Map a terminal run status to the `start.state` it deserves. One rule for every path."""
+    return "finished" if str(status).lower() in FINISHED_STATUSES else "failed"
 
 
 START_TIMEOUT = 10.0       # POST /v1/runs normally answers at once; one retry with the same Idempotency-Key is safe
@@ -512,6 +520,10 @@ def _approval_view(ctx, out: dict, st: dict) -> None:
 STARTED_EVENTS = ("tool.started", "message.interim", "reasoning.available", "subagent.start")
 PERMISSION_EVENTS = ("approval.request", "clarify.request")
 TERMINAL_FRAMES = ("run.completed", "run.failed", "run.interrupted", "run.cancelled")
+# The top-level `status` a decisive frame leaves behind when the gateway's status read says nothing usable.
+_FRAME_STATUS = {"run.completed": "completed", "run.failed": "failed", "run.interrupted": "interrupted",
+                 "run.cancelled": "cancelled", "approval.request": "waiting_for_approval",
+                 "clarify.request": "waiting_for_approval"}
 NEXT_QUEUED = ("Queued behind the run ahead in this session; there is nothing to confirm yet and nothing to resend. "
                "check chat_run_status later or the inbox (runs ahead: chat_session_queue).")
 NEXT_STARTED = ("Started: the agent is working. no need to check the start again; read the result with "
@@ -662,9 +674,11 @@ def _observe(ctx, out: dict, wait: int, started: float, window: float = 0.0, str
     window = 0.0 if queued_ahead else max(0.0, window)
     deadline = min(started + TOOL_BUDGET - STATUS_TIMEOUT, time.monotonic() + wait)
     while True:
-        remaining = started + TOOL_BUDGET - time.monotonic()
+        remaining = started + TOOL_BUDGET - STATUS_TIMEOUT - time.monotonic()
+        if remaining <= 0:
+            break                          # no budget left: never open a request nobody can wait for
         code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile,
-                                       timeout=max(1.0, min(STATUS_TIMEOUT, remaining)))
+                                       timeout=min(STATUS_TIMEOUT, remaining))
         if code == 200 and isinstance(st, dict):
             status = str(st.get("status") or out["status"])
             out["status"] = status
@@ -674,8 +688,7 @@ def _observe(ctx, out: dict, wait: int, started: float, window: float = 0.0, str
                 for k in ("output", "error", "runtime"):
                     if st.get(k) is not None:
                         out[k] = st[k]
-                out["start"] = _start_result(("failed" if status in ("failed", "interrupted") else "finished"),
-                                             window, status=_status_summary(st),
+                out["start"] = _start_result(_terminal_state(status), window, status=_status_summary(st),
                                              error=_bounded_error(st.get("error")) or None)
                 return
             if status == "waiting_for_approval":
@@ -711,7 +724,7 @@ def _observe_stream(ctx, out: dict, started: float, window: float, hard_end: flo
     """
     run_id, t0 = out["run_id"], time.monotonic()
     budget_end = hard_end if hard_end is not None else started + TOOL_BUDGET - STATUS_TIMEOUT
-    end = min(t0 + window, budget_end)
+    end = min(t0 + window, budget_end)             # one observation deadline: the window AND the overall ceiling
     if end - t0 <= 0:
         # nothing left: do not open a connection, do not block on a status read
         out["start"] = _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},
@@ -720,11 +733,11 @@ def _observe_stream(ctx, out: dict, started: float, window: float, hard_end: flo
         return
 
     def _left(cap: float = STATUS_TIMEOUT) -> float:
-        """Seconds this call may still spend on one blocking request."""
-        return max(0.0, min(cap, budget_end - time.monotonic()))
+        """Seconds this request may still spend: bounded by the observation deadline and one request."""
+        return max(0.0, min(cap, end - time.monotonic()))
 
     status, stream = hapi.event_stream(ctx.settings, f"/v1/runs/{run_id}/events", profile=ctx.profile,
-                                       timeout=max(0.5, min(STATUS_TIMEOUT, _left() or 0.5)))
+                                       timeout=min(STATUS_TIMEOUT, _left()) or end - t0)
     if stream is None:
         code = "unavailable" if status is None else f"HTTP {status}"
         out["start"] = _start_result("not_confirmed", round(end - t0, 1), stream=f"unavailable ({code})",
@@ -743,25 +756,31 @@ def _observe_stream(ctx, out: dict, started: float, window: float, hard_end: flo
         leave a stale queued/running `status` beside a terminal state either. `run.completed` is the only
         frame that ends a run *successfully*; failed/cancelled/stopped/interrupted end it as a failure.
         """
-        code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile,
-                                       timeout=max(0.5, min(STATUS_TIMEOUT, _left() or 0.5)))
+        code, st = (None, None)
+        left = _left()
+        if left > 0:                                     # never open a request nobody can wait for
+            code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile,
+                                           timeout=min(STATUS_TIMEOUT, left))
         summary = _status_summary(st) if code == 200 and isinstance(st, dict) else {}
         status = str(summary.get("status") or "")
         if status.lower() in DONE:                       # the status names the exact terminal cause; it wins
-            state = "finished" if status == "completed" else "failed"
-        elif name and name != "run.completed":
-            status = ""                                  # a terminal frame outranks a stale non-terminal status
+            state = _terminal_state(status)
+        elif name:
+            # a terminal (or permission) frame outranks a stale queued/running status, whatever the frame was
+            status = ""
         if state in ("finished", "failed") and st:
             error = error or (_bounded_error((st or {}).get("error")) or None)
             for k in ("output", "runtime"):
                 if st.get(k) is not None:
                     out[k] = st[k]
-        elif state == "waiting_for_approval" and status == "waiting_for_approval":
-            _approval_view(ctx, out, st)
+        elif state == "waiting_for_approval":
+            if status == "waiting_for_approval" and isinstance(st, dict):
+                _approval_view(ctx, out, st)
         if status:
             out["status"] = status
         elif name:
-            out["status"] = name.split(".", 1)[1] if "." in name else name   # keep status and state consistent
+            # keep the top-level status and the state consistent: never `request`/`completed` beside `failed`
+            out["status"] = _FRAME_STATUS.get(name, "failed" if state == "failed" else state)
         # the terminal frame carries the same served runtime as the status (`_finish(..., runtime=...)`
         # publishes both); an older/pending status must not hide what the frame already proved
         for key in ("served_model", "served_provider", "served_model_known"):
@@ -830,17 +849,18 @@ def _observe_stream(ctx, out: dict, started: float, window: float, hard_end: flo
                                      detail=None if saw_activity else
                                      "the tool budget was spent before a closing status could be read")
         return
-    code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile,
-                                   timeout=max(0.5, min(STATUS_TIMEOUT, _left())))
+    left = _left()
+    code, st = (None, None) if left <= 0 else hapi.request_status(
+        ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=left)
     summary = _status_summary(st) if code == 200 and isinstance(st, dict) else {}
     status = str(summary.get("status") or out.get("status") or "")
     if status.lower() in DONE:
         out["status"] = status
-        out["start"] = _start_result("finished" if status == "completed" else "failed", window,
+        out["start"] = _start_result(_terminal_state(status), window,
                                      evidence=evidence, status=summary, stream="events",
                                      error=_bounded_error((st or {}).get("error")) or None)
         return
-    if status == "waiting_for_approval":
+    if status == "waiting_for_approval" and isinstance(st, dict):
         out["status"] = status
         _approval_view(ctx, out, st)
         out["start"] = _start_result("waiting_for_approval", window, evidence=evidence, status=summary,

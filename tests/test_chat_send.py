@@ -40,6 +40,8 @@ class GW(BaseHTTPRequestHandler):
     events_code = 200        # 200 = the real stream; anything else = that HTTP status instead
     events_ctype = "text/event-stream"
     event_reads = 0          # how often a stream was opened (detach is visible here, not in the run)
+    header_delay = 0.0       # seconds before an SSE response sends its headers
+    status_delay = 0.0       # seconds every GET /v1/runs/{id} status read takes
 
     def _profile(self):
         return "researcher" if self.path.startswith("/p/researcher") else "default"
@@ -88,6 +90,8 @@ class GW(BaseHTTPRequestHandler):
             return self._stream()
         rid = self.path.rsplit("/", 1)[-1]
         st = GW.status_override.get(rid) or GW.runs.get(rid)
+        if GW.status_delay:
+            time.sleep(GW.status_delay)
         return self._send(200, st) if st else self._send(404, {"error": "unknown"})
 
     def _stream(self):
@@ -99,6 +103,8 @@ class GW(BaseHTTPRequestHandler):
         if GW.events_code != 200:
             return self._send(GW.events_code, {"error": {"message": "nope"}})
         try:
+            if GW.header_delay:
+                time.sleep(GW.header_delay)                 # the stream answers its headers late
             self.send_response(200)
             self.send_header("Content-Type", GW.events_ctype)
             self.send_header("Cache-Control", "no-cache")
@@ -130,6 +136,7 @@ def gw():
     GW.runs, GW.idem, GW.posts, GW.status_override, GW.events = {}, {}, [], {}, {}
     GW.post_delay, GW.hang_first, GW.post_code, GW.n_post = 0.0, 0, None, 0
     GW.events_code, GW.events_ctype, GW.event_reads = 200, "text/event-stream", 0
+    GW.header_delay, GW.status_delay = 0.0, 0.0
     GW.sentinel = True
     srv = ThreadingHTTPServer(("127.0.0.1", 0), GW)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -722,6 +729,65 @@ def test_a_terminal_frame_beats_a_stale_running_status(rig, monkeypatch):
     assert r["status"] == "failed"            # consistent with the terminal evidence, not the stale `queued`
 
 
+def test_a_cancelled_status_alone_is_failed_not_finished(rig, monkeypatch):
+    """Status-only path (no frame): cancelled/stopped/error are failures, never `finished`."""
+    for st_name in ("cancelled", "canceled", "stopped", "error"):
+        GW.runs.clear()
+        GW.status_override = {}
+        ok, r = rig.call(rig.tok(), "chat_send", message="x")
+        GW.status_override[r["run_id"]] = {**GW.runs[r["run_id"]], "status": st_name}
+        ok2, q = rig.call(rig.tok(), "chat_run_status", run_id=r["run_id"])
+        assert ok2 and q["status"] == st_name
+    # and the start-state mapping itself, over the MCP route, for a terminal status seen by the observer
+    GW.runs.clear()
+    GW.status_override = {"run_1": {"object": "hermes.run", "run_id": "run_1", "status": "cancelled",
+                                    "session_id": "run_1"}}
+    GW.sentinel = False
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    assert r["start"]["state"] == "failed" and r["status"] == "cancelled"
+
+
+def test_a_completed_frame_with_a_stale_queued_status_is_finished(rig, monkeypatch):
+    """A `run.completed` frame outranks a status read that still says queued."""
+    monkeypatch.setattr(chat, "FIRST_ACTIVITY_GRACE", 0.3)
+    script(frame(0, "run.completed", output="done"))
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")   # GW.runs[...] stays "queued"
+    assert r["start"]["state"] == "finished"
+    assert r["status"] == "completed"                       # never `queued` beside `finished`
+
+
+def test_an_approval_frame_with_a_stale_queued_status_is_waiting(rig, monkeypatch):
+    script(frame(0, "approval.request", request_id="rq-9", choices=["once"]), delay=0.1)
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")   # GW.runs[...] stays "queued"
+    assert r["start"]["state"] == "waiting_for_approval"
+    assert r["status"] == "waiting_for_approval"            # never `queued`, never `request`
+
+
+def test_slow_headers_do_not_start_a_second_window(rig, monkeypatch):
+    """Delayed SSE headers and a delayed status read stay inside the one observation deadline."""
+    monkeypatch.setattr(chat, "START_OBSERVE", 1.2)
+    monkeypatch.setattr(chat, "STATUS_TIMEOUT", 2.0)
+    GW.sentinel = False
+    GW.header_delay = 0.6                                  # the stream answers its headers late
+    t0 = time.monotonic()
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    took = time.monotonic() - t0
+    assert ok and r["run_id"] == "run_1"
+    assert took < 2.6, took                                # 1.2 s window + at most one bounded extra request
+
+
+def test_a_slow_status_read_is_capped_by_the_observation_deadline(rig, monkeypatch):
+    monkeypatch.setattr(chat, "START_OBSERVE", 0.6)
+    monkeypatch.setattr(chat, "STATUS_TIMEOUT", 2.5)
+    GW.sentinel = False
+    GW.status_delay = 1.5                                  # every status read is slow
+    t0 = time.monotonic()
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    took = time.monotonic() - t0
+    assert ok and r["start"]["state"] == "not_confirmed"
+    assert took < 3.0, took                                # no floor pushes a request past the deadline
+
+
 def test_terminal_evidence_before_the_observation_starts(rig, monkeypatch):
     """The run's terminal event is already in the replay when the observation subscribes."""
     monkeypatch.setattr(chat, "FIRST_ACTIVITY_GRACE", 0.3)
@@ -847,17 +913,51 @@ def test_another_runs_frames_never_confirm(rig, monkeypatch):
     assert r["start"]["state"] == "not_confirmed"
 
 
-def test_the_observation_never_outlives_the_tool_budget(rig, monkeypatch):
-    """Queue/admission time already spent is not added on top of the observation window."""
-    monkeypatch.setattr(chat, "START_OBSERVE", 5.0)
-    monkeypatch.setattr(chat, "TOOL_BUDGET", 1.2)      # almost all of it is gone before the stream opens
-    monkeypatch.setattr(chat, "STATUS_TIMEOUT", 0.4)
-    GW.sentinel = False                                # the stream stays open and never answers
+def test_a_closing_status_read_uses_the_remaining_time_not_a_floor(rig, monkeypatch):
+    """After the stream ends early, the closing status read gets the time that is left — never a 1 s floor.
+
+    The deadline is `min(window, budget)`. A floor on the closing read would let the call run past that
+    deadline; the timeout handed to the read must be the positive remaining time. The stubbed read blocks for
+    exactly the timeout it was given, so an overrun shows up in `took`.
+    """
+    monkeypatch.setattr(chat, "START_OBSERVE", 1.2)
+    monkeypatch.setattr(chat, "STATUS_TIMEOUT", 0.3)    # the stream itself ends well before the window
+    GW.sentinel = True                                  # the gateway closes the stream: observation ends early
+    seen = []
+    real = chat.hapi.request_status
+
+    def spy(settings, method, path, **kw):
+        if method == "GET" and not path.endswith("/events"):
+            seen.append((path, kw.get("timeout")))
+            if path.endswith("/stream"):
+                time.sleep(kw.get("timeout") or 0)      # a slow gateway eats exactly its timeout
+                return 504, None
+        return real(settings, method, path, **kw)
+
+    monkeypatch.setattr(chat.hapi, "request_status", spy)
     t0 = time.monotonic()
     ok, r = rig.call(rig.tok(), "chat_send", message="x")
     took = time.monotonic() - t0
     assert ok and r["run_id"] == "run_1"
-    assert took < 1.2 + 1.0                            # the hard end holds: no window + status timeout stacked
+    closing = seen[-1][1]
+    assert 0 < closing < 1.0, seen                      # the remaining time, not a 1 s floor
+    assert took < 1.2 + 0.2, took                       # 1.2 s window + the read's own 0.3 s at most
+    assert r["start"]["state"] in ("not_confirmed", "started")
+
+
+def test_the_observation_never_outlives_the_tool_budget(rig, monkeypatch):
+    """Queue/admission time already spent is not added on top of the observation window."""
+    monkeypatch.setattr(chat, "START_OBSERVE", 1.5)
+    monkeypatch.setattr(chat, "TOOL_BUDGET", 1.0)      # almost all of it is gone before the stream opens
+    monkeypatch.setattr(chat, "STATUS_TIMEOUT", 0.15)
+    GW.sentinel = False                                # the stream stays open and never answers
+    # the stream opens at ~0.15 s (the first status read) and is cut at budget_end = 0.85 s, so the closing
+    # status read has ~0 s left. A 1 s timeout floor there would push the call to ~1.85 s; the deadline must win.
+    t0 = time.monotonic()
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    took = time.monotonic() - t0
+    assert ok and r["run_id"] == "run_1"
+    assert took < 1.3, took
     assert r["start"]["state"] == "not_confirmed"
 
 
