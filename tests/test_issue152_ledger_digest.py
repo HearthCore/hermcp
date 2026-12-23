@@ -34,8 +34,174 @@ OTHER = "p2"
 DIGEST = "ledger"
 
 #: the compact default shape — anything else in the default answer is a finding
-KEYS = {"verdict", "profiles", "running", "attention", "next"}
+KEYS = {"verdict", "profiles", "running", "agents_running", "attention", "next"}
 ATTENTION_KINDS = {"approvals", "failed_runs_24h", "failed_cron", "waiting_for_approval"}
+
+
+@pytest.fixture()
+def short_home(monkeypatch):
+    """Socket paths are limited to ~108 bytes: the control socket lives in a short temp dir (as in test_agents_live)."""
+    import shutil
+    import tempfile
+    from pathlib import Path
+    h = Path(tempfile.mkdtemp(prefix="hl"))
+    for name in (PROFILE, OTHER):
+        (h / "profiles" / name).mkdir(parents=True, exist_ok=True)
+        (h / "profiles" / name / "config.yaml").write_text(f"model:\n  default: {name}-model\n")
+    (h / "config.yaml").write_text("model:\n  default: m\n")
+    monkeypatch.setenv("HERMES_HOME", str(h))
+    monkeypatch.setenv("HERMCP_HERMES_BIN", str(__import__("pathlib").Path(__file__).with_name("fake_hermes.py")))
+    yield h
+    shutil.rmtree(h, ignore_errors=True)
+
+
+def _native_answer(profile_api: str = PROFILE) -> dict:
+    """What the gateway's `active-work` answers: a native chat of each profile, an API run, a cron job."""
+    return {"active_agents": 4, "pid": 4242, "active_work": [
+        {"kind": "chat", "session": f"agent:{PROFILE}:telegram:dm:111", "pid": 4242, "elapsed_s": 9.0,
+         "idle_s": 0.5, "current_tool": "terminal", "model": "m"},
+        {"kind": "chat", "session": f"agent:{OTHER}:telegram:dm:222", "pid": 4242, "elapsed_s": 3.0,
+         "idle_s": 0.1, "current_tool": None, "model": "m"},
+        {"kind": "chat", "session": f"agent:{profile_api}:api_server:dm:run_api1", "pid": 4242, "elapsed_s": 20.0,
+         "idle_s": 1.0, "current_tool": "read", "model": "m"},
+        {"kind": "cron", "job_id": "job-nightly", "elapsed_s": 5.0, "pid": 4243, "external": False,
+         "wedged": False, "restart_safe": True},
+    ]}
+
+
+def _gateway(short_home, answer=None):
+    from test_agents_live import FakeGateway
+    return FakeGateway(short_home, answer=answer if answer is not None else _native_answer())
+
+
+def _run_ledger(home, toolsets, profiles=(PROFILE,), approvals=False, deny=(), **args):
+    reg = load_all()
+    sc = Scopes(access="read", toolsets=list(toolsets), profiles=list(profiles), approvals=approvals,
+                deny_tools=list(deny))
+    out = reg.invoke(DIGEST, args, Principal("k1", "digest-key", sc), _settings(home), None)
+    assert out["ok"], out
+    return out["result"]
+
+
+# --------------------------------------------------------------------------- agents_running (#152 review)
+def test_agents_running_counts_native_work_without_the_inbox_toolset(short_home):
+    """No inbox: no run count, but the native chats and the API run still count — no false zero (#152 review)."""
+    g = _gateway(short_home)
+    try:
+        out = _run_ledger(short_home, ["status"], profiles=("*",))
+    finally:
+        g.close()
+    assert "running" not in out
+    assert out["agents_running"] == 3              # two native chats (both profiles) + the API run
+    assert "agents_note" not in out
+
+
+def test_agents_running_with_inbox_counts_an_api_run_once(short_home):
+    """The own API run is in `running` and in the gateway list: it is counted once, in `running`."""
+    box = get_inbox(_settings(short_home))
+    box.add_watch(run_id="run_api1", profile=PROFILE, session_id=None, key_id="k1", key_name="digest-key")
+    g = _gateway(short_home)
+    try:
+        out = _run_ledger(short_home, ["status", "inbox"], profiles=("*",))
+    finally:
+        g.close()
+    assert out["running"] == 1
+    assert out["agents_running"] == 2              # the chat of PROFILE and the chat of OTHER, not the run again
+    assert "agents_live" in out["next"]            # a visible agent is named, and the tool is callable
+
+
+def test_cron_rows_count_only_with_the_cron_toolset(short_home):
+    g = _gateway(short_home)
+    try:
+        without = _run_ledger(short_home, ["status"], profiles=("*",))
+        with_cron = _run_ledger(short_home, ["status", "cron"], profiles=("*",))
+    finally:
+        g.close()
+    assert without["agents_running"] == 3
+    assert with_cron["agents_running"] == 4        # the cron job is one more agent, only for this key
+
+
+def test_a_profile_bound_key_counts_only_its_own_agents(short_home):
+    g = _gateway(short_home)
+    try:
+        out = _run_ledger(short_home, ["status"], profiles=(OTHER,))
+    finally:
+        g.close()
+    assert out["agents_running"] == 1              # OTHER's native chat only, never PROFILE's work
+
+
+def test_without_the_gateway_socket_the_agent_count_is_unknown_not_zero(short_home):
+    out = _run_ledger(short_home, ["status"])
+    assert out["agents_running"] is None and out["agents_note"]
+    assert "control socket" in out["agents_note"]
+
+
+def test_agents_running_is_absent_from_the_key_when_nothing_runs(short_home):
+    g = _gateway(short_home, answer={"active_agents": 0, "pid": 4242, "active_work": []})
+    try:
+        out = _run_ledger(short_home, ["status"])
+    finally:
+        g.close()
+    assert out["agents_running"] == 0             # a real zero: the gateway answered and listed nothing
+    assert "agents_live" not in out["next"]
+
+
+# --------------------------------------------------------------------------- next filter with deny_tools (#152 review)
+@pytest.mark.parametrize("deny", [
+    ("runs_active",), ("inbox_list",), ("status_gateway",), ("approvals_pending",), ("cron_list",),
+    ("agents_live",), ("runs_active", "inbox_list", "approvals_pending", "cron_list", "agents_live"),
+])
+def test_next_never_names_a_denied_tool(short_home, deny):
+    _seed(short_home)
+    _cron_jobs(short_home, PROFILE, failed=1)
+    g = _gateway(short_home)
+    try:
+        out = _run_ledger(short_home, ["status", "inbox", "cron"], approvals=True, deny=deny)
+    finally:
+        g.close()
+    hinted = _hinted_tools(" ".join(map(str, out["next"])))
+    assert not (hinted & set(deny)), (deny, out["next"])
+    reg = load_all()
+    sc = Scopes(access="read", toolsets=["status", "inbox", "cron"], profiles=[PROFILE], approvals=True,
+                deny_tools=list(deny))
+    assert hinted <= _tools_of(reg, sc), out["next"]
+
+
+def test_next_hints_all_pass_through_the_one_filter(short_home):
+    """With the approvals scope but no approvals toolset, approvals_pending is not named (as before), and with the
+    toolset denied as a single tool the count stays while the hint goes."""
+    _seed(short_home)
+    out = _run_ledger(short_home, ["status", "inbox"], approvals=True, deny=("approvals_pending",))
+    assert any(r["kind"] == "approvals" for r in out["attention"])
+    assert "approvals_pending" not in out["next"]
+
+
+def test_failed_cron_hint_names_cron_list_only_when_allowed(short_home):
+    _cron_jobs(short_home, PROFILE, failed=2)
+    allowed = _run_ledger(short_home, ["status", "cron"])
+    assert any(r["kind"] == "failed_cron" for r in allowed["attention"])
+    assert "cron_list" in allowed["next"]
+    denied = _run_ledger(short_home, ["status", "cron"], deny=("cron_list",))
+    assert any(r["kind"] == "failed_cron" for r in denied["attention"])   # the count stays
+    assert "cron_list" not in denied["next"]
+
+
+# --------------------------------------------------------------------------- _meta: the registry's collector
+def test_meta_on_ledger_comes_from_the_registry_collector_and_duration(short_home):
+    """Opt-in `_meta=true` carries the sources this very call collected (the gateway socket) and the real duration.
+    A nested collector would have reported no sources and a clock read at build time (#152 review)."""
+    g = _gateway(short_home)
+    try:
+        reg = load_all()
+        sc = Scopes(access="read", toolsets=["status"], profiles=[PROFILE])
+        res = reg.invoke(DIGEST, {"_meta": True}, Principal("k1", "digest-key", sc), _settings(short_home), None)
+    finally:
+        g.close()
+    assert res["ok"], res
+    m = res["result"]["_meta"]
+    assert "socket" in m["sources"] and m["source"] != "computed", m
+    assert m["duration_ms"] >= 0 and m["generated_at"] > 0
+    assert "meta" not in res                       # the block rides in the result, once
 
 
 @pytest.fixture()
@@ -152,7 +318,7 @@ def test_default_answer_is_compact_counts_and_ids_only(home):
     out = _call(home, ["status", "inbox", "cron"], approvals=True)(DIGEST)
     assert out["ok"], out
     got = out["result"]
-    assert set(got) == KEYS, got
+    assert set(got) - {"agents_note"} == KEYS, got          # no gateway socket here: the count is unknown, not absent
     assert got["verdict"] in ("ok", "degraded", "down")
     assert isinstance(got["running"], int)
     assert isinstance(got["attention"], list) and isinstance(got["next"], list)

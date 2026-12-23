@@ -1,7 +1,6 @@
 """orchestration_overview: one compact call that orients an agent about the whole Hermes setup."""
 from __future__ import annotations
 
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .. import meta
@@ -237,19 +236,37 @@ def _runs_visible(ctx) -> bool:
     return holds(ctx.principal.scopes, "inbox")
 
 
+def _agents_visible(ctx, seen_runs: set[str]) -> dict:
+    """`agents_running`: the live units the gateway reports that this key may see (issue #152).
+
+    One snapshot, narrowed exactly as `agents_live` narrows it: the profile scope, and the cron / kanban rows only
+    with their toolsets (`narrow_live_agents`, #159). Rows of API runs that the `running` count already holds are
+    not counted twice. Units the gateway counts without any detail (`unlisted`) cannot be matched to a run, so
+    they are a separate `agents_no_detail` count, never summed into `agents_running`.
+    """
+    from ..adapters import active_work as AW
+    allowed = set(ctx.principal.scopes.profiles) if ctx.restricted else None
+    meta.note_source("socket")
+    snap = narrow_live_agents(AW.snapshot(allowed_profiles=allowed, settings=ctx.settings), ctx.principal.scopes)
+    if not snap.get("available"):
+        return {"agents_running": None, "agents_note": "gateway control socket not reachable"}
+    rows = [r for r in snap.get("agents") or [] if not (r.get("run_id") and r["run_id"] in seen_runs)]
+    out: dict = {"agents_running": len(rows)}
+    if snap.get("unlisted"):
+        out["agents_no_detail"] = int(snap["unlisted"])
+    return out
+
+
 @reg.tool(DIGEST, toolset="status", core=True, meta_opt_in=True,
           description=(
-              "START HERE. The compact ledger digest of one cheap call: `verdict` (ok, degraded, down) with the "
-              "profiles the running gateway serves (`profiles`: reachable/total), "
-              "`running` (runs your key started and that are still going, with `waiting_for_approval` beneath it), "
-              "`attention` "
-              "(counts and ids only, never event or approval text: `failed_runs_24h`, `approvals` waiting, "
-              "failed `cron` jobs) and `next`, which names the tool to open for each item. A section whose toolset "
-              "you do not hold is left out completely, `running` included; `next` only ever names tools your key "
-              "may call. Details live one level down (`inbox_poll`, `runs_active`, `approvals_pending`, "
-              "`cron_list`), the whole setup in `orchestration_overview`, per-profile configuration in "
-              "`hermes_health detail=true`. This tool replaces the former `hermes_status`; it is gone, with no "
-              "alias. No `_meta` by default: pass `_meta=true` to get the provenance block."),
+              "START HERE. The compact ledger digest in one cheap call: `verdict` (ok, degraded, down) and `profiles` "
+              "(reachable/total); `running` (your key's runs still going, `waiting_for_approval` beneath); "
+              "`agents_running` (live units the gateway reports that your key may see: chats, Kanban workers, cron "
+              "jobs, API runs; an API run in `running` counts once; `agents_no_detail` = units without detail); "
+              "`attention` (counts and ids only, never text: `failed_runs_24h`, `approvals`, `failed_cron`); `next` "
+              "(the tool to open per item, only tools your key may call). A section whose toolset you lack is left "
+              "out completely. Details: `runs_active`, `agents_live`, `approvals_pending`, `cron_list`. Replaces "
+              "`hermes_status`, gone with no alias. `_meta=true` adds the provenance block."),
           properties={"_meta": {"type": "boolean", "default": False,
                                 "description": "Also return the provenance block (source, generated_at, gateway "
                                                "state, versions). Off by default to keep the digest small."}})
@@ -262,6 +279,13 @@ def ledger(ctx, _meta=False):
     out: dict = {}
     attention: list[dict] = []
     nexts: list[str] = []
+
+    def hint(tool: str, text: str | None = None) -> None:
+        """One `next` entry, and only when the key may really call that tool: the filter for every hint (#152)."""
+        target = ctx.registry.tools.get(tool)
+        if target is not None and sc.tool_allowed(target)[0]:
+            nexts.append(text or tool)
+
     # -- verdict (gateway; never a run, approval or job number)
     gw = scope_gateway(_gateway_state(profile_home("default")), ctx)
     state = gw.get("state")
@@ -271,17 +295,19 @@ def ledger(ctx, _meta=False):
                                                   else "ok")
     out["verdict"] = verdict
     if verdict != "ok":
-        nexts.append("status_gateway")
+        hint("status_gateway")
     # The served profiles behind the verdict: two integers, plus the names that are not reachable —
     # the same datum `profiles_list` and the Ledger page read, never another toolset's content.
     info = served_info()
     reach = [n for n in names if n in info["served"]] if state == "running" else []
     out["profiles"] = {"reachable": len(reach), "total": len(names),
                        **({"not_reachable": sorted(set(names) - set(reach))} if set(names) - set(reach) else {})}
-    # -- running: the key's own runs (inbox toolset)
+    # -- running: the key's runs (inbox toolset). The ids are kept for the agents count below.
+    seen_runs: set[str] = set()
     if runs_on:
         try:
             mine = runs_active(ctx)["runs"]
+            seen_runs = {r["run_id"] for r in mine if r.get("run_id")}
             waiting = sum(1 for r in mine if r.get("status") == "waiting_for_approval"
                           or "approval" in str(r.get("activity")))
             out["running"] = len(mine)
@@ -289,10 +315,18 @@ def ledger(ctx, _meta=False):
                 out["waiting_for_approval"] = waiting
                 attention.append({"kind": "waiting_for_approval", "count": waiting})
             if mine:
-                nexts.append("runs_active")
+                hint("runs_active")
         except Exception as exc:  # noqa: BLE001 - one unreadable section must not hide the rest
             out["running"] = 0
             out["error"] = f"runs: {type(exc).__name__}"
+    # -- agents: every live unit the gateway reports that this key may see (one snapshot, narrowed by toolset).
+    try:
+        out.update(_agents_visible(ctx, seen_runs))
+        if out.get("agents_running"):
+            hint("agents_live")
+    except Exception as exc:  # noqa: BLE001 - the count is unknown, not zero
+        out["agents_running"] = None
+        out["error"] = f"agents: {type(exc).__name__}"
     # -- attention: failed runs of the last 24 h (inbox toolset; approvals=False so the approvals
     #    section below owns that number, with or without the scope)
     if runs_on:
@@ -302,7 +336,7 @@ def ledger(ctx, _meta=False):
                 attention.append({"kind": "failed_runs_24h", "count": int(digest["failed_runs_24h"])})
                 # Only the inbox toolset's own read: `chat_run_status` is another toolset's tool and
                 # must not be named for a key that does not hold `chat` (issue #152).
-                nexts.append("inbox_list kind=run_failed")
+                hint("inbox_list", "inbox_list kind=run_failed")
         except Exception as exc:  # noqa: BLE001
             out.setdefault("error", f"inbox: {type(exc).__name__}")
     # -- attention: approvals (the explicit scope; the store query is the gate, as in #159).
@@ -324,25 +358,18 @@ def ledger(ctx, _meta=False):
             # The count is the scope's; the hint is only added when the key can really run the tool
             # (the approvals scope does not put the approvals toolset into `toolsets`, and an empty
             # toolset list grants nothing — a hint to a dead name would be worse than none).
-            target = ctx.registry.tools.get("approvals_pending")
-            if target is not None and sc.tool_allowed(target)[0]:
-                nexts.append("approvals_pending")
+            hint("approvals_pending")
     # -- attention: failed cron jobs (cron toolset; jobs.json only, no new monitoring). Which jobs is
     #    detail, and job names are free text: the count is all this digest carries, `cron_list` lists them.
     if cron_on:
         failed = _failed_cron(names)
         if failed:
             attention.append({"kind": "failed_cron", "count": failed})
+            hint("cron_list")
     out["attention"] = attention
     out["next"] = nexts or ["nothing to do"]
-    if _meta:
-        # Opt-in here, on this tool only: the registry adds its block to every other tool's answer.
-        from .. import __version__
-        col, token = meta.begin()
-        try:
-            out["_meta"] = meta.build(None, col, time.time(), version=__version__)
-        finally:
-            meta.end(token)
+    # `_meta` is NOT built here: the registry adds it for `meta_opt_in` tools when the call asks for it, from
+    # this call's own collector and start, so sources and duration are the real ones (#152 review).
     return out
 
 
