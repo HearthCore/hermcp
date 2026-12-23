@@ -94,9 +94,9 @@ A Kanban card created by a member of a workstream joins that workstream as a mem
 Rules:
 
 - The parent must be a member on the **same board**. Membership is keyed by `(board, card_id)`, and the child row is read from that board's own database, so a parent id on another board never matches.
-- A child with two sources is linked only when they name one workstream owned by one key. Creator precedence is fixed when both name the same workstream. Two workstreams, a foreign owner or an expired workstream leave the child unlinked. A source that is not a member does not block a member source.
+- A child with two sources is linked only when they name one workstream owned by one key. Creator precedence is fixed when both name the same workstream. Two workstreams, a foreign owner or an expired workstream leave the child unlinked. A second unresolved source defers inheritance until both resolve consistently.
 - Inheritance copies the owner key and the workstream. It never moves or re-owns an existing member, so explicit roots keep their workstream.
-- Two entry points, both idempotent (`INSERT OR IGNORE` on the member identity): the Kanban ingestion adds a new `created` row as it is observed, and an explicit card bind walks the native descendants (breadth-first, at most 8 levels and 500 cards per walk). A walk that hits a bound logs `truncated`; the rest stays unlinked until a later walk.
+- Two entry points, both idempotent (`INSERT OR IGNORE` on the member identity): the Kanban ingestion adds a new `created` row as it is observed, and an explicit card bind walks the native descendants (breadth-first, at most 8 levels and 500 cards per walk). A walk that hits a bound logs `truncated`; the rest stays unlinked. Late linkage reprojects at most 200 retained source events per card, not events predating workstream creation.
 - Inherited members are ordinary `ws_nodes` rows with two audit columns, `lineage_from` and `lineage_via` (`creator` or `decompose`). Explicit members keep both `NULL`. The columns are added to existing ledgers in place.
 - Projection (#172), delivery authorization and subscriptions apply unchanged, so no subscription is created, changed or removed.
 
