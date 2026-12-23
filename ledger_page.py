@@ -47,11 +47,12 @@ import re
 import time
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from .adapters import clients_view
 from .adapters.inbox_store import get_inbox
+from .adapters.session_meta import candidate_scope
 from .client_ip import parse_ip
 from .ratelimit import RateLimited, RateLimiter
 from .registry import Principal
@@ -899,6 +900,18 @@ def _read_reachable_profiles(registry, principal, settings) -> List[str]:
     return names or ["default"]
 
 
+def session_scope(principal: Principal, settings) -> Tuple[List[str], Dict[str, str]]:
+    """Profiles an AUTOMATIC session aggregate may open: served ∩ key scope ∖ ignore, decided before any read (#150).
+
+    Readiness unknown (no served roster) gives an empty list plus the reason, never the on-disk profiles and never
+    the key's own list as a fallback. A key whose scope does not intersect the served roster gets an empty list.
+    Explicit profile-named detail reads do not come through here.
+    """
+    allowed = set(principal.scopes.profiles) if (principal.scopes.profiles and "*" not in principal.scopes.profiles) else None
+    names, reason = candidate_scope(allowed, home=getattr(settings, "hermes_home", None) or None)
+    return names, ({"sessions_scope": reason} if reason else {})
+
+
 def build_overview(registry, principal: Principal, settings, hermes_config: Dict[str, Any],
                    request_base: str = "", window_hours: int = WINDOW_HOURS_DEFAULT,
                    expand=()) -> Dict[str, Any]:
@@ -940,7 +953,9 @@ def build_overview(registry, principal: Principal, settings, hermes_config: Dict
         errors["clients"] = str(exc)
         payload["clients"] = {"clients": [], "unclaimed_runs": [], "unclaimed_count": 0, "summary": ""}
     payload["gateway"] = _gateway(registry, principal, settings, errors)
-    sessions = _sessions(registry, principal, settings, profiles, targets, errors, expand)
+    session_profiles, scope_errors = session_scope(principal, settings)   # #150: automatic reads only from the effective set
+    errors.update(scope_errors)
+    sessions = _sessions(registry, principal, settings, session_profiles, targets, errors, expand)
     cron = _cron(registry, principal, settings, targets, window_hours, errors)
     attention = _attention(registry, principal, settings, inbox_profiles(principal.scopes, profiles),
                            targets, window_hours, errors)

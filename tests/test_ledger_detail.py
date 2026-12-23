@@ -20,6 +20,7 @@ from hermcp.app import create_app
 from hermcp.registry import Principal
 from hermcp.scopes import Scopes
 from hermcp.settings import load_settings
+from served_roster import serve_profiles
 
 NOW = time.time()
 
@@ -182,8 +183,10 @@ def make_principal(**sc):
 def make_settings(**env):
     # A per-call temp home: never a fixed path, and never the live one. `settings.data` resolves
     # inside this home (see test_settings_data_dir.py for why that matters).
-    base = {"HERMES_HOME": tempfile.mkdtemp(prefix="hermcp-ledger-detail-"),
-            "HERMCP_LEDGER_AUTH": "key"}
+    # #150: the home serves the profiles the fake registry reports reachable (the session aggregate reads only those).
+    home = tempfile.mkdtemp(prefix="hermcp-ledger-detail-")
+    serve_profiles(home, ["default", "developer"])
+    base = {"HERMES_HOME": home, "HERMCP_LEDGER_AUTH": "key"}
     base.update(env)
     return load_settings(base)
 
@@ -196,6 +199,7 @@ def inbox_seeded(monkeypatch, tmp_path):
     """Feed the real Inbox store with the fixture events (the page reads it read-only)."""
     from hermcp.adapters import inbox_store
 
+    serve_profiles(tmp_path, ["default", "developer"])     # #150: the session aggregate reads the served roster
     settings = load_settings({"HERMES_HOME": str(tmp_path), "HERMCP_LEDGER_AUTH": "key"})
     inbox_store._STORES.clear()          # a fresh store per test: the module caches per path
     box = inbox_store.get_inbox(settings)

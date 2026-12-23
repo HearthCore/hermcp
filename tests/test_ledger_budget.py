@@ -26,6 +26,7 @@ from hermcp.app import create_app
 from hermcp.keys import Scopes
 from hermcp.ratelimit import RETRY_AFTER_CAP_S
 from hermcp.settings import load_settings
+from served_roster import serve_profiles
 
 
 class Clock:
@@ -50,6 +51,7 @@ def make(home, **env):
     costs one more billed read than before and the budget tests below run one page load per minute
     window. Their own ceilings were raised to match; the classes they test are unchanged.
     """
+    serve_profiles(home, ["default", "researcher"])  # budget fixtures model a live served roster (#150)
     base = {"HERMES_HOME": str(home), "HERMCP_ALLOWED_HOSTS": "testserver,127.0.0.1",
             "HERMCP_LEDGER": "1", "HERMCP_LEDGER_AUTH": "key",
             "HERMCP_RATE_PER_MIN": "120", "HERMCP_RATE_READ_PER_MIN": "60"}

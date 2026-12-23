@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 from ..registry import ToolError
 from ..settings import hermes_home
@@ -21,9 +22,13 @@ def _alive(pid) -> bool:
         return False
 
 
-def served_info() -> dict:
-    """{"status": "known"|"unknown", "served": [names], "reason": str|None, "gateway_pid": int|None}"""
-    p = hermes_home() / "gateway_state.json"
+def served_info(home: Path | None = None) -> dict:
+    """{"status": "known"|"unknown", "served": [names], "reason": str|None, "gateway_pid": int|None}
+
+    `home` is the Hermes home the caller was configured with (settings.hermes_home); None = the process environment.
+    """
+    base = Path(home).expanduser() if home is not None else hermes_home()
+    p = base / "gateway_state.json"
     try:
         st = json.loads(p.read_text())
     except (OSError, ValueError):
@@ -40,7 +45,7 @@ def served_info() -> dict:
         if not _alive(pid):
             return {"status": "unknown", "served": [], "gateway_pid": pid,
                     "reason": f"gateway pid {pid} is not alive; gateway_state.json is stale"}
-        home = hermes_home()
+        home = base
         own = home.name if home.parent.name == "profiles" else "default"
         return {"status": "known", "served": [own], "gateway_pid": pid, "reason": None}
     if not _alive(pid):

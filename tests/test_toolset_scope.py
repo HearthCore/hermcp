@@ -26,6 +26,7 @@ from hermcp.ledger_page import build_overview
 from hermcp.registry import Principal
 from hermcp.scopes import Scopes
 from hermcp.settings import load_settings
+from served_roster import serve_profiles
 from hermcp.tools import load_all
 from hermcp.tools import orch as orch_tools
 
@@ -79,6 +80,7 @@ def home(tmp_path, monkeypatch):
         (h / "profiles" / name).mkdir(parents=True, exist_ok=True)
         (h / "profiles" / name / "config.yaml").write_text(f"model:\n  default: {name}-model\n")
     (h / "config.yaml").write_text("model:\n  default: m\n")
+    serve_profiles(h, [PROFILE, OTHER])      # #150: the session aggregate reads the served roster only
     monkeypatch.setenv("HERMES_HOME", str(h))
     monkeypatch.setenv("HERMCP_HERMES_BIN", str(__import__("pathlib").Path(__file__).with_name("fake_hermes.py")))
     return h

@@ -27,7 +27,7 @@ from . import ledger_ask as ASK
 from .adapters.inbox_store import get_inbox
 from .ledger_page import (WINDOW_HOURS_DEFAULT, call, clean, dashboard_url, desktop_url,
                           iso, link_targets, build_link, read_only_principal, redacted, safe_token,
-                          session_label, session_status, _read_reachable_profiles, _gateway,
+                          session_label, session_status, _read_reachable_profiles, _gateway, session_scope,
                           kanban_url as kanban_board_url)
 from .registry import Principal
 from .toolsets import View, holds, scope_view
@@ -741,7 +741,11 @@ def list_sessions(registry, principal: Principal, settings, hermes_config: Dict[
                   query: Dict[str, Any], request_base: str = "") -> Dict[str, Any]:
     offset, limit = page_args(query)
     hours = window_hours(query, default=0)
-    ro, profiles, errors = _scoped(registry, principal, settings)
+    ro = read_only_principal(principal)
+    # #150: the automatic session list reads only served ∩ key scope ∖ ignore, decided before any store opens;
+    # readiness unknown or an empty intersection gives no rows and a degraded reason, never a fallback.
+    profiles, errors = session_scope(principal, settings)
+    errors = dict(errors)
     # Read a deep window, not just this page: a total that stops at the page boundary would be a
     # lie ("1–25 von 25" with 400 more behind it). 200 per profile, flagged as `capped` when hit.
     rows, fetch_errors, capped = _fetch_sessions(registry, ro, settings, profiles, SESSIONS_DEEP_MAX)
