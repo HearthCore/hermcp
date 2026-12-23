@@ -36,16 +36,17 @@ class Repo:
     def __init__(self, path: Path, env: dict):
         self.path, self.env = path, env
 
-    def git(self, *a, who="ok", **kw):
-        e = {**self.env, "GIT_AUTHOR_NAME": who, "GIT_COMMITTER_NAME": who,
-             "GIT_AUTHOR_EMAIL": "x@example.com", "GIT_COMMITTER_EMAIL": "x@example.com"}
+    def git(self, *a, who="ok", email="x@example.com", committer=None, **kw):
+        cname, cemail = committer or (who, email)
+        e = {**self.env, "GIT_AUTHOR_NAME": who, "GIT_COMMITTER_NAME": cname,
+             "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": cemail}
         return subprocess.run(["git", *a], cwd=self.path, env=e, check=True,
                               capture_output=True, text=True, **kw).stdout.strip()
 
-    def commit(self, name="f.txt", text="clean\n", msg="c", who="ok"):
+    def commit(self, name="f.txt", text="clean\n", msg="c", who="ok", email="x@example.com", committer=None):
         (self.path / name).write_text(text)
         self.git("add", name)
-        self.git("commit", "-q", "-m", msg, who=who)
+        self.git("commit", "-q", "-m", msg, who=who, email=email, committer=committer)
         return self.git("rev-parse", "HEAD")
 
     def hook(self, lsha, rsha=ZERO):
@@ -117,3 +118,122 @@ def test_tree_finding_is_still_blocked(repo):
     assert res.returncode == 1
     assert "leak.txt" in res.stderr and "tree:" in res.stderr
     assert public != tip
+
+
+# Synthetic local identity policy: both the name and the email contain a pattern
+# the scanner would normally reject. The identity pair must match exactly.
+BOT_NAME = f"Worker {BAD}"
+BOT_EMAIL = "worker+dev@example.com"
+OTHER_EMAIL = "worker+other@example.com"
+OTHER_MARKER = "unrelated-marker"
+
+
+def configure_bot(repo, name=BOT_NAME, email=BOT_EMAIL, *, allow=True):
+    scan = Path(repo.env["HERMCP_SCAN_FILE"])
+    pats = {"personal": BAD, "email": r"worker[+][a-z]+@example[.]com",
+            "other": OTHER_MARKER}
+    config = f"PATS = {pats!r}\n"
+    if allow:
+        config += f"BOT_IDENTITIES = {{{email!r}: {name!r}}}\n"
+    scan.write_text(config)
+
+
+def test_exact_bot_commit_identity_is_allowed(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_bot(repo)
+    tip = repo.commit("g.txt", who=BOT_NAME, email=BOT_EMAIL)
+    res = repo.hook(tip, base)
+    assert res.returncode == 0, res.stderr
+    assert "scan clean" in res.stdout
+
+
+@pytest.mark.parametrize(("author", "committer"), [
+    ((BOT_NAME, OTHER_EMAIL), (BOT_NAME, BOT_EMAIL)),
+    ((BOT_NAME, BOT_EMAIL), (BOT_NAME, OTHER_EMAIL)),
+    (("wrong name", BOT_EMAIL), (BOT_NAME, BOT_EMAIL)),
+    ((BOT_NAME, BOT_EMAIL), ("wrong name", BOT_EMAIL)),
+])
+def test_each_metadata_pair_must_match_exactly(repo, author, committer):
+    base = repo.commit()
+    publish(repo)
+    configure_bot(repo)
+    tip = repo.commit("g.txt", who=author[0], email=author[1], committer=committer)
+    res = repo.hook(tip, base)
+    assert res.returncode == 1
+    assert "(commit metadata)" in res.stderr
+
+
+def test_match_crossing_identity_fields_is_still_scanned(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_bot(repo)
+    scan = Path(repo.env["HERMCP_SCAN_FILE"])
+    # The complete metadata scan is preserved, including matches spanning fields.
+    pats = {"personal": r"example\.com>\nWorker"}
+    scan.write_text(f"PATS = {pats!r}\nBOT_IDENTITIES = {{{BOT_EMAIL!r}: {BOT_NAME!r}}}\n")
+    tip = repo.commit("g.txt", who=BOT_NAME, email=BOT_EMAIL)
+    res = repo.hook(tip, base)
+    assert res.returncode == 1 and "[personal]" in res.stderr
+
+
+@pytest.mark.parametrize("msg", [
+    f"Message from {BOT_NAME} <{BOT_EMAIL}>",
+    f"c\n\nCo-Authored-By: {BOT_NAME} <{BOT_EMAIL}>",
+])
+def test_allowed_identity_still_scanned_in_message_or_trailer(repo, msg):
+    base = repo.commit()
+    publish(repo)
+    configure_bot(repo)
+    tip = repo.commit("g.txt", who=BOT_NAME, email=BOT_EMAIL, msg=msg)
+    res = repo.hook(tip, base)
+    assert res.returncode == 1
+    assert "(commit metadata)" in res.stderr
+
+
+def test_allowed_identity_still_scanned_in_added_and_tip_lines(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_bot(repo)
+    tip = repo.commit("g.txt", text=f"{BOT_NAME} <{BOT_EMAIL}>\n", who=BOT_NAME, email=BOT_EMAIL)
+    res = repo.hook(tip, base)
+    assert res.returncode == 1
+    assert "tree:" in res.stderr and "commit:" in res.stderr and "g.txt" in res.stderr
+
+
+def test_allowed_pair_does_not_exempt_other_match_types(repo):
+    base = repo.commit()
+    publish(repo)
+    name = f"{BOT_NAME} {OTHER_MARKER}"
+    configure_bot(repo, name=name)
+    tip = repo.commit("g.txt", who=name, email=BOT_EMAIL)
+    res = repo.hook(tip, base)
+    assert res.returncode == 1
+    assert "[other]" in res.stderr
+
+
+def test_identity_policy_missing_is_not_an_exemption(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_bot(repo, allow=False)
+    tip = repo.commit("g.txt", who=BOT_NAME, email=BOT_EMAIL)
+    assert repo.hook(tip, base).returncode == 1
+
+
+@pytest.mark.parametrize("source", [
+    "BOT_IDENTITIES = []",
+    "BOT_IDENTITIES = {123: 'Worker'}",
+    "BOT_IDENTITIES = {'*@example.com': 'Worker'}",
+    "BOT_IDENTITIES = {'worker@example.com': 123}",
+    "BOT_IDENTITIES = {'worker@example.com': 'Worker', 'worker@example.com': 'Other'}",
+    "BOT_IDENTITIES = {}\nBOT_IDENTITIES = {}",
+])
+def test_malformed_identity_policy_fails_closed(repo, source):
+    base = repo.commit()
+    publish(repo)
+    scan = Path(repo.env["HERMCP_SCAN_FILE"])
+    scan.write_text(scan.read_text() + source + "\n")
+    tip = repo.commit("g.txt", who=BOT_NAME, email=BOT_EMAIL)
+    res = repo.hook(tip, base)
+    assert res.returncode != 0
+    assert "fail-closed" in res.stderr
