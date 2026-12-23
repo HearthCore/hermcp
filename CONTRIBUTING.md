@@ -32,3 +32,24 @@ Tests use a temporary `HERMES_HOME` and a fake `hermes` binary; they never touch
   the entry; say so in the PR description. When a release is tagged, rename `[Unreleased]` to the
   version and date and open a fresh `[Unreleased]` above it.
 - Be kind in reviews (see CODE_OF_CONDUCT.md).
+
+
+## Local commit identity configuration
+
+The optional `BOT_IDENTITIES` literal in the operator's existing local scanner config
+(`~/hermcp-scan.py`, or its configured location) maps verified commit email addresses to their
+exact Git names. Add it alongside the existing `PATS` mapping, without modifying that mapping.
+For example (synthetic identities only):
+
+```python
+BOT_IDENTITIES = {
+    "worker+developer@example.com": "Worker (developer)",
+    "worker+reviewer@example.com": "Worker (reviewer)",
+}
+```
+
+By default the mapping is empty. The author and committer fields are checked independently
+against exact, case-sensitive pairs; this does not change scans of commit messages, trailers,
+file contents, or other pattern types. Keep real identities and scanner configuration local,
+outside the repository. This is Git commit attribution, not GitHub account authentication.
+Use the normal hook installation procedure after updating the repository.

@@ -6,7 +6,10 @@ never executed). Checks, per pushed ref: (a) every text blob in the tip tree, (b
 every commit not reachable from any remote-tracking ref, (c) their commit metadata. Commits
 already public on a remote (e.g. after a rebase or merge of main) cannot be changed and add no
 exposure, so they are not scanned; the tip tree is always scanned in full.
-Fail-closed: a missing scan file aborts.
+The same local config may declare BOT_IDENTITIES = {email: name} for approved exact commit
+identities. Only the identity-related patterns are exempt in matching author/committer fields;
+messages, trailers, file contents and all other patterns are unaffected. Default: no exceptions.
+Fail-closed: a missing or invalid scan file aborts.
 Install: cp scripts/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push" (keep it executable).
 Allowed on purpose: LICENSE copyright line, 10.0.0.10 as example IP, example.com mails,
 the GitHub noreply identity, and test fixtures (sk-... placeholders, fake JWT, PEM dummy,
@@ -20,6 +23,7 @@ ZERO = "0" * 40
 FIXTURE_OK = {"private_key", "jwt", "openai_like", "generic_secret", "root_home"}  # tests/ only
 ALLOW_MATCH = {"private_ip": {"10.0.0.10"}}
 ALLOW_PATH = {"personal": ("LICENSE",)}
+IDENTITY_PATTERNS = {"personal", "personal_mail", "email"}
 # assembled from parts so this file does not trip its own scan
 EXTRA = {"personal_mail": r"(?i)ti" + r"mo[._-]?g(oe|ö|o)tz" + r"ken|@outl" + r"ook\.com|@goetz" + r"ken\.dev"}
 
@@ -27,11 +31,33 @@ EXTRA = {"personal_mail": r"(?i)ti" + r"mo[._-]?g(oe|ö|o)tz" + r"ken|@outl" + r
 def load_patterns():
     try:
         tree = ast.parse(open(SCAN).read())
+        pats = None
+        identities = {}
+        configured = False
         for n in tree.body:
-            if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "PATS":
+            if not isinstance(n, (ast.Assign, ast.AnnAssign)):
+                continue
+            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+            if any(getattr(target, "id", "") == "BOT_IDENTITIES" for target in targets):
+                if configured or len(targets) != 1 or not isinstance(n.value, ast.Dict):
+                    raise ValueError("BOT_IDENTITIES must be one literal email-to-name mapping")
+                configured = True
+                identities = ast.literal_eval(n.value)
+                if len(identities) != len(n.value.keys):
+                    raise ValueError("BOT_IDENTITIES contains duplicate email addresses")
+                for email, name in identities.items():
+                    if (not isinstance(email, str)
+                            or not re.fullmatch(r"[^@\s<>*?]+@[^@\s<>*?]+\.[^@\s<>*?]+", email)
+                            or not email.isprintable()
+                            or not isinstance(name, str) or not name or not name.isprintable()
+                            or name != name.strip() or "<" in name or ">" in name
+                            or "\ufffd" in name or "\ufffd" in email):
+                        raise ValueError("BOT_IDENTITIES requires exact email and non-empty name strings")
+            if pats is None and isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "PATS":
                 pats = ast.literal_eval(n.value)
-                pats.update(EXTRA)
-                return {k: re.compile(v, re.I if k == "personal" else 0) for k, v in pats.items()}
+        if pats is not None:
+            pats.update(EXTRA)
+            return {k: re.compile(v, re.I if k == "personal" else 0) for k, v in pats.items()}, identities
     except Exception as e:
         sys.exit(f"pre-push: cannot load patterns from {SCAN}: {e} (fail-closed)")
     sys.exit(f"pre-push: PATS not found in {SCAN} (fail-closed)")
@@ -41,14 +67,17 @@ def git(*a, inp=None):
     return subprocess.run(["git", *a], capture_output=True, input=inp).stdout
 
 
-RX = load_patterns()
+RX, BOT_IDENTITIES = load_patterns()
 findings = set()
 
 
-def check(path, text, origin):
+def check(path, text, origin, identity_spans=()):
     for k, rx in RX.items():
         for m in rx.finditer(text):
             s = m.group(0)
+            if k in IDENTITY_PATTERNS and any(start <= m.start() < m.end() <= end
+                                              for start, end in identity_spans):
+                continue
             if k in FIXTURE_OK and path.startswith("tests/"):
                 continue
             if s in ALLOW_MATCH.get(k, ()):
@@ -58,6 +87,27 @@ def check(path, text, origin):
             if k == "email" and path.startswith("tests/") and re.search(r"@(example|test|localhost)", s):
                 continue
             findings.add((origin, path, k, s[:60]))
+
+
+def check_commit_metadata(commit, origin):
+    # Use raw author/committer names and emails (not mailmap aliases). Reconstruct the
+    # original full metadata text so the scanner also sees matches crossing fields.
+    fields = git("log", "-1", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", commit).decode(
+        "utf-8", "replace"
+    ).split("\0", 4)
+    if len(fields) != 5:
+        sys.exit("pre-push: cannot read commit metadata (fail-closed)")
+    author, author_email, committer, committer_email, message = fields
+    author_line = f"{author} <{author_email}>"
+    committer_line = f"{committer} <{committer_email}>"
+    text = f"{author_line}\n{committer_line}\n{message}"
+    spans = []
+    if BOT_IDENTITIES.get(author_email) == author:
+        spans.append((0, len(author_line)))
+    if BOT_IDENTITIES.get(committer_email) == committer:
+        start = len(author_line) + 1
+        spans.append((start, start + len(committer_line)))
+    check("(commit metadata)", text, origin, spans)
 
 
 for line in sys.stdin.read().splitlines():
@@ -80,8 +130,7 @@ for line in sys.stdin.read().splitlines():
     # (b)+(c) commits not reachable from any remote-tracking ref
     # never rsha..lsha: after a rebase/merge of main it contains commits already public on the remote
     for c in git("rev-list", lsha, "--not", "--remotes").decode().split():
-        ident = git("log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", c).decode("utf-8", "replace")
-        check("(commit metadata)", ident, f"commit:{c[:8]}")
+        check_commit_metadata(c, f"commit:{c[:8]}")
         cur = None
         for l in git("show", "--format=", "-p", "--no-color", c).decode("utf-8", "replace").splitlines():
             if l.startswith("+++ b/"):
