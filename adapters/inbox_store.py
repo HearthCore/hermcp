@@ -331,17 +331,23 @@ class Inbox:
         db.execute("""CREATE TABLE IF NOT EXISTS kanban_ingest (
             board TEXT PRIMARY KEY, last_row_id INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)""")
         # Workstream ledger (hermcp #169, S3). A workstream is an opt-in, explicit root that one key owns.
-        # Members are exact objects the caller named at admission time (a run, a Kanban card); a node
-        # belongs to at most one workstream for its whole life (PRIMARY KEY kind+ref). Sessions are never
-        # members: a continued or named session is shared, membership sits on the run that was admitted.
+        # Members are exact objects the caller named at admission time. Identity of a member is
+        # (kind, scope, ref): a run is scoped by its profile, a card by its canonical board, so the same
+        # card id on two boards, or the same run id under two profiles, are two different members.
+        # Sessions are never members. ws_admissions is the reservation that makes a replayed request_key
+        # bindable only by the workstream that reserved it before the start call.
         db.execute("""CREATE TABLE IF NOT EXISTS workstreams (
             id TEXT PRIMARY KEY, owner_key_id TEXT NOT NULL, owner_key_name TEXT NOT NULL,
             created_at REAL NOT NULL, last_seen REAL NOT NULL, expires_at REAL NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS ws_nodes (
-            kind TEXT NOT NULL, ref TEXT NOT NULL, workstream_id TEXT NOT NULL, owner_key_id TEXT NOT NULL,
+            kind TEXT NOT NULL, scope TEXT NOT NULL, ref TEXT NOT NULL,
+            workstream_id TEXT NOT NULL, owner_key_id TEXT NOT NULL,
             profile TEXT, board TEXT, session_id TEXT, session_scope TEXT, bound_at REAL NOT NULL,
-            PRIMARY KEY(kind, ref))""")
+            PRIMARY KEY(kind, scope, ref))""")
         db.execute("CREATE INDEX IF NOT EXISTS ix_ws_nodes_ws ON ws_nodes(workstream_id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS ws_admissions (
+            idem TEXT PRIMARY KEY, workstream_id TEXT NOT NULL, owner_key_id TEXT NOT NULL,
+            profile TEXT NOT NULL, run_id TEXT, reserved_at REAL NOT NULL)""")
 
     @staticmethod
     def _backfill_failed_runs(db: sqlite3.Connection) -> None:
@@ -1458,31 +1464,64 @@ class Inbox:
             _ws_check(row, key_id, ws_id)
         return {"id": ws_id, "created": cur.rowcount == 1}
 
-    def ws_bind(self, ws_id: str, key_id: str, kind: str, ref: str, *, profile: str | None = None,
-                board: str | None = None, session_id: str | None = None,
+    def ws_bind(self, ws_id: str, key_id: str, kind: str, ref: str, *, scope: str,
+                profile: str | None = None, board: str | None = None, session_id: str | None = None,
                 session_scope: str | None = None) -> dict[str, Any]:
-        """Attach one exact admitted object (kind 'run' or 'card') to a workstream the key owns.
+        """Attach one exact admitted object to a workstream the key owns.
 
-        Idempotent for the same workstream. A node already in another workstream is refused and stays there.
+        Member identity is (kind, scope, ref). `scope` is the profile for a run and the canonical board
+        slug for a card; callers must pass the resolved value, never a default alias. Idempotent for the
+        same workstream; a member already in another workstream is refused and stays there.
         """
         if kind not in WS_KINDS:
             raise ToolError("invalid_arguments", f"unknown workstream member kind {kind!r}")
+        if not scope:
+            raise ToolError("invalid_arguments", "a workstream member needs its resolved scope; nothing was bound")
         now = time.time()
         with self._session() as db:
             row = db.execute("SELECT owner_key_id, expires_at FROM workstreams WHERE id=?", (ws_id,)).fetchone()
             if row is None:
                 raise ToolError("not_found", f"workstream {ws_id!r} does not exist")
             _ws_check(row, key_id, ws_id)
-            cur = db.execute("INSERT OR IGNORE INTO ws_nodes(kind, ref, workstream_id, owner_key_id, profile, board, "
-                             "session_id, session_scope, bound_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                             (kind, ref, ws_id, key_id, profile, board, session_id, session_scope, now))
-            owner = db.execute("SELECT workstream_id FROM ws_nodes WHERE kind=? AND ref=?", (kind, ref)).fetchone()
+            cur = db.execute("INSERT OR IGNORE INTO ws_nodes(kind, scope, ref, workstream_id, owner_key_id, profile, "
+                             "board, session_id, session_scope, bound_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                             (kind, scope, ref, ws_id, key_id, profile, board, session_id, session_scope, now))
+            owner = db.execute("SELECT workstream_id FROM ws_nodes WHERE kind=? AND scope=? AND ref=?",
+                               (kind, scope, ref)).fetchone()
             if owner["workstream_id"] != ws_id:
-                raise ToolError("conflict", f"{kind} {ref} already belongs to another workstream; it stays there. "
-                                            "Nothing was changed.")
+                raise ToolError("conflict", f"{kind} {ref} in scope {scope} already belongs to another workstream; "
+                                            "it stays there. Nothing was changed.")
             db.execute("UPDATE workstreams SET last_seen=?, expires_at=? WHERE id=?",
                        (now, now + WS_IDLE_DAYS * 86400, ws_id))
         return {"bound": True, "new": cur.rowcount == 1}
+
+    def ws_reserve(self, ws_id: str, key_id: str, idem: str, profile: str) -> bool:
+        """Reserve a start request for this workstream before the gateway is called.
+
+        Returns True when this call created the reservation, False when the same workstream and key already
+        held it (a retry). A reservation held by another workstream or key is refused.
+        """
+        now = time.time()
+        with self._session() as db:
+            cur = db.execute("INSERT OR IGNORE INTO ws_admissions(idem, workstream_id, owner_key_id, profile, reserved_at) "
+                             "VALUES (?,?,?,?,?)", (idem, ws_id, key_id, profile, now))
+            row = db.execute("SELECT workstream_id, owner_key_id, profile FROM ws_admissions WHERE idem=?",
+                             (idem,)).fetchone()
+            if row["workstream_id"] != ws_id or row["owner_key_id"] != key_id or row["profile"] != profile:
+                raise ToolError("conflict", "this request_key is already reserved by another workstream. Nothing was "
+                                            "changed; use a new request_key.")
+        return cur.rowcount == 1
+
+    def ws_release(self, ws_id: str, idem: str) -> None:
+        """Drop a reservation that this call created but that never admitted a run for this workstream."""
+        with self._session() as db:
+            db.execute("DELETE FROM ws_admissions WHERE idem=? AND workstream_id=? AND run_id IS NULL",
+                       (idem, ws_id))
+
+    def ws_admitted(self, idem: str, run_id: str) -> None:
+        """Record which run the reservation admitted (audit only; membership is ws_bind)."""
+        with self._session() as db:
+            db.execute("UPDATE ws_admissions SET run_id=? WHERE idem=? AND run_id IS NULL", (run_id, idem))
 
     def run_sessions(self, run_ids: list[str], key_id: str | None = None) -> dict[str, dict[str, Any]]:
         """{run_id: session_brief} for runs that were started under a registered session (others are absent).

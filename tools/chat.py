@@ -220,8 +220,8 @@ WORKSTREAM = {"type": "string", "pattern": WS_ID_PATTERN,
 def _bind_run(box, ws_id, ctx, run_id, session_id, scope) -> dict:
     info = {"id": ws_id, "session_scope": scope}
     try:
-        res = box.ws_bind(ws_id, ctx.principal.id, "run", run_id, profile=ctx.profile, session_id=session_id,
-                          session_scope=scope)
+        res = box.ws_bind(ws_id, ctx.principal.id, "run", run_id, scope=ctx.profile, profile=ctx.profile,
+                          session_id=session_id, session_scope=scope)
         return {**info, "bound": True, "run_id": run_id, "new": res["new"]}
     except ToolError as exc:
         return {**info, "bound": False, "run_id": run_id, "reason": exc.code, "note": exc.message}
@@ -334,7 +334,17 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
         base["forced"] = forced
     if not client_session:
         base["hint"] = REGISTER_HINT
-    run, replayed = _start_run(ctx, body, idempotency_key(ctx.principal.id, ctx.profile, request_key))
+    idem = idempotency_key(ctx.principal.id, ctx.profile, request_key)
+    reserved_new = False
+    if workstream:
+        # Reserve before the gateway call: only the workstream that reserved this request_key may later bind its run.
+        reserved_new = box_ws.ws_reserve(workstream, ctx.principal.id, idem, ctx.profile)
+    try:
+        run, replayed = _start_run(ctx, body, idem)
+    except Exception:
+        if workstream and reserved_new:
+            box_ws.ws_release(workstream, idem)
+        raise
     if run is None:
         return {**base, "status": "start_unconfirmed", "reason": replayed, "watch": {"registered": False, "reason": "no run_id"},
                 "next": UNCONFIRMED_NEXT}
@@ -342,7 +352,16 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
     out = {**base, "run_id": run_id, "status": str(run.get("status") or "queued"),
            **({"replayed": True} if replayed else {})}
     if workstream:
-        out["workstream"] = _bind_run(box_ws, workstream, ctx, run_id, session_id, scope)
+        if replayed and reserved_new:
+            # The gateway answered with a run admitted before this workstream asked for it: no implicit claim.
+            box_ws.ws_release(workstream, idem)
+            out["workstream"] = {"id": workstream, "session_scope": scope, "bound": False, "run_id": run_id,
+                                 "reason": "replayed_not_admitted_with_workstream",
+                                 "note": "this request_key was admitted before without this workstream; the run was "
+                                         "not linked. Use a new request_key for a new message."}
+        else:
+            box_ws.ws_admitted(idem, run_id)
+            out["workstream"] = _bind_run(box_ws, workstream, ctx, run_id, session_id, scope)
     notes: list[str] = []
     try:
         out["watch"] = _register_watch(ctx, run_id, session_id, client_session)

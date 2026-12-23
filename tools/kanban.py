@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import time
 
 from ..adapters import kanban_scope as KS
 from ..adapters import listing as L
@@ -187,8 +186,9 @@ def kanban_assignees(ctx, board=None):
               "is the worker's whole brief: it does not see your conversation. Follow the task with kanban_show "
               "(status, comments, runs) and kanban_log (worker log); the worker's turn appears in agents_live, not "
               "in runs_active. Use idempotency_key so a retry never creates a second task; dry_run shows the plan. "
-              "workstream: optional; links the card to that workstream only when this call created it (an "
-              "idempotency hit on a card that already existed is not linked and says so)."),
+              "workstream: optional; the card made by this call is linked to that workstream on the board the native "
+              "board list resolves (explicit board, or the one it marks current). workstream cannot be combined with "
+              "idempotency_key (refused, nothing created)."),
           properties={"board": BOARD, "title": {"type": "string", "minLength": 1, "maxLength": 300},
                       "body": {"type": "string", "description": "The full brief for the worker: goal, limits, what to report back"},
                       "assignee": {"type": "string", "description": "Profile that should do the work (see kanban_assignees)"},
@@ -204,7 +204,8 @@ def kanban_assignees(ctx, board=None):
                                  "description": "Skill names the worker should load for this task"},
                       "workstream": {"type": "string", "pattern": WS_ID_PATTERN,
                                      "description": "Optional workstream id: a new id creates it for this key, a known id "
-                                                    "of this key adds the card to it. Members are exact cards only."}},
+                                                    "of this key adds the card to it. Members are exact cards only. "
+                                                    "Not usable with idempotency_key."}},
           required=["title"])
 def kanban_create(ctx, title, board=None, body=None, assignee=None, parents=None, priority=None, triage=False,
                   tenant=None, idempotency_key=None, skills=None, workstream=None):
@@ -217,48 +218,73 @@ def kanban_create(ctx, title, board=None, body=None, assignee=None, parents=None
                                          "Nothing was created.")
         for pid in parents or []:
             KS.require_own_task(ctx, pid, board)
-    box, ws_plan = None, None
+    scope_board = None
+    box = None
     if workstream:
+        if idempotency_key:
+            # Hermes create returns only the id, not whether it created the card or returned an existing one.
+            # A created-vs-existing claim cannot be proven, so the link is refused before any write (no timestamp guess).
+            raise ToolError("invalid_arguments", "workstream cannot be combined with idempotency_key: the native create "
+                                                 "does not report whether it made the card or returned an existing "
+                                                 "one, so the link cannot be proven. Nothing was created. Create "
+                                                 "without idempotency_key, or without workstream.")
+        scope_board = _resolve_board(board)      # canonical native board, resolved before anything is written
+        board = scope_board
         box = get_inbox(ctx.settings)
-        if ctx.dry_run:
-            ws_plan = {"workstream": {**box.ws_probe(workstream, ctx.principal.id), "would_bind": "card after creation"}}
-        else:
-            box.ws_open(workstream, ctx.principal.id, ctx.principal.name)   # refuses before any card is created
+    ws_plan = None
+    if workstream and ctx.dry_run:
+        ws_plan = {"workstream": {**box.ws_probe(workstream, ctx.principal.id), "board": scope_board,
+                                  "would_bind": "card after creation"}}
+    elif workstream:
+        box.ws_open(workstream, ctx.principal.id, ctx.principal.name)   # refuses before any card is created
     argv = ["create", title]
     add_opts(argv, assignee=assignee, parent=parents, priority=priority, triage=triage, tenant=tenant,
              idempotency_key=idempotency_key, skill=skills, created_by=_author(ctx))
     if body:
         argv += ["--body-file", "-"]
     argv.append("--json")
-    started = int(time.time())
     res = _write(ctx, "create task", argv, board, stdin=body or None, json_out=True)
     if ws_plan is not None:
         return {**res, **ws_plan}
     if workstream and not ctx.dry_run:
-        res["workstream"] = _bind_card(ctx, box, workstream, res, board, assignee, idempotency_key, started)
+        res["workstream"] = _bind_card(ctx, box, workstream, res, scope_board)
     return res
 
 
-def _bind_card(ctx, box, ws_id, res, board, assignee, idempotency_key, started) -> dict:
-    """Link the card this call created. A card that existed before the call (idempotency hit) is not linked."""
-    info = {"id": ws_id}
+def _resolve_board(board: str | None) -> str:
+    """The canonical, existing, non-archived board slug the native CLI reports. Fails closed.
+
+    An explicit slug must be one the native board list reports. Without a slug, the one the native list marks
+    as current is used, and then passed explicitly to the create, so no later alias lookup can differ.
+    """
+    try:
+        listed = cli_json(["kanban", "boards", "list", "--json"], None, 30)
+    except Exception as exc:  # noqa: BLE001
+        raise ToolError("board_unresolved", f"the native board list is unavailable ({type(exc).__name__}); "
+                                            "nothing was created") from exc
+    rows = listed if isinstance(listed, list) else (listed or {}).get("boards", [])
+    slugs = {r.get("slug"): r for r in rows if isinstance(r, dict) and r.get("slug")}
+    if board:
+        if board not in slugs:
+            raise ToolError("board_unresolved", f"board {board!r} is not a native, non-archived board; nothing was created")
+        return board
+    current = [s for s, r in slugs.items() if r.get("is_current") is True]
+    if len(current) != 1:
+        raise ToolError("board_unresolved", "the native board list does not name exactly one current board; pass "
+                                            "board explicitly. Nothing was created.")
+    return current[0]
+
+
+def _bind_card(ctx, box, ws_id, res, scope_board) -> dict:
+    """Link the card this create call made. Only reached without idempotency_key, where the native create always
+    inserts a new card, so the returned id is a card this call created. No timestamp is compared."""
+    info = {"id": ws_id, "board": scope_board}
     result = res.get("result") if isinstance(res, dict) else None
-    tid = None
-    if isinstance(result, dict):
-        tid = result.get("id") or result.get("task_id") or (result.get("task") or {}).get("id")
+    tid = result.get("id") if isinstance(result, dict) else None
     if not tid:
         return {**info, "bound": False, "reason": "no_card_id", "note": "the create result named no task; nothing was linked"}
-    if idempotency_key:
-        try:
-            created = int(cli_json(_base(board) + ["show", tid, "--json"], None, 30)["task"]["created_at"])
-        except Exception as exc:  # noqa: BLE001 - the card exists; report instead of guessing
-            return {**info, "bound": False, "card_id": tid, "reason": type(exc).__name__,
-                    "note": "could not read the card's creation time; nothing was linked"}
-        if created < started:
-            return {**info, "bound": False, "card_id": tid, "reason": "idempotency_hit_existing_card",
-                    "note": "this card existed before the call; it was not linked to the workstream"}
     try:
-        box.ws_bind(ws_id, ctx.principal.id, "card", tid, profile=assignee, board=board or "current")
+        box.ws_bind(ws_id, ctx.principal.id, "card", tid, scope=scope_board, board=scope_board)
         return {**info, "bound": True, "card_id": tid}
     except ToolError as exc:
         return {**info, "bound": False, "card_id": tid, "reason": exc.code, "note": exc.message}
