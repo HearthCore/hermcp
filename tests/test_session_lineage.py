@@ -176,7 +176,7 @@ def test_two_compression_continuations_are_ambiguous_and_fail_closed(tmp_path):
     )
     res = SL.resolve(db, "P")
     assert res.status == SL.AMBIGUOUS
-    assert res.delegates == ()
+    assert _ids(res) == ((), ())
 
 
 def test_self_parent_cycle_is_ambiguous_not_an_infinite_walk(tmp_path):
@@ -209,6 +209,43 @@ def test_unreadable_model_config_fails_closed(tmp_path):
     assert res.delegates == ()
 
 
+def test_invalid_child_marker_blocks_ambiguous_lineage(tmp_path):
+    db = _db(
+        tmp_path,
+        [
+            ("P", None, "cli", "compression", {}),
+            ("BAD", "P", "cli", None, {"_reset_from": ["P"]}),
+            ("D", "P", "subagent", None, {"_delegate_from": "P"}),
+        ],
+    )
+    res = SL.resolve(db, "P")
+    assert res.status == SL.UNREADABLE
+    assert _ids(res) == ((), ())
+
+
+def test_tool_and_conflicting_delegate_markers_are_excluded(tmp_path):
+    db = _db(
+        tmp_path,
+        [
+            ("P", None, "cli", "compression", {}),
+            ("T", "P", "tool", None, {"_delegate_from": "P"}),
+            ("F", "P", "subagent", None, {"_delegate_from": "P", "_branched_from": "P"}),
+        ],
+    )
+    res = SL.resolve(db, "P")
+    assert res.status == SL.OK
+    assert _ids(res) == (("P",), ())
+
+
+def test_invalid_native_row_type_fails_closed(tmp_path):
+    db = _db(tmp_path, [("P", None, "cli", None, {})])
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE sessions SET started_at='invalid' WHERE id='P'")
+    res = SL.resolve(db, "P")
+    assert res.status == SL.UNREADABLE
+    assert _ids(res) == ((), ())
+
+
 def test_missing_or_garbage_database_fails_closed(tmp_path):
     assert SL.resolve(tmp_path / "absent.db", "P").status == SL.UNREADABLE
     garbage = tmp_path / "state.db"
@@ -237,7 +274,7 @@ def test_bounded_children_report_truncation(tmp_path, monkeypatch):
     monkeypatch.setattr(SL, "MAX_CHILDREN", 2)
     res = SL.resolve(db, "P")
     assert res.status == SL.TRUNCATED
-    assert res.delegates == ()
+    assert _ids(res) == ((), ())
 
 
 # -- replay / restart --------------------------------------------------------------------------------------------
