@@ -229,7 +229,7 @@ MODE = {"type": "string", "enum": list(MODES), "default": "queue",
           required=["message"])
 def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, mode="queue", client_session=None,
               force=False, model=None, provider=None, model_options=None, named_chat=None,
-              _wait_stated=False):
+              _explicit_wait: bool | None = None):
     started = time.monotonic()
     require_served(ctx.profile)
     _resolve_session(ctx, client_session)
@@ -306,10 +306,16 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
         out["watch"] = {"registered": False, "reason": f"{type(exc).__name__}"}
     if mode == "interrupt":
         out["interrupt"] = _interrupt_after_start(ctx, session_id, run_id, replayed)
-    window = 0.0 if _wait_stated else START_OBSERVE
+    # wait_seconds means "wait for the ANSWER"; the start observation then steps aside so the two windows
+    # never add up. An MCP call always carries the schema's default 0, so a caller that passed a value is
+    # recognised by the value itself (`_explicit_wait` only exists for direct handler calls and tests).
+    explicit_wait = _explicit_wait if _explicit_wait is not None else int(wait_seconds or 0) > 0
+    window = 0.0 if explicit_wait else START_OBSERVE
     try:
         wait = max(0, min(int(wait_seconds or 0), MAX_WAIT))
-        _observe(ctx, out, wait, started, window, stranded=_queued_ahead(ctx, session_id, run_id, mode, out))
+        hard_end = started + TOOL_BUDGET - STATUS_TIMEOUT
+        _observe(ctx, out, wait, started, window, stranded=_queued_ahead(ctx, session_id, run_id, mode, out),
+                 hard_end=hard_end)
     except Exception as exc:  # noqa: BLE001
         notes.append(f"status check failed ({type(exc).__name__}); the run was started: read it with chat_run_status")
     if notes:
@@ -538,6 +544,14 @@ def _queued_ahead(ctx, session_id, run_id, mode, out) -> dict | None:
             "run_ids": [t["run_id"] for t in ahead if t.get("run_id")]}
 
 
+def _delta_has_text(event: dict) -> bool:
+    """True only for a `message.delta` that actually carries text (field present, non-empty, a string)."""
+    text = event.get("delta")
+    if text is None:
+        text = event.get("text")
+    return isinstance(text, str) and bool(text.strip())
+
+
 def _describe(event: dict) -> dict | None:
     """The public, reduced form of one run event — NEVER its text, tool arguments or previews.
 
@@ -631,7 +645,8 @@ def _approval_from_event(ctx, out: dict, event: dict) -> None:
         out["approval"] = {"request_id": pend["request_id"], "choices": pend["choices"]}
 
 
-def _observe(ctx, out: dict, wait: int, started: float, window: float = 0.0, stranded: dict | None = None) -> None:
+def _observe(ctx, out: dict, wait: int, started: float, window: float = 0.0, stranded: dict | None = None,
+             hard_end: float | None = None) -> None:
     """Fill `out["status"]`, `out["start"]` and (if asked) the wait, inside the call budget.
 
     One status read right after the start (session_id, state) and then — when nothing is ahead of the run in
@@ -677,56 +692,76 @@ def _observe(ctx, out: dict, wait: int, started: float, window: float = 0.0, str
     if queued_ahead:
         out["start"] = _start_result("queued", window, ahead=stranded,
                                      detail="the gateway still has it queued behind another turn of this session")
+    elif window <= 0:
+        # an explicit wait owns the budget: no stream is opened, only the status the loop above already read
+        out["start"] = _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},
+                                     stream="status",
+                                     detail="wait_seconds is set: the start is read from the status, the answer "
+                                            "from the wait")
     else:
-        _observe_stream(ctx, out, started, window)
+        _observe_stream(ctx, out, started, window, hard_end=hard_end)
 
 
-def _observe_stream(ctx, out: dict, started: float, window: float) -> None:
-    """Watch `GET /v1/runs/{id}/events` for the start evidence, bounded by `window` and the call budget."""
+def _observe_stream(ctx, out: dict, started: float, window: float, hard_end: float | None = None) -> None:
+    """Watch `GET /v1/runs/{id}/events` for the start evidence, bounded by `window` and the call budget.
+
+    `hard_end` is the absolute monotonic time the whole `chat_send` call may still spend (the tool budget
+    minus a reserve); the stream open, every intermediate status read and the closing status read draw on
+    the same deadline, so queue/admission time already spent cannot be added on top of the observation.
+    """
     run_id, t0 = out["run_id"], time.monotonic()
+    budget_end = hard_end if hard_end is not None else started + TOOL_BUDGET - STATUS_TIMEOUT
+    end = min(t0 + window, budget_end)
+    if end - t0 <= 0:
+        # nothing left: do not open a connection, do not block on a status read
+        out["start"] = _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},
+                                     detail="the tool budget was spent before the start could be observed",
+                                     unverified=True)
+        return
+
+    def _left(cap: float = STATUS_TIMEOUT) -> float:
+        """Seconds this call may still spend on one blocking request."""
+        return max(0.0, min(cap, budget_end - time.monotonic()))
+
     status, stream = hapi.event_stream(ctx.settings, f"/v1/runs/{run_id}/events", profile=ctx.profile,
-                                       timeout=STATUS_TIMEOUT)
+                                       timeout=max(0.5, min(STATUS_TIMEOUT, _left() or 0.5)))
     if stream is None:
         code = "unavailable" if status is None else f"HTTP {status}"
-        out["start"] = _start_result("not_confirmed", window, stream=f"unavailable ({code})",
+        out["start"] = _start_result("not_confirmed", round(end - t0, 1), stream=f"unavailable ({code})",
                                      detail="the run's event stream could not be read, so the start evidence is missing")
         return
-    events: list = []
-    pending_delta: dict | None = None          # a text frame held back so a progress frame of the same
-                                               # read (a tool that just started) decides first
     saw_activity = False
+    evidence: dict | None = None               # the ONE decisive frame that proved the start (name + seq)
 
-    def flush_delta() -> None:
-        nonlocal pending_delta
-        if pending_delta is not None and len(events) < 12:
-            events.append(pending_delta)
-        pending_delta = None
-
-    def finish(state: str, name: str | None = None, error=None, seen: dict | None = None) -> dict:
-        """Close the decision with the status the gateway reports NOW (it is authoritative).
+    def finish(state: str, name: str | None = None, error=None, seen: dict | None = None,
+               evidence: dict | None = None) -> dict:
+        """Close the decision with the frame that ended it; the status read only enriches the answer.
 
         The native gateway publishes the terminal status *before* it emits the terminal event
-        (`_set_run_status(...)` then `run.put_event(run.completed|failed)`, `_execute_run`), so the event
-        itself is already proof that the run ended; the status read only enriches the answer (served
-        model, error, output) and can never talk a terminal event back down to "unconfirmed".
+        (`_set_run_status(...)` then `run.put_event(run.completed|failed)`, `_execute_run`), so a terminal
+        frame is already proof that the run ended: the status read cannot talk it back down, and it must not
+        leave a stale queued/running `status` beside a terminal state either. `run.completed` is the only
+        frame that ends a run *successfully*; failed/cancelled/stopped/interrupted end it as a failure.
         """
-        flush_delta()
         code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile,
-                                       timeout=STATUS_TIMEOUT)
+                                       timeout=max(0.5, min(STATUS_TIMEOUT, _left() or 0.5)))
         summary = _status_summary(st) if code == 200 and isinstance(st, dict) else {}
         status = str(summary.get("status") or "")
-        if status.lower() in DONE:
-            state = "failed" if status in ("failed", "interrupted") else "finished"
+        if status.lower() in DONE:                       # the status names the exact terminal cause; it wins
+            state = "finished" if status == "completed" else "failed"
+        elif name and name != "run.completed":
+            status = ""                                  # a terminal frame outranks a stale non-terminal status
         if state in ("finished", "failed") and st:
             error = error or (_bounded_error((st or {}).get("error")) or None)
             for k in ("output", "runtime"):
                 if st.get(k) is not None:
                     out[k] = st[k]
-        elif state == "waiting_for_approval":
-            if status == "waiting_for_approval":
-                _approval_view(ctx, out, st)
+        elif state == "waiting_for_approval" and status == "waiting_for_approval":
+            _approval_view(ctx, out, st)
         if status:
             out["status"] = status
+        elif name:
+            out["status"] = name.split(".", 1)[1] if "." in name else name   # keep status and state consistent
         # the terminal frame carries the same served runtime as the status (`_finish(..., runtime=...)`
         # publishes both); an older/pending status must not hide what the frame already proved
         for key in ("served_model", "served_provider", "served_model_known"):
@@ -734,92 +769,96 @@ def _observe_stream(ctx, out: dict, started: float, window: float) -> None:
                 summary[key] = seen[key]
         if name:
             summary["last_event"] = name
-        return _start_result(state, window, events=events, status=summary, stream="events", error=error)
+        return _start_result(state, window, evidence=evidence, status=summary, stream="events", error=error)
 
     try:
-        end = min(t0 + window, started + TOOL_BUDGET - STATUS_TIMEOUT)
         for event in stream.events(OBSERVE_STEP, deadline=end):
             seen = _describe(event) or {"event": ""}
             name = seen.get("event") or ""
+            frame_run = event.get("run_id")
+            if isinstance(frame_run, str) and frame_run != run_id:
+                continue                       # another run's frame: never this run's evidence
             if name == "message.delta":
-                # A delta is text output: the agent is answering, and the text is never copied. It is the
-                # WEAKEST activity signal, so it never ends the observation by itself — a provider failure can
-                # follow it milliseconds later (`run.failed`), and reporting "started" first would be wrong.
+                # A delta is text output: it only counts when it actually carries text, and the text is never
+                # copied. It is the WEAKEST signal, so it never ends the observation by itself — a provider
+                # failure can follow it milliseconds later (`run.failed`).
+                if _delta_has_text(event):
+                    saw_activity = True
+                    evidence = evidence or {"event": name, "seq": seen.get("seq")}
+                continue
+            if name in STARTED_EVENTS:
                 saw_activity = True
-                if pending_delta is None and not events:
-                    pending_delta = seen
-                elif len(events) < 12:
-                    events.append(seen)
-            elif name.endswith(".completed") and name != "run.completed":
-                continue                       # progress noise (tool.completed, subagent.completed): not the
-                                               # evidence this call needs. `run.completed` is the terminal one.
-            elif name in ("run.running", "run.queued", "run.started"):
-                continue                       # lifecycle noise: the run exists, which the answer already says
-            elif name == "run.completed":
-                flush_delta()
-                events.append(seen)
-                out["start"] = finish("finished", name, seen=seen)
+                evidence = evidence or {"event": name, "seq": seen.get("seq"), **(
+                    {"tool": seen["tool"]} if seen.get("tool") else {})}
+                if time.monotonic() - t0 >= FIRST_ACTIVITY_GRACE:
+                    break
+                continue
+            if name == "run.completed":
+                out["start"] = finish("finished", name, seen=seen,
+                                      evidence=evidence or {"event": name, "seq": seen.get("seq")})
                 return
-            elif name in PERMISSION_EVENTS:
-                flush_delta()
-                events.append(seen)
+            if name in PERMISSION_EVENTS:
                 if name == "approval.request":
                     _approval_from_event(ctx, out, event)
-                out["start"] = finish("waiting_for_approval", name, seen=seen)
+                out["start"] = finish("waiting_for_approval", name, seen=seen,
+                                      evidence=evidence or {"event": name})
                 return
-            elif name in ("run.failed", "run.interrupted"):
-                flush_delta()
-                events.append(seen)
-                out["start"] = finish("failed", name, seen.get("error"), seen=seen)
+            if name in ("run.failed", "run.interrupted", "run.cancelled"):
+                frame_ev = {"event": name, "seq": seen.get("seq")}
+                for key in ("error", "reason"):
+                    if seen.get(key):
+                        frame_ev[key] = seen[key]
+                out["start"] = finish("failed", name, seen.get("error"), seen=seen, evidence=frame_ev)
                 return
-            elif name == "replay.truncated":
+            if name == "replay.truncated":
                 out["start"] = _start_result(
                     "not_confirmed", window, stream="events",
                     detail="the gateway no longer replays this run's start, so the evidence is missing",
                     unverified=True)
                 return
-            else:                              # tool.started, reasoning.available, message.interim, subagent.start
-                flush_delta()
-                saw_activity = True
-                if len(events) < 12:
-                    events.append(seen)
-                if time.monotonic() - t0 >= FIRST_ACTIVITY_GRACE:
-                    break
+            # everything else (tool.completed, subagent.completed, run.running/queued/started, an unknown or
+            # empty event name, another run's frame) is noise: it never confirms, and its name is not echoed
             if time.monotonic() >= end:
                 break
     except Exception:  # noqa: BLE001 - a broken stream is a missing signal, never a failed send
         pass
     finally:
         stream.close()                   # detaching the observer never stops the run
-    flush_delta()
+    if _left() <= 0:                     # no budget left: do not block on another request
+        out["start"] = _start_result("started" if saw_activity else "not_confirmed", round(end - t0, 2),
+                                     evidence=evidence, stream="events",
+                                     detail=None if saw_activity else
+                                     "the tool budget was spent before a closing status could be read")
+        return
     code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile,
-                                   timeout=STATUS_TIMEOUT)
+                                   timeout=max(0.5, min(STATUS_TIMEOUT, _left())))
     summary = _status_summary(st) if code == 200 and isinstance(st, dict) else {}
     status = str(summary.get("status") or out.get("status") or "")
     if status.lower() in DONE:
         out["status"] = status
-        out["start"] = _start_result("failed" if status in ("failed", "interrupted") else "finished", window,
-                                     events=events, status=summary, stream="events",
+        out["start"] = _start_result("finished" if status == "completed" else "failed", window,
+                                     evidence=evidence, status=summary, stream="events",
                                      error=_bounded_error((st or {}).get("error")) or None)
         return
     if status == "waiting_for_approval":
         out["status"] = status
         _approval_view(ctx, out, st)
-        out["start"] = _start_result("waiting_for_approval", window, events=events, status=summary, stream="events")
+        out["start"] = _start_result("waiting_for_approval", window, evidence=evidence, status=summary,
+                                     stream="events")
         return
-    if saw_activity or events:
-        out["start"] = _start_result("started", window, events=events, status=summary, stream="events")
+    if saw_activity:
+        out["start"] = _start_result("started", window, evidence=evidence, status=summary, stream="events")
         return
-    out["start"] = _start_result("not_confirmed", window, events=[], status=summary, stream="events")
+    out["start"] = _start_result("not_confirmed", window, evidence=None, status=summary, stream="events")
 
 
-def _start_result(state: str, window: float, *, events=None, status=None, stream="status", error=None,
+def _start_result(state: str, window: float, *, evidence=None, status=None, stream="status", error=None,
                   detail=None, ahead=None, unverified=False) -> dict:
     """The uniform `start` block: what the start evidence says, never content of the run."""
     res: dict = {"state": state, "observed_seconds": round(max(0.0, window), 1), "evidence": stream,
                  "served_model": None, "served_model_known": False}
-    if events is not None:
-        res["events"] = events[:12]
+    if evidence:
+        res["frame"] = evidence                   # the ONE decisive frame (name + seq [+ tool])
     if ahead is not None:
         res["ahead"] = ahead
     for key in ("status", "last_event", "served_model", "served_provider", "served_model_known"):

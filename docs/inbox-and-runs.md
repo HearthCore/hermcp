@@ -322,23 +322,30 @@ provider error can surface after `chat_send` already answered. Hermcp therefore 
 
 | `start.state` | Evidence | Meaning for the caller |
 |---|---|---|
-| `started` | `tool.started`, `reasoning.available`, `message.interim`, `subagent.start`, or text deltas (`message.delta`) | the agent is working; no need to check the start again |
-| `failed` | `run.failed` / `run.interrupted`, or the terminal `failed` status | `start.error` (as the gateway already redacted it) says why; a retry is the caller's decision |
+| `started` | exact `tool.started`, `reasoning.available`, `message.interim`, `subagent.start`, or a `message.delta` that carries non-empty text | the agent is working; no need to check the start again |
+| `failed` | `run.failed` / `run.interrupted` / `run.cancelled`, or the terminal status (`failed`, `interrupted`, `cancelled`, `stopped`, `error`) | `start.error` (as the gateway already redacted it) says why; a retry is the caller's decision. A cancelled or stopped run is a failure state, never `finished` |
 | `waiting_for_approval` | `approval.request` / `clarify.request`, or the status | a person must answer (`chat_run_approval`); the prompt itself stays behind the `approvals` scope |
-| `finished` | `run.completed`, or the terminal status | the run was quicker than the observation; `output` is there |
+| `finished` | only `run.completed` (or the terminal `completed` status) | the run was quicker than the observation; `output` is there |
 | `queued` | nothing, and a turn of the same session still runs/queues ahead | nothing to confirm yet, nothing to resend — **the observation is skipped** for a known queued-behind run |
-| `not_confirmed` | no activity in the window, or the stream is missing/truncated | accepted, do **not** resend; `chat_run_status` later. `start.evidence` says whether the stream answered |
+| `not_confirmed` | no recognised activity in the window, or the stream is missing/truncated | accepted, do **not** resend; `chat_run_status` later. `start.evidence` says whether the stream answered |
 
 - `not_confirmed` is not `start_unconfirmed`: the latter means the acceptance itself is unknown (no `run_id`).
-- The stream carries agent output, tool previews and approval prompts, so only a fixed vocabulary leaves hermcp:
-  event name, position, the tool **name** of a started tool, and the bounded redacted error of a failure. Response
-  text, tool arguments, previews and approval command/description never enter the result (the #159 permission
-  filter decides on the approval view, as everywhere else).
+- **Only exact, recognised events count.** Progress noise (`tool.completed`, `subagent.completed`,
+  `run.running`/`queued`/`started`), an unknown or empty event name, a `message.delta` without text, or a frame
+  whose `run_id` is another run never confirm a start — and their names are never echoed into the result.
+- The stream carries agent output, tool previews and approval prompts, so `start.frame` is the **one** decisive
+  frame, reduced to a fixed vocabulary: event name, `seq`, the tool **name** of a started tool, and the bounded
+  redacted error/reason of a failure. Response text, tool arguments, previews and approval command/description
+  never enter the result (the #159 permission filter decides on the approval view, as everywhere else).
 - `start.served_model` / `start.served_provider` come only from the gateway's terminal `runtime`, which it publishes
   with the terminal event/status. Until then they are `null` with `start.served_model_known: false`; the requested
   `model`/`provider` are never echoed as the served ones (route ranking can pick another model).
-- Any `wait_seconds` the caller passes explicitly keeps its meaning: `start.observed_seconds` is then `0` and the
-  evidence comes from the status reads of the wait. Closing the observation only detaches the subscriber — it never
+- A non-zero `wait_seconds` keeps its meaning — wait for the *answer*: no stream is opened, `start.observed_seconds`
+  is `0`, and the evidence comes from the status reads of the wait. `wait_seconds=0` (the schema default) still runs
+  the bounded observation.
+- The whole observation draws on one deadline (tool budget minus a reserve): the queue/admission time already
+  spent is not added on top, the stream open and every status read use only the time that is left, and with no
+  budget left no connection is opened at all. Closing the observation only detaches the subscriber — it never
   stops the run, and a stream that cannot be read fails closed to `not_confirmed`.
 
 #### Model per run (`model`, `provider`, `model_options`)

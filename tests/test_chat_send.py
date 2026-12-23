@@ -570,11 +570,14 @@ def test_chat_send_rejects_a_malformed_client_session(rig):
 # `id: <seq>` + `data: <json>`), including the comment frames a real subscriber always sees first.
 
 def frame(seq, event, **fields):
-    return f"id: {seq}\ndata: {json.dumps({'event': event, 'run_id': 'run_1', 'timestamp': 1.0, **fields})}\n\n".encode()
+    """One wire frame; `script()` stamps the run id it is scheduled for."""
+    return f"id: {seq}\ndata: {json.dumps({'event': event, 'timestamp': 1.0, **fields})}\n\n".encode()
 
 
 def script(*frames, delay=0.0, run="run_1"):
-    GW.events[run] = [(delay, f) for f in frames]
+    """Schedule frames for one run; every frame carries that run's id, as the gateway's do."""
+    GW.events[run] = [(delay, f.replace(b'"event": "', b'"run_id": "' + run.encode() + b'", "event": "', 1))
+                      for f in frames]
 
 
 def started(rig):
@@ -590,7 +593,7 @@ def test_a_real_tool_start_confirms_the_start(rig):
     t0 = time.monotonic()
     r = started(rig)
     assert r["start"]["state"] == "started" and r["start"]["evidence"] == "events"
-    assert r["start"]["events"] == [{"seq": 0, "event": "tool.started", "tool": "terminal"}]
+    assert r["start"]["frame"] == {"seq": 0, "event": "tool.started", "tool": "terminal"}
     assert "no need to check the start" in r["start"]["next"]
     assert time.monotonic() - t0 < 6
 
@@ -644,8 +647,8 @@ def test_a_provider_failure_on_the_stream_is_reported_as_failed(rig):
     ok, r = rig.call(rig.tok(), "chat_send", message="x")
     st = r["start"]
     assert st["state"] == "failed" and st["error"] == "provider 401: invalid api key"
-    assert [e["event"] for e in st["events"]][-1] == "run.failed"
-    assert st["events"][-1].get("reason") == "provider_auth"            # the gateway's short reason code
+    assert st["frame"]["event"] == "run.failed"
+    assert st["frame"].get("reason") == "provider_auth"            # the gateway's short reason code
 
 
 def test_a_failure_status_without_any_event_is_failed_too(rig, monkeypatch):
@@ -700,13 +703,32 @@ def test_a_replay_that_lost_its_start_does_not_confirm(rig):
     assert r["start"]["state"] == "not_confirmed" and "evidence is missing" in r["start"]["detail"]
 
 
+def test_a_cancelled_run_is_not_a_finished_run(rig, monkeypatch):
+    """Cancelled/stopped ends the run as a failure state, never as a successful `finished`."""
+    monkeypatch.setattr(chat, "FIRST_ACTIVITY_GRACE", 0.2)
+    script(frame(0, "run.cancelled", interrupted=True))
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    assert r["start"]["state"] == "failed" and r["start"]["frame"]["event"] == "run.cancelled"
+    assert r["status"] != "completed"
+    assert not r["start"]["next"].startswith("It is already finished")
+
+
+def test_a_terminal_frame_beats_a_stale_running_status(rig, monkeypatch):
+    """The status read still says `running` when the terminal frame arrives: no stale status beside it."""
+    monkeypatch.setattr(chat, "FIRST_ACTIVITY_GRACE", 0.2)
+    script(frame(0, "run.failed", error="provider 500"))
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    assert r["start"]["state"] == "failed"
+    assert r["status"] == "failed"            # consistent with the terminal evidence, not the stale `queued`
+
+
 def test_terminal_evidence_before_the_observation_starts(rig, monkeypatch):
     """The run's terminal event is already in the replay when the observation subscribes."""
     monkeypatch.setattr(chat, "FIRST_ACTIVITY_GRACE", 0.3)
     script(frame(0, "run.completed", output="hi"))
     ok, r = rig.call(rig.tok(), "chat_send", message="x")
     assert r["start"]["state"] == "finished" and r["start"]["next"].startswith("It is already finished")
-    assert r["start"]["events"][-1] == {"seq": 0, "event": "run.completed"}   # the frame is named, never copied
+    assert r["start"]["frame"] == {"event": "run.completed", "seq": 0}   # the frame is named, never copied
     assert r["start"]["served_model"] is None                                 # no runtime on the status: unknown
 
 def test_a_delta_never_leaks_text_into_the_result(rig, monkeypatch):
@@ -716,16 +738,25 @@ def test_a_delta_never_leaks_text_into_the_result(rig, monkeypatch):
     ok, r = rig.call(rig.tok(), "chat_send", message="x")
     body = json.dumps(r)
     assert r["start"]["state"] == "started" and "SYNTHVALUE" not in body
-    assert r["start"]["events"] == [{"seq": 0, "event": "message.delta"}]
-    assert "text" not in json.dumps(r["start"]["events"])   # the frame is named, never copied
+    assert r["start"]["frame"] == {"event": "message.delta", "seq": 0}
+    assert "text" not in json.dumps(r["start"]["frame"])   # the frame is named, never copied
+
+
+def test_a_delta_without_text_is_not_activity(rig, monkeypatch):
+    """An empty or absent delta is no proof that the agent is working."""
+    monkeypatch.setattr(chat, "START_OBSERVE", 0.6)
+    GW.sentinel = False
+    script(frame(0, "message.delta"), frame(1, "message.delta", delta="   "))
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    assert r["start"]["state"] == "not_confirmed" and "frame" not in r["start"]
 
 
 def test_tool_previews_and_arguments_never_reach_the_result(rig):
-    script(frame(0, "tool.started", tool="terminal", preview="curl -H 'Authorization: Bearer SYNTH" + "VALUE0123456789ABCDEF'",
+    script(frame(0, "tool.started", tool="terminal", preview="curl -H 'Authorization: Bearer ***" + "VALUE0123456789ABCDEF'",
                  args={"command": "SYNTH_COMMAND"}))
     ok, r = rig.call(rig.tok(), "chat_send", message="x")
     body = json.dumps(r)
-    assert r["start"]["events"] == [{"seq": 0, "event": "tool.started", "tool": "terminal"}]
+    assert r["start"]["frame"] == {"seq": 0, "event": "tool.started", "tool": "terminal"}
     assert "SYNTH" not in body and '"preview"' not in body and '"args"' not in body
 
 
@@ -733,8 +764,8 @@ def test_an_approval_on_the_stream_is_a_state_and_needs_the_scope_for_its_prompt
     prompt = {"request_id": "rq-1", "choices": ["once", "deny"], "kind": "approval",
               "command": "rm -rf /tmp/x SYNTH_COMMAND"}
     script(frame(0, "approval.request", **prompt), delay=0.2, run="run_1")
-    # two distinct runs (each send is a new run): the same script serves both
-    GW.events["run_2"] = list(GW.events["run_1"])
+    # two distinct runs (each send is a new run): the same script serves both, each with its own run id
+    script(frame(0, "approval.request", **prompt), delay=0.2, run="run_2")
     ok, r = rig.call(rig.tok(), "chat_send", message="run it")
     assert r["start"]["state"] == "waiting_for_approval" and "approval" not in r
     assert r["approval_visible"] is False and "SYNTH_COMMAND" not in json.dumps(r)
@@ -765,25 +796,79 @@ def test_an_explicit_wait_keeps_its_meaning(rig, monkeypatch):
     assert r["start"]["observed_seconds"] == 5.0 and r["start"]["evidence"] == "events"   # schema default path
     monkeypatch.setattr(chat, "START_OBSERVE", 5.0)
     t0 = time.monotonic()
-    r = rig.send(rig.tok(), message="y", wait_seconds=2, _wait_stated=True)
+    # the real MCP route: wait_seconds is explicit and the schema default (0) is not mistaken for it
+    ok, w = rig.call(rig.tok(), "chat_send", message="y", wait_seconds=2)
     # wait_seconds means waiting for the ANSWER: the start observation stays out of the way (no 5 s window)
-    assert r["start"]["observed_seconds"] == 0.0 and r["run_id"]
-    assert r["start"]["evidence"] in ("status", "events") and time.monotonic() - t0 >= 1.5
+    assert ok and w["start"]["observed_seconds"] == 0.0 and w["run_id"]
+    assert w["start"]["evidence"] == "status" and time.monotonic() - t0 >= 1.5
+
+
+def test_an_explicit_zero_wait_still_observes_the_start(rig, monkeypatch):
+    """wait_seconds=0 is the schema default: the bounded start observation still runs."""
+    script(frame(0, "tool.started", tool="terminal"))
+    ok, r = rig.call(rig.tok(), "chat_send", message="x", wait_seconds=0)
+    assert r["start"]["observed_seconds"] == 5.0 and r["start"]["state"] == "started"
+    assert GW.event_reads == 1                          # a stream was opened for the start evidence
 
 
 def test_the_start_block_is_uniform_for_a_plain_start(rig):
     r = started(rig)
-    assert set(r["start"]) >= {"state", "observed_seconds", "evidence", "events", "served_model",
+    assert set(r["start"]) >= {"state", "observed_seconds", "evidence", "frame", "served_model",
                                "served_model_known", "next"}
     assert set(r) >= {"run_id", "session_id", "profile", "status", "watch", "request_key", "start"}
 
 
 def test_an_unrelated_event_does_not_confirm(rig, monkeypatch):
     monkeypatch.setattr(chat, "START_OBSERVE", 0.5)
+    GW.sentinel = False
     script(frame(0, "run.started"), frame(1, "subagent.completed"))
     ok, r = rig.call(rig.tok(), "chat_send", message="x")
-    assert r["start"]["state"] in ("not_confirmed", "started")   # never a false "failed"
-    assert r["start"]["state"] != "failed"
+    assert r["start"]["state"] == "not_confirmed"               # never a false "started" or "failed"
+    assert "frame" not in r["start"]                            # noise is never echoed as evidence
+
+
+def test_an_unknown_event_name_never_confirms_and_is_not_echoed(rig, monkeypatch):
+    monkeypatch.setattr(chat, "START_OBSERVE", 0.5)
+    GW.sentinel = False
+    script(frame(0, "totally.unexpected.event", note="SYNTHNOTE"))
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    assert r["start"]["state"] == "not_confirmed"
+    assert "totally.unexpected.event" not in json.dumps(r) and "SYNTHNOTE" not in json.dumps(r)
+    assert "frame" not in r["start"]
+
+
+def test_another_runs_frames_never_confirm(rig, monkeypatch):
+    """A frame whose run_id names a different run is not this run's evidence."""
+    monkeypatch.setattr(chat, "START_OBSERVE", 0.5)
+    GW.sentinel = False
+    script(frame(0, "tool.started", tool="terminal"))
+    GW.events["run_1"] = [(0.0, GW.events["run_1"][0][1].replace(b'"run_id": "run_1"', b'"run_id": "run_OTHER"'))]
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    assert r["start"]["state"] == "not_confirmed"
+
+
+def test_the_observation_never_outlives_the_tool_budget(rig, monkeypatch):
+    """Queue/admission time already spent is not added on top of the observation window."""
+    monkeypatch.setattr(chat, "START_OBSERVE", 5.0)
+    monkeypatch.setattr(chat, "TOOL_BUDGET", 1.2)      # almost all of it is gone before the stream opens
+    monkeypatch.setattr(chat, "STATUS_TIMEOUT", 0.4)
+    GW.sentinel = False                                # the stream stays open and never answers
+    t0 = time.monotonic()
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    took = time.monotonic() - t0
+    assert ok and r["run_id"] == "run_1"
+    assert took < 1.2 + 1.0                            # the hard end holds: no window + status timeout stacked
+    assert r["start"]["state"] == "not_confirmed"
+
+
+def test_a_budget_already_spent_opens_no_stream(rig, monkeypatch):
+    """With no budget left, no connection is opened and no status read blocks."""
+    monkeypatch.setattr(chat, "TOOL_BUDGET", 0.05)
+    monkeypatch.setattr(chat, "START_OBSERVE", 5.0)
+    ok, r = rig.call(rig.tok(), "chat_send", message="x")
+    assert ok and r["run_id"] == "run_1"
+    assert GW.event_reads == 0                         # fail closed without adding a blocking call
+    assert r["start"]["state"] == "not_confirmed"
 
 
 def test_a_broken_stream_never_fails_the_send(rig, monkeypatch):
