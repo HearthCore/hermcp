@@ -6,7 +6,7 @@ caller bound. This module adds ONE inheritance rule on top, and only over native
 * the ``created`` row of a card on the Kanban kernel's own board database carries
   ``creator_task_id`` when another card's agent created it (``hermes_cli.kanban_db.create_task``),
   and ``from_decompose_of`` when the card was decomposed out of a root (``kanban_db_graph``);
-* a child is linked to a workstream only when every member source it names resolves to ONE
+* a child is linked to a workstream only when every valid source it names resolves to ONE
   workstream, owned by the same key, that has not expired. Ambiguity (two workstreams, two owners)
   leaves the child unlinked.
 
@@ -27,8 +27,8 @@ Two entry points, both idempotent (``INSERT OR IGNORE`` on the member identity):
   descendants (bounded depth and count) so a parent bound after its children still links them.
 
 Bounds: :data:`MAX_DEPTH` levels, :data:`MAX_NODES` cards per walk, :data:`MAX_CANDIDATES` candidate
-rows per parent. A walk that hits a bound says so in its log line; the rest stays unlinked and can
-be picked up by a later walk. Failures read as "not linked", never as an error to the caller.
+rows per parent. A walk that hits a bound says so in its log line; the rest stays unlinked.
+Failures read as "not linked", never as an error to the caller.
 """
 
 from __future__ import annotations
@@ -91,7 +91,7 @@ def _member(db: sqlite3.Connection, board: str, card_id: str) -> sqlite3.Row | N
 def _resolve(db: sqlite3.Connection, board: str, named: list[tuple[str, str]], now: float):
     """``(workstream_id, owner_key_id, parent, via)`` when the member sources name exactly one workstream.
 
-    Zero member sources, two workstreams, two owners, an unknown, expired or foreign-owned workstream
+    An unresolved named source, two workstreams, two owners, an unknown, expired or foreign-owned workstream
     all resolve to None: the child stays unlinked.
     """
     hits = []
@@ -99,7 +99,8 @@ def _resolve(db: sqlite3.Connection, board: str, named: list[tuple[str, str]], n
         row = _member(db, board, parent)
         if row is not None:
             hits.append((row["workstream_id"], row["owner_key_id"], parent, via))
-    if not hits:
+    if not hits or len(hits) != len(named):
+        # A second unresolved provenance edge must not become an order-dependent claim.
         return None
     if len({h[0] for h in hits}) != 1 or len({h[1] for h in hits}) != 1:
         return None
@@ -110,7 +111,7 @@ def _resolve(db: sqlite3.Connection, board: str, named: list[tuple[str, str]], n
     return ws_id, owner, parent, via
 
 
-def _insert(db: sqlite3.Connection, board: str, card_id: str, ws_id: str, owner: str,
+def _insert(box, db: sqlite3.Connection, board: str, card_id: str, ws_id: str, owner: str,
             parent: str, via: str, now: float) -> bool:
     cur = db.execute(
         "INSERT OR IGNORE INTO ws_nodes(kind, scope, ref, workstream_id, owner_key_id, profile, board, "
@@ -118,7 +119,13 @@ def _insert(db: sqlite3.Connection, board: str, card_id: str, ws_id: str, owner:
         "VALUES ('card', ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?)",
         (board, card_id, ws_id, owner, board, now, parent, via),
     )
-    return cur.rowcount == 1
+    if cur.rowcount != 1:
+        return False
+    # A status/comment may already have been ingested while the root was being bound.
+    from . import workstream_events
+
+    workstream_events.replay_card_events(box, db, board=board, card_id=card_id, ws_id=ws_id)
+    return True
 
 
 def _default_inbox():
@@ -139,16 +146,17 @@ def link_created_row(board: str, card_id: str, payload: Any, *, inbox=None, now:
     now = time.time() if now is None else now
     box = inbox or _default_inbox()
     with box._session() as db:
+        db.execute("BEGIN IMMEDIATE")
         if _member(db, board, card_id) is not None:
             return False
         resolved = _resolve(db, board, named, now)
         if resolved is None:
             return False
         ws_id, owner, parent, via = resolved
-        return _insert(db, board, card_id, ws_id, owner, parent, via, now)
+        return _insert(box, db, board, card_id, ws_id, owner, parent, via, now)
 
 
-def _native_children(board: str, parent: str) -> list[tuple[str, dict]] | None:
+def _native_children(board: str, parent: str) -> tuple[list[tuple[str, dict]], bool] | None:
     """Native ``created`` rows of the board that name ``parent``, as ``(card_id, payload)`` in row order.
 
     Read-only and bounded. None when the board cannot be read, so the walk stops there (fail closed).
@@ -162,9 +170,12 @@ def _native_children(board: str, parent: str) -> list[tuple[str, dict]] | None:
         con = KE._connect(db_path)
         try:
             rows = con.execute(
-                "SELECT task_id, payload FROM task_events WHERE kind='created' AND instr(payload, ?) > 0 "
+                "SELECT task_id, payload FROM task_events WHERE kind='created' AND "
+                "CASE WHEN json_valid(payload) THEN "
+                "(json_extract(payload, '$.creator_task_id')=? OR "
+                "json_extract(payload, '$.from_decompose_of')=?) ELSE 0 END "
                 "ORDER BY id LIMIT ?",
-                (parent, MAX_CANDIDATES),
+                (parent, parent, MAX_CANDIDATES + 1),
             ).fetchall()
         finally:
             con.close()
@@ -172,13 +183,13 @@ def _native_children(board: str, parent: str) -> list[tuple[str, dict]] | None:
         log.warning("kanban lineage: board %s unreadable during walk", board)
         return None
     out: list[tuple[str, dict]] = []
-    for row in rows:
+    for row in rows[:MAX_CANDIDATES]:
         payload = _json(row["payload"])
         if row["task_id"] == parent or payload is None:
             continue
         if any(p == parent for p, _ in sources(payload)):
             out.append((row["task_id"], payload))
-    return out
+    return out, len(rows) > MAX_CANDIDATES
 
 
 def reconcile_bound_card(box, board: str, card_id: str, *, now: float | None = None) -> dict[str, int | bool]:
@@ -198,34 +209,40 @@ def reconcile_bound_card(box, board: str, card_id: str, *, now: float | None = N
     ws_id = root["workstream_id"]
     queue: deque[tuple[str, int]] = deque([(card_id, 0)])
     seen = {card_id}
+    attempts = 1
     while queue:
         node, depth = queue.popleft()
         if depth >= MAX_DEPTH:
             stats["truncated"] = True
             continue
-        children = _native_children(board, node)
-        if children is None:
+        result = _native_children(board, node)
+        if result is None:
             break
+        children, candidates_truncated = result
+        stats["truncated"] = stats["truncated"] or candidates_truncated
         for child, payload in children:
             if child in seen:
                 continue
-            if len(seen) >= MAX_NODES:
+            if attempts >= MAX_NODES:
                 stats["truncated"] = True
                 break
-            seen.add(child)
+            attempts += 1
             with box._session() as db:
+                db.execute("BEGIN IMMEDIATE")
                 existing = _member(db, board, child)
                 if existing is not None:
                     if existing["workstream_id"] == ws_id:
+                        seen.add(child)
                         queue.append((child, depth + 1))
                     continue
                 resolved = _resolve(db, board, [(p, v) for p, v in sources(payload) if p != child], now)
                 if resolved is None or resolved[0] != ws_id:
                     continue
                 _, owner, parent, via = resolved
-                if _insert(db, board, child, ws_id, owner, parent, via, now):
+                if _insert(box, db, board, child, ws_id, owner, parent, via, now):
                     stats["linked"] += 1
-            queue.append((child, depth + 1))
+                    seen.add(child)
+                    queue.append((child, depth + 1))
     if stats["linked"] or stats["truncated"]:
         log.info("kanban lineage: %s linked=%s truncated=%s", card_id, stats["linked"], stats["truncated"])
     return stats
