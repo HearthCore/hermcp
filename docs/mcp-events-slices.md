@@ -39,6 +39,7 @@ Each slice owns its new producer, registrations and tests. The only allowed edit
 |---|---|---|
 | #130 session | `Session registration`: `session_turn` with `profile, session_id` | One hook registration in `__init__.py:register` for the existing visible-turn completion path (must cover native Kanban return turns); not the run watcher. |
 | #131 approval | `Approval registrations`: `approval_session` with `profile, session_id`, and `approval_id` with `approval_id` | Calls to the slice producer only on successful transitions in `adapters/inbox_store.py:open_approval`, `settle_approval` and `close_run_approvals`, inside their existing write transactions. |
+| #172 workstream | `Workstream registration`: `workstream` with `workstream_id` (no optional keys) | Projection calls in `adapters/inbox_store.py`: `push_system` and the watcher's lost-run row (`project_run_terminal`), `append_typed_event` (`project_typed`), and `upsert_subscription` (`enqueue_catchup`), each inside its existing write transaction. |
 | #132 Kanban | `Kanban registration`: `kanban_card` with `board, card_id`; an exact status variant can add `to_status` in the same slot | None. The kernel has no complete observer for status transitions and comments (see below), so the integration owner's `task_events` ingestion adapter, driven by the existing Run Watcher tick, is the call site; the slice only implements the producer it calls. Do not substitute the MCP write wrappers: those would miss native transitions. |
 
 The integration owner owns this document and all other shared code, persistence/migration, and shared tests. Rebase slice branches on the updated `bot/hermcp-events-integration`; slice PRs target that branch and list their exact shared changes. Merge order is **session (#130) → approval (#131) → Kanban (#132)**. No merge to main or deploy.
@@ -64,6 +65,23 @@ The producer receives `board`, `card_id`, `kind` (the kernel event kind), `event
 ### Optional filter keys (shared selector rule)
 
 `validated_selector` requires a kind's declared `keys` to be present exactly and lets the kind's own `validate_selector` decide which additional keys are legal and whether their values are valid. A slice that declares an optional filter key must therefore also reject any key it does not declare, or the shared layer will pass it through. The delivery worker matches an event filed under exactly the subscription's key set: a filtered subscription receives only its own variant, a plain subscription keeps exact equality. A producer that wants a filtered subscription to receive an event must file that event under the filtered variant as well as the plain one.
+
+### Workstream updated events (#172, S4)
+
+One opt-in typed event, `hermes.workstream.updated`, under the exact selector kind `workstream` (keys: `workstream_id` only). A subscriber subscribes once per workstream and hears about its **direct members** only:
+
+- `member_kind=run`: a watched run of the workstream reaching `completed`, `failed`, `cancelled`, `interrupted` or `lost` (the watcher's own terminal rows, `origin='watcher'`).
+- `member_kind=card`: a Kanban card of the workstream with status `status_changed` or `comment_added` (the Kanban slice's events, filed under the card's `(board, card_id)`).
+- `member_kind=approval`: a run-bound approval of a member run with status `requested`, `decided`, `cancelled` or `expired`. An approval counts only when its own ledger row names the run.
+
+Not included: descendants, session-wide attribution, anything inferred from titles or times, and events that were never observed. Payloads carry `workstream_id`, `member_kind`, one fixed `status`, `timestamp`, and the source scope fields the delivery check needs (`profile`/`run_id`, `board`/`card_id`, optionally `approval_id`). They never carry titles, comment bodies, approval action or rationale, commands or run output.
+
+- **Projection:** written in the transaction of the source row, through `append_typed_event`. The identity is `<workstream_id>/<member_kind>:<source identity>`, so one workstream and one source event give one outbox row per subscription, however often the source write is retried.
+- **Catchup:** a new subscription receives the newest 200 already-retained events of its exact workstream, in the same transaction as the subscription. Events older than the Ledger retention window are not backfilled. The cutoff uses the stored timestamp's microsecond format; a whole-second cutoff would drop events in its own second.
+- **Authorization:** subscribing requires that the key owns the workstream and that it has not expired. Delivery re-checks, against the key's current scopes and under the admission lock, the owner, the expiry, the membership row and the source kind's own rule (run: profile plus watch; card: `kanban` toolset plus live assignee; approval: approvals scope plus profile). Revocation, narrowing and expiry stop delivery without a restart.
+- **Compatibility:** existing run, card, approval and session subscriptions and their selectors are unchanged. The workstream event adds no new worker, store, cursor or Core hook.
+
+Verification scope: unit and integration tests in `tests/test_workstream_events.py` on a local Ledger. Real client registration against a deployed build has not been run and is not claimed by this section.
 
 ## Compatibility and acceptance boundary
 
