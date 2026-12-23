@@ -24,6 +24,7 @@ import time
 from typing import Any
 
 from .inbox_store import clean_text, get_inbox
+from ..toolsets import holds
 
 log = logging.getLogger("hermcp.session_events")
 
@@ -145,12 +146,14 @@ def emit_settled_turn(inbox, *, profile: str, session_id: str, run_id: str, turn
 
 
 def authorize_subscribe(inbox, key, keys: dict, event_types, now: float) -> bool:
-    """Subscribe-time authorization: the key must be allowed to see that exact profile.
+    """Subscribe-time authorization: the key must hold `sessions` and may see that exact profile.
 
     Session turns are not owned per run (a turn may start from a Kanban wake, a cron or a person), so
-    ownership is the profile scope the key already carries. The selector stays exact: one profile,
-    one session.
+    ownership is the profile scope the key already carries -- narrowed by the sessions toolset, which
+    is what the turns belong to (issue #159). The selector stays exact: one profile, one session.
     """
+    if not holds(key.scopes, "sessions"):
+        return False
     if not validate_session_selector(keys):
         return False
     if not all(t == SESSION_TURN_SETTLED for t in event_types):
@@ -161,9 +164,11 @@ def authorize_subscribe(inbox, key, keys: dict, event_types, now: float) -> bool
 def authorize_delivery(inbox, key, keys: dict, event_name: str, payload: dict, now: float) -> bool:
     """Delivery-time authorization under the admission lock: bounded local reads only.
 
-    Rechecks the current key's profile scope and that the payload really belongs to this selector, so
-    a narrowed key or a mismatched event cannot be delivered.
+    Rechecks the current key's profile scope, the sessions toolset and that the payload really
+    belongs to this selector, so a narrowed key or a mismatched event cannot be delivered.
     """
+    if not holds(key.scopes, "sessions"):
+        return False
     if event_name != SESSION_TURN_SETTLED or not validate_session_selector(keys) or not validate_payload(payload):
         return False
     if payload["profile"] != keys["profile"] or payload["session_id"] != keys["session_id"]:

@@ -308,7 +308,7 @@ def test_runs_active_takes_progress_from_the_gateway(monkeypatch):
         {"kind": "chat", "run_id": "run_a", "idle_s": 0.4, "elapsed_s": 61.9, "current_tool": "terminal"},
         {"kind": "api", "pid": 1}]}
     monkeypatch.setattr(AW, "snapshot", lambda **kw: snap)
-    ctx = SimpleNamespace(restricted=False, principal=SimpleNamespace(scopes=SimpleNamespace(profiles=[])))
+    ctx = SimpleNamespace(restricted=False, principal=SimpleNamespace(scopes=SimpleNamespace(profiles=[], toolsets=["*"])))
     runs = [{"run_id": "run_a", "idle_seconds": None}, {"run_id": "run_b", "idle_seconds": None}]
     _gateway_progress(ctx, runs)
     assert runs[0] == {"run_id": "run_a", "idle_seconds": 0, "running_seconds": 61, "current_tool": "terminal",
@@ -628,7 +628,7 @@ def test_poll_settles_overdue_watches_and_drops_old_done_rows(happ):
 
 
 def test_hermes_status_keeps_approval_text_behind_the_approvals_scope(home):
-    """A key without the `approvals` scope sees that something waits, never what it would run."""
+    """A key without the `approvals` scope gets no approval row at all — not even its handle or a count."""
     b = make(home)
     from hermcp.adapters.inbox_store import get_inbox
     box = get_inbox(b.app.settings)
@@ -639,7 +639,8 @@ def test_hermes_status_keeps_approval_text_behind_the_approvals_scope(home):
         b.tok[who] = b.app.keystore.create(who, Scopes(access="read", toolsets=toolsets))[1]
         ok, r = b(who, "hermes_status")
         assert ok
-        assert set(r["inbox"]["open_approvals"][0]) <= {"approval_key", "ts", "profile", "surface"}
+        assert "open_approvals" not in r["inbox"]
+        assert r["inbox"]["approvals_waiting"] == 0
         assert "canary" not in json.dumps(r) and "sk-secret" not in json.dumps(r)
     ok, r = b("admin", "hermes_status")                      # admin fixture key holds `approvals`
     assert ok and r["inbox"]["open_approvals"][0]["action"] == "rm -rf /tmp/canary-command"

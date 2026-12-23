@@ -112,7 +112,14 @@ def _validate_selector(keys: dict) -> bool:
 
 
 def _owned(record, profile: str, session_id: str | None) -> bool:
-    """Profile-scoped ownership: the key must be allowed for the approval's profile."""
+    """Profile-scoped ownership: the key must be allowed for the approval's profile.
+
+    And it must hold the approvals scope (issue #159): an approval is approval content whether it is
+    read through the inbox or subscribed to as an event, so a key without the scope can neither
+    subscribe nor receive one — there is no profile-only path into these events.
+    """
+    if getattr(record.scopes, "approvals", False) is not True:
+        return False
     return record.scopes.profile_allowed(profile) and (session_id is None or _clean(session_id) is not None)
 
 

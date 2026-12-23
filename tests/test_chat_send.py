@@ -173,12 +173,22 @@ def test_uniform_shape_with_wait_finished_running_and_interrupted(rig):
 
 
 def test_approval_waiting_is_returned_not_waited_out(rig):
-    t = rig.tok()
+    t = rig.tok(approvals=True)          # the prompt itself needs the approvals scope (issue #159)
     ok, r = rig.call(t, "chat_send", message="rm")
     GW.runs[r["run_id"]].update(status="waiting_for_approval", approval={"request_id": "rq1", "command": "x"})
     t0 = time.monotonic()
     ok, r2 = rig.call(t, "chat_send", message="rm", wait_seconds=10, request_key=r["request_key"])
     assert r2["status"] == "waiting_for_approval" and r2["approval"]["request_id"] == "rq1" and time.monotonic() - t0 < 4
+
+
+def test_approval_waiting_is_returned_as_state_only_without_the_scope(rig):
+    """Without the approvals scope a waiting run still reports its state — never the prompt."""
+    t = rig.tok()
+    ok, r = rig.call(t, "chat_send", message="rm")
+    GW.runs[r["run_id"]].update(status="waiting_for_approval", approval={"request_id": "rq1", "command": "x"})
+    ok, r2 = rig.call(t, "chat_send", message="rm", wait_seconds=10, request_key=r["request_key"])
+    assert r2["status"] == "waiting_for_approval"
+    assert "approval" not in r2 and r2["approval_visible"] is False
 
 
 # ---- 2. start_unconfirmed, retry, idempotency ---------------------------------------------------

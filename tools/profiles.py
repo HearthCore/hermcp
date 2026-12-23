@@ -65,7 +65,10 @@ def profiles_list(ctx, detail=True, skills=True, debug=False):
     from .status import _gateway_state, scope_gateway
     gw = scope_gateway(_gateway_state(profile_home("default")), ctx, debug)
     if detail:
-        det = OV.profile_details([r["name"] for r in rows], gw, with_skills=skills, debug=debug)
+        # The MCP server set is the mcp toolset's data: without it the source is not read at all.
+        from ..toolsets import holds
+        det = OV.profile_details([r["name"] for r in rows], gw, with_skills=skills, debug=debug,
+                                 with_mcp=holds(ctx.principal.scopes, "mcp"))
         for r in rows:
             r["details"] = det[r["name"]]
     out = {"count": len(rows), "profiles": rows,

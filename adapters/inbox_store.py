@@ -40,6 +40,11 @@ NOTICE = ("UNTRUSTED DATA: these events were delivered by external sources or de
 WATCHER_KINDS = ("needs_approval", "run_finished", "run_failed", "run_cancelled", "run_lost", "run_interrupted")
 HOOK_KINDS = ("approval_pending", "approval_resolved")
 APPROVAL_KIND = "approval"          # one row per approval, its state changes instead of a pending/resolved pair
+# SQL predicate: "this row is not approval content". A row is approval content when it carries an
+# approval_key (the single-row model) or is one of the legacy hook signals. Used by every read path
+# that must exclude approvals for a key without the approvals scope (issue #159).
+NO_APPROVAL_SQL = ("approval_key IS NULL AND kind IS NOT 'approval_pending' "
+                   "AND kind IS NOT 'approval_resolved'")
 LEDGER_KINDS = ("session_taken_over", "foreign_run_forced")
 SYSTEM_ORIGINS = ("watcher", "hook")
 TERMINAL_KINDS = ("run_finished", "run_failed", "run_cancelled", "run_lost", "run_interrupted")
@@ -932,14 +937,19 @@ class Inbox:
                     "SELECT * FROM events WHERE id=?", (row["id"],)).fetchone(), state)
         return closed
 
-    def open_approvals(self, profiles: list[str] | None = None) -> list[dict[str, Any]]:
-        """Approvals still waiting for a human, newest first -- the only approval rows the default view shows."""
+    def open_approvals(self, profiles: list[str] | None = None, *, approvals: bool = True) -> list[dict[str, Any]]:
+        """Approvals still waiting for a human, newest first -- the only approval rows the default view shows.
+
+        `approvals=False` is the query for a key without the approvals scope: no approval row, no key,
+        no count. The filter runs before the rows exist, not as a redaction of them.
+        """
+        if not approvals:
+            return []
         sc, sa = self._scope_sql(profiles)
         with self._session() as db:
             rows = db.execute("SELECT * FROM events WHERE approval_state='waiting' AND approval_key IS NOT NULL"
                               + sc + " ORDER BY id DESC LIMIT 200", sa).fetchall()
         return [self._row(r) for r in rows]
-
 
     # -- watches (runs started via chat_send) -------------------------------------------
     def add_watch(self, *, run_id: str, profile: str, session_id: str | None, key_id: str, key_name: str,
@@ -1425,13 +1435,26 @@ class Inbox:
         return dict(r) if r else None
 
     @staticmethod
-    def _scope_sql(profiles: list[str] | None) -> tuple[str, list[str]]:
-        """Restrict events to plugin-written events (run watcher + approval hooks) of these profiles."""
+    def _scope_sql(profiles: list[str] | None,
+                   approvals: bool = True) -> tuple[str, list[str]]:
+        """Restrict events to plugin-written events (run watcher + approval hooks) of these profiles.
+
+        `approvals=False` drops every approval row — one carrying an `approval_key`, or the legacy
+        `approval_pending`/`approval_resolved` hook pair. The predicate belongs to the query so the
+        rows, their ids and every count derived from the same query (unread totals, older backlog,
+        digest counts, attention buckets) cannot disagree. A key without the approvals scope passes
+        `False`; the default keeps the store's own readers (watcher, hooks, ledger bookkeeping) as
+        they were. The state of a run (incl. `needs_approval`) is not approval content and stays.
+        """
         if profiles is None:
-            return " AND origin IS NOT 'mcp_event'", []
-        marks = ",".join("?" * len(profiles)) or "NULL"
-        return f" AND origin IN ({','.join('?' * len(SYSTEM_ORIGINS))}) AND profile IN ({marks})", \
-            [*SYSTEM_ORIGINS, *profiles]
+            sql, args = " AND origin IS NOT 'mcp_event'", []
+        else:
+            marks = ", ".join("?" * len(profiles)) or "NULL"
+            sql, args = f" AND origin IN ({','.join('?' * len(SYSTEM_ORIGINS))}) AND profile IN ({marks})", \
+                [*SYSTEM_ORIGINS, *profiles]
+        if not approvals:
+            sql += " AND " + NO_APPROVAL_SQL
+        return sql, args
 
     # -- per-consumer read state ----------------------------------------------------------
     def _floor(self, db: sqlite3.Connection, consumer: str, *, persist: bool = True) -> int:
@@ -1485,12 +1508,12 @@ class Inbox:
     def poll(self, *, source=None, kind=None, limit=20, after_id=0, profiles: list[str] | None = None,
              consumer: str = "", include_older: bool = False, attention_only: bool = False,
              approval_key: str | None = None, run_id: str | None = None,
-             session_key: str | None = None) -> dict[str, Any]:
+             session_key: str | None = None, approvals: bool = True) -> dict[str, Any]:
         # poll is a write path (it registers the consumer and freezes the floor), so the watch
         # housekeeping rides here instead of on a read: an overdue watch is settled before this poll
         # reads anything, exactly as when `active_watches()` still did it.
         self.settle_watches()
-        sc, sa = self._scope_sql(profiles)
+        sc, sa = self._scope_sql(profiles, approvals)
         # The attention view hands out news, not a growing archive: a failure older than the window is
         # history (a count in `older_unread`). An explicit `include_older` is a history request and
         # wins over the window.
@@ -1532,7 +1555,8 @@ class Inbox:
         return out
 
     def digest(self, *, profiles: list[str] | None = None, consumer: str = "",
-               hours: float = ATTENTION_WINDOW_H, attention_only: bool = True) -> dict[str, Any]:
+               hours: float = ATTENTION_WINDOW_H, attention_only: bool = True,
+               approvals: bool = True) -> dict[str, Any]:
         """Counts only (no event text): what this consumer has unread, by kind, and recent failed runs.
 
         Default (`attention_only`) counts only what needs a human: approvals still waiting, failed runs
@@ -1547,7 +1571,7 @@ class Inbox:
         The two headline numbers come from :meth:`attention_view`, the same call the Ledger page uses,
         so a page badge and this digest cannot disagree about the same data.
         """
-        sc, sa = self._scope_sql(profiles)
+        sc, sa = self._scope_sql(profiles, approvals)
         att = self._attention_sql(attention_only)
         windowed = attention_only
         win = self._window_sql(windowed)
@@ -1563,7 +1587,7 @@ class Inbox:
             if windowed:
                 older += db.execute(f"SELECT COUNT(*) FROM events WHERE {self._UNREAD} AND id>? AND {att} "
                                     f"AND NOT {win}" + sc, (consumer, floor, *wp, *sa)).fetchone()[0]
-        head = self.attention_view(profiles=profiles, consumer=consumer, hours=hours)["counts"]
+        head = self.attention_view(profiles=profiles, consumer=consumer, hours=hours, approvals=approvals)["counts"]
         return {"unread": sum(kinds.values()), "unread_by_kind": kinds, "older_unread": older,
                 "failed_runs_24h": head["failed_runs_24h"], "approvals_waiting": head["approvals_waiting"],
                 "counts": ("attention only (open approvals, failed runs, runs waiting for approval) in the "
@@ -1572,7 +1596,7 @@ class Inbox:
                 "consumer": consumer}
 
     def attention_view(self, *, profiles: list[str] | None = None, consumer: str = "", hours: float = 24.0,
-                       history_limit: int = 25) -> dict[str, Any]:
+                       history_limit: int = 25, approvals: bool = True) -> dict[str, Any]:
         """The ONE classification of inbox rows: buckets plus the numbers the Ledger and the tools show.
 
         Same profile scope, same window, same read state (`consumer`) as `digest`/`poll`, so the page
@@ -1593,7 +1617,7 @@ class Inbox:
         """
         from . import attention as AT
 
-        sc, sa = self._scope_sql(profiles)
+        sc, sa = self._scope_sql(profiles, approvals)
         since = self._since(hours)
         with self._session() as db:
             waiting = db.execute(
@@ -1672,9 +1696,9 @@ class Inbox:
                 "OR (approval_key IS NOT NULL AND approval_state='waiting'))")
 
     def ack(self, ids: list[int] | None, profiles: list[str] | None = None, *, consumer: str = "",
-            all_unread: bool = False) -> dict[str, Any]:
+            all_unread: bool = False, approvals: bool = True) -> dict[str, Any]:
         now = _now().strftime("%Y-%m-%dT%H:%M:%SZ")
-        sc, sa = self._scope_sql(profiles)
+        sc, sa = self._scope_sql(profiles, approvals)
         asked = list(ids or [])
         with self._session() as db:
             floor = self._floor(db, consumer)
@@ -1700,8 +1724,8 @@ class Inbox:
     def list(self, *, source=None, kind=None, status="all", limit=50, before_id=None,
              profiles: list[str] | None = None, consumer: str = "", attention_only: bool = False,
              approval_key: str | None = None, run_id: str | None = None,
-             session_key: str | None = None) -> dict[str, Any]:
-        sc, sa = self._scope_sql(profiles)
+             session_key: str | None = None, approvals: bool = True) -> dict[str, Any]:
+        sc, sa = self._scope_sql(profiles, approvals)
         q, a = f"SELECT events.*, {self._MY_ACK} FROM events WHERE 1=1" + sc, [consumer, *sa]
         if before_id:
             q += " AND id<?"

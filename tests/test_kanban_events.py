@@ -129,9 +129,9 @@ def ledger(box):
         return [json.loads(r[0]) for r in db.execute("SELECT event_payload FROM events WHERE origin='mcp_event' ORDER BY id").fetchall()]
 
 
-def key_for(tmp_path, profiles=("*",), name="subscriber"):
+def key_for(tmp_path, profiles=("*",), name="subscriber", toolsets=("inbox", "kanban")):
     store = KeyStore(tmp_path / "keys.json")
-    key, _ = store.create(name, Scopes(toolsets=["inbox"], profiles=list(profiles)))
+    key, _ = store.create(name, Scopes(toolsets=list(toolsets), profiles=list(profiles)))
     return store, key
 
 
@@ -144,7 +144,7 @@ def key_at_process_store(home, profiles=("*",), name="subscriber"):
     path = home / "plugin-data" / "hermcp" / "keys.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     store = KeyStore(path)
-    key, _ = store.create(name, Scopes(toolsets=["inbox"], profiles=list(profiles)))
+    key, _ = store.create(name, Scopes(toolsets=["inbox", "kanban"], profiles=list(profiles)))
     return store, key
 
 

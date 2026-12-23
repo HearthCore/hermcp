@@ -24,7 +24,7 @@ RATIONALE = "synthetic-rationale-text"
 def _setup(tmp_path, *, profiles=("default",)):
     box = Inbox(tmp_path / "inbox.db")
     store = KeyStore(tmp_path / "keys.json")
-    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=list(profiles)))
+    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=list(profiles), approvals=True))
     return box, store, key, Principal(key.id, key.name, key.scopes)
 
 
@@ -257,7 +257,7 @@ def test_waiting_approval_survives_the_retention_sweep_it_triggers(tmp_path):
     """
     box = Inbox(tmp_path / "inbox.db", max_events=10)
     store = KeyStore(tmp_path / "keys.json")
-    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=["default"]))
+    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=["default"], approvals=True))
     principal = Principal(key.id, key.name, key.scopes)
     sent = []
     service = EventsService(box, store, post=_challenge_post(sent))
@@ -290,7 +290,7 @@ def test_retention_pin_is_released_and_never_delivered(tmp_path):
     """The pin is the ledger's "do not sweep" marker only: no subscription owns it, no worker leases it."""
     box = Inbox(tmp_path / "inbox.db", max_events=10)
     store = KeyStore(tmp_path / "keys.json")
-    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=["default"]))
+    key, _ = store.create("subscriber", Scopes(toolsets=["inbox"], profiles=["default"], approvals=True))
     sent = []
     worker = DeliveryWorker(box, store, post=_challenge_post(sent))
 

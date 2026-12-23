@@ -24,7 +24,7 @@ secret-looking tokens (`hmcp_…`, `Bearer …`, `sk-…`) are masked.
 | `inbox_poll` | read | toolset `inbox` | unread events (for this consumer), oldest first, filters `source`/`kind`/`after_id`/`limit`/`consumer`/`include_older`; does **not** ack |
 | `inbox_ack` | read | toolset `inbox` | acknowledge by `ids` (max 100) or `all=true`; per consumer; touches only the mailbox |
 | `inbox_list` | read | toolset `inbox` | history, newest first, `status`/`source`/`kind`/`before_id`/`consumer`; acked/unread from this consumer's view |
-| `inbox_attention` | read | toolset `inbox` | the whole attention classification in one call: `waiting`, `attention`, `interrupted`, `settled`, `history` plus `counts` (`failed_runs_24h`, `approvals_waiting`). Same rows and counters as `hermes_status.inbox` and the Ledger page; read-only, never touches read state |
+| `inbox_attention` | read | toolset `inbox` | the whole attention classification in one call: `waiting`, `attention`, `interrupted`, `settled`, `history` plus `counts` (`failed_runs_24h`, `approvals_waiting`). Same rows and counters as `hermes_status.inbox` and the Ledger page; read-only, never touches read state. Approval rows need the `approvals` scope |
 | `inbox_push` | read | toolset `inbox` **+ `inbox_push` scope** | deliver one event; rate-limited per key |
 | `session_card_set` | read | toolset `inbox` | register this session and get its `client_session` handle (shaped by the kind of client: `cc-…` Claude Code, `cw-…` Cowork, `ai-…` chat, `vo-…` voice), or update its card (`purpose`, `role`, `kind`); `native_id` makes re-registering return the same card; touches only hermcp's own ledger |
 | `session_cards_list` | read | toolset `inbox` | the key's own cards with last_seen and open runs, `client_session` marks yours; `scope=all` (admin) lists every key's cards |
@@ -74,6 +74,15 @@ Answering an approval from Claude: read the pending request on the run (`chat_ru
 take the id from an inbox text.
 
 ### Approval hooks (Telegram and CLI approvals in the inbox)
+
+**Approval rows need the `approvals` scope.** A key without it gets no approval data anywhere: the approval
+tools (`approval_detail`, `approvals_pending`, `approvals_answer`) are out of reach, and approval rows are filtered
+out in the store's own query — so they are absent from `inbox_poll`/`inbox_list`/`inbox_attention` rows and ids, from
+every count (`unread_total`, `older_unread`, `approvals_waiting`), from `hermes_status.inbox` and
+`open_approvals`, from the ledger's approval list, session view and peek, from a run's status (`chat_run_status`
+shows `status: waiting_for_approval`, never the prompt, its `request_id` or `pending_controls`) and from the
+`hermes.approval.*` event subscriptions. `*` and `admin` do not imply it. The state of a run that waits for an
+approval stays visible either way — that is the run's state, not approval content.
 
 `needs_approval` above only covers runs hermcp started itself. Approvals a *human* is asked for in Telegram (gateway
 queue) or in the terminal (classic CLI, TUI) never reached the inbox, so an agent driving a voice session could not

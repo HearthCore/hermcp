@@ -353,7 +353,8 @@ def _steer(ctx, run_id, message, *, via: str) -> dict:
     status, sid = str(st.get("status") or ""), st.get("session_id")
     if status != "running":
         hint = {"queued": "it has not started yet; it will read its own message when it starts",
-                "waiting_for_approval": "it waits for an approval: answer it first (chat_run_approval), then steer",
+                "waiting_for_approval": ("it waits for an approval: answer it first (chat_run_approval), then steer"
+                                         if _approval_visible(ctx) else "it waits for an approval, so it takes no steer text"),
                 "stopping": "it is being stopped"}.get(status, "it is finished")
         raise ToolError("run_not_running", f"run {run_id!r} has status {status!r}, steering needs a running run ({hint}). "
                         "To add the message as a new turn use chat_send with mode=queue.", run_status=status,
@@ -469,6 +470,32 @@ def _interrupt_after_start(ctx, session_id, new_run_id, replayed) -> dict:
         return {"applied": False, "reason": type(exc).__name__}
 
 
+def _approval_visible(ctx) -> bool:
+    """Whether this key may see the approval content of a run it waits for (the `approvals` scope).
+
+    The run's state (`waiting_for_approval`) is the run's, not approval content, and stays visible
+    either way; only the prompt itself — request id, choices, command text — needs the scope.
+    """
+    return ctx.principal.scopes.approvals is True
+
+
+def _approval_view(ctx, out: dict, st: dict) -> None:
+    """Attach the run's pending approval to `out` — the SAME `approval` view chat_run_approval answers from.
+
+    Without the approvals scope the prompt stays out of the payload entirely: no `approval`, no
+    `pending_controls`. The thin legacy shape (`request_id`, `choices`) still passes through as the
+    gateway sent it, so it is dropped too, instead of leaking next to an empty view.
+    """
+    if not _approval_visible(ctx):
+        out.pop("approval", None)
+        out.pop("pending_controls", None)
+        out["approval_visible"] = False
+        return
+    pend = pending_approval(st)
+    if pend is not None:
+        out["approval"] = {"request_id": pend["request_id"], "choices": pend["choices"]}
+
+
 def _observe(ctx, out: dict, wait: int, started: float) -> None:
     """One status read right after the start (session_id, state) and, if asked, a bounded wait. Mutates `out`."""
     run_id = out["run_id"]
@@ -488,9 +515,7 @@ def _observe(ctx, out: dict, wait: int, started: float) -> None:
                         out[k] = st[k]
                 return
             if status == "waiting_for_approval":
-                pend = pending_approval(st)
-                if pend is not None:
-                    out["approval"] = {"request_id": pend["request_id"], "choices": pend["choices"]}
+                _approval_view(ctx, out, st)
                 return
         if time.monotonic() >= deadline:
             return
@@ -609,11 +634,13 @@ def chat_run_status(ctx, run_id):
     _own_run(ctx, run_id)
     require_served(ctx.profile)
     out = hapi.request(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=15)
-    # Authority runs report only `pending_controls`; expose the same `approval` view chat_run_approval answers from.
-    if isinstance(out, dict) and out.get("status") == "waiting_for_approval" and not isinstance(out.get("approval"), dict):
-        pend = pending_approval(out)
-        if pend is not None:
-            out = {**out, "approval": {"request_id": pend["request_id"], "choices": pend["choices"]}}
+    # Authority runs report only `pending_controls`, legacy ones an `approval` dict; expose the same `approval`
+    # view chat_run_approval answers from. Without the approvals scope neither the prompt nor the raw
+    # `pending_controls`/`approval` leaves this call, whatever the status is — the strip does not depend on the
+    # shape the gateway used, and `_approval_view` is the one place that decides.
+    if isinstance(out, dict) and (out.get("status") == "waiting_for_approval"
+                                 or "approval" in out or "pending_controls" in out):
+        _approval_view(ctx, out, out)
     return out
 
 

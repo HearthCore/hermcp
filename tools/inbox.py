@@ -23,6 +23,7 @@ from ..adapters import session_queue
 from ..adapters import session_meta
 from ..client_id import clean_handle
 from ..registry import ToolError
+from ..toolsets import holds
 from . import reg
 
 SRC = {"type": "string", "minLength": 1, "maxLength": MAX_SOURCE, "pattern": TOKEN_RE,
@@ -52,6 +53,16 @@ def _consumer(ctx, label=None) -> str:
 def _profiles(ctx):
     """None for unrestricted keys; else the profiles whose run events this key may see."""
     return list(ctx.principal.scopes.profiles) if ctx.restricted else None
+
+
+def _approvals(ctx) -> bool:
+    """May this key see approval content at all? Only with the explicit `approvals` scope.
+
+    `*` and `admin` never imply it, and nothing here is a redaction of a finished answer: every
+    store read takes this flag and filters in its query, so hidden rows are absent from rows, ids
+    and every count (issue #159).
+    """
+    return ctx.principal.scopes.approvals is True
 
 
 def _wrap(payload: dict, ctx=None) -> dict:
@@ -100,7 +111,8 @@ def inbox_poll(ctx, source=None, kind=None, limit=20, after_id=0, consumer=None,
     return _wrap(get_inbox(ctx.settings).poll(source=source, kind=kind, limit=limit, after_id=after_id,
                                               profiles=_profiles(ctx), consumer=_consumer(ctx, consumer),
                                               include_older=include_older, attention_only=not detail,
-                                              approval_key=approval_key, run_id=run_id, session_key=session_key), ctx)
+                                              approval_key=approval_key, run_id=run_id, session_key=session_key,
+                                              approvals=_approvals(ctx)), ctx)
 
 
 @reg.tool("inbox_ack", toolset="inbox", core=True,
@@ -116,7 +128,8 @@ def inbox_ack(ctx, ids=None, all=False, consumer=None):
     if not all and not ids:
         raise ToolError("invalid_arguments", "pass ids or all=true")
     return get_inbox(ctx.settings).ack(sorted(set(ids or [])), profiles=_profiles(ctx),
-                                       consumer=_consumer(ctx, consumer), all_unread=bool(all))
+                                       consumer=_consumer(ctx, consumer), all_unread=bool(all),
+                                       approvals=_approvals(ctx))
 
 
 @reg.tool("inbox_attention", toolset="inbox",
@@ -137,7 +150,8 @@ def inbox_ack(ctx, ids=None, all=False, consumer=None):
 def inbox_attention(ctx, consumer=None, hours=24, history_limit=5):
     n = max(0, int(history_limit))
     view = get_inbox(ctx.settings).attention_view(profiles=_profiles(ctx), consumer=_consumer(ctx, consumer),
-                                                  hours=float(hours), history_limit=n + 1)
+                                                  hours=float(hours), history_limit=n + 1,
+                                                  approvals=_approvals(ctx))
     # closed rows only: what is open (waiting, attention, interrupted) is never cut
     settled, history = view.get("settled") or [], view.get("history") or []
     view["settled_total"], view["settled"] = len(settled), settled[:n]
@@ -170,10 +184,10 @@ def inbox_list(ctx, source=None, kind=None, status="all", limit=50, before_id=No
                                               before_id=before_id, profiles=_profiles(ctx),
                                               consumer=_consumer(ctx, consumer), attention_only=attention_only,
                                               approval_key=approval_key, run_id=run_id,
-                                              session_key=session_key), ctx)
+                                              session_key=session_key, approvals=_approvals(ctx)), ctx)
 
 
-@reg.tool("approval_detail", toolset="inbox",
+@reg.tool("approval_detail", toolset="inbox", requires_approvals=True,
           description=("One approval and its decision protocol: the state (waiting, approved, denied, expired), how it "
                        "was decided, on which surface, when, and every later attempt that lost (outcome "
                        "`too_late_already_decided`) with its own surface and time -- so it stays reconstructable what "
@@ -184,6 +198,8 @@ def inbox_list(ctx, source=None, kind=None, status="all", limit=50, before_id=No
                                        "description": "Stable handle of one approval"}},
           required=["approval_key"])
 def approval_detail(ctx, approval_key):
+    if not _approvals(ctx):
+        raise ToolError("forbidden", "approval_detail needs the approvals scope")
     box = get_inbox(ctx.settings)
     row = box.get_approval(approval_key)
     if row is None:
@@ -341,6 +357,8 @@ def _gateway_progress(ctx, runs: list[dict]) -> None:
     Join it by run_id; runs the gateway lists without detail (kind api) keep their watcher-based fields."""
     if not runs:
         return
+    if not holds(ctx.principal.scopes, "inbox"):
+        return                             # a run started through hermcp is the inbox toolset's data (#159)
     from ..adapters import active_work as AW
     snap = AW.snapshot(allowed_profiles=set(ctx.principal.scopes.profiles) if ctx.restricted else None)
     if not snap.get("available"):

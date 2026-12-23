@@ -122,7 +122,16 @@ class FakeRegistry:
 
 
 def make_principal(**sc):
+    """The page's usual caller: read access over every profile and toolset, plus the approvals scope.
+
+    The Ledger is served to admin and private-network principals, both of which hold `*` and — when
+    approval rows are expected — the separate `approvals` scope; `*` never implies it. A test that
+    wants either the narrow or the no-approvals case passes `toolsets=[...]` / `approvals=False`.
+    """
     sc.setdefault("access", "read")
+    sc.setdefault("profiles", ["*"])
+    sc.setdefault("toolsets", ["*"])
+    sc.setdefault("approvals", True)
     return Principal("k1", "ledger test", Scopes(**sc))
 
 
@@ -200,9 +209,10 @@ def test_read_only_principal_never_keeps_write_access():
     admin = Principal("k1", "admin", Scopes(access="admin", profiles=["*"], approvals_always=True))
     ro = LB.read_only_principal(admin)
     assert ro.scopes.access == "read"
-    assert ro.scopes.approvals is True          # listing only; answering needs write access
+    assert ro.scopes.approvals is False          # never granted: approval listing needs the scope itself
     assert ro.scopes.approvals_always is False
     assert ro.id == "k1"
+    assert LB.read_only_principal(make_principal(approvals=True)).scopes.approvals is True   # kept when held
 
 
 # ---------------------------------------------------------------------------

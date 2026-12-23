@@ -167,6 +167,9 @@ class FakeRegistry:
 
 def make_principal(**sc):
     sc.setdefault("access", "read")
+    # The approval sub-pages are approval content: these fixtures carry the scope (issue #159);
+    # test_approval_scope.py covers the key without it.
+    sc.setdefault("approvals", True)
     return Principal("k1", "ledger test", Scopes(**sc))
 
 
