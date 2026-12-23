@@ -180,7 +180,7 @@ TITLE_OVERRIDES: dict[str, str] = {
     "chat_named_chats": "List named chats",
     "hermes_call": "Call any tool",
     "hermes_describe_tool": "Describe a tool",
-    "hermes_health": "Health overview",
+    "gateway": "Gateway status",
     "hermes_search_tools": "Search tools",
     "ledger": "Ledger digest",
     "hermes_whoami": "Show this key's identity",
@@ -196,8 +196,6 @@ TITLE_OVERRIDES: dict[str, str] = {
     "logs_tail": "Tail a log file",
     "keys_list": "List API keys",
     "capture_report": "Report captured client requests",
-    "status_version": "Hermes version",
-    "status_gateway": "Gateway status",
     "status_usage": "Usage and cost report",
     "status_doctor": "Run doctor diagnostics",
 }

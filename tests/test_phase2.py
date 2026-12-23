@@ -300,10 +300,12 @@ def test_profiles_tools(call, cli_log):
 
 
 def test_status_tools(call):
-    ok, r = call("status_gateway")
+    ok, r = call("gateway")
     assert ok and r["state"] == "unknown"
-    ok, r = call("hermes_health")
-    assert ok and r["hermes_version"] == "Hermes Agent v0.0.0-fake" and "researcher" in r["profiles"]
+    # no gateway_state.json: `served` still counts the profiles on disk, and no per-profile config is read
+    assert r["served"]["total"] >= 1 and r["served"]["reachable"] == 0
+    ok, r = call("gateway", detail=True)
+    assert ok and r["update"]["version"] == "Hermes Agent v0.0.0-fake" and r["profiles"] == {}
 
 
 # ---- chat (fake api_server) ----------------------------------------------------------------

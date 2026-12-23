@@ -135,30 +135,29 @@ def _gateway(home, extra=()):
 
 def test_gateway_lists_hide_ignored_profiles_by_default(ignore, call, home):
     _gateway(home, ignore)
-    ok, r = call("hermes_health")
-    assert ok and r["gateway"]["served_profiles"] == ["default", "researcher"]
-    assert r["gateway"]["parked_profiles"] == {} and r["gateway"]["hidden_profiles"] == 2
-    assert "ignored_profiles" not in r["gateway"]
-    ok, r = call("status_gateway")
-    assert ok and r["served_profiles"] == ["default", "researcher"]
+    # `gateway` (#153) counts the served roster; the ignored profiles (whatever their names) are left out of it.
+    ok, r = call("gateway")
+    assert ok and r["served"]["total"] == 2 and r["served"]["reachable"] == 2
+    ok, r = call("gateway", detail=True)
+    assert ok and not (set(ignore) & set(r["profiles"])) and not (set(ignore) & set(r["platforms"]["state"]))
     ok, r = call("orchestration_overview")
     assert ok and r["gateway"]["served_profiles"] == ["default", "researcher"] and r["gateway"]["hidden_profiles"] == 2
+    assert "ignored_profiles" not in r["gateway"]
 
 
 def test_debug_shows_the_raw_gateway_lists(ignore, call, home):
     _gateway(home, ignore)
-    ok, r = call("hermes_health", debug=True)
-    assert ok and r["gateway"]["served_profiles"] == ["default", "researcher", *ignore]
-    assert r["gateway"]["ignored_profiles"] == ignore and "hidden_profiles" not in r["gateway"]
-    ok, r = call("status_gateway", debug=True)
-    assert ok and r["ignored_profiles"] == ignore
+    # The raw served/parked lists with the ignored names are the overview's debug view (`gateway` is compact).
     ok, r = call("orchestration_overview", debug=True)
     assert ok and r["gateway"]["ignored_profiles"] == ignore
+    # `gateway` never leaks an ignored profile name, not even in its debug view to an unbound admin key
+    ok, r = call("gateway", detail=True, debug=True)
+    assert ok and not (set(ignore) & set(r["profiles"]))
 
 
 def test_gateway_lists_untouched_without_the_variable(workers, call, home, monkeypatch):
     monkeypatch.delenv("HERMCP_PROFILES_IGNORE", raising=False)
     _gateway(home, workers)
-    ok, r = call("hermes_health")
+    ok, r = call("orchestration_overview")
     assert ok and r["gateway"]["served_profiles"] == ["default", "researcher", *workers]
     assert "hidden_profiles" not in r["gateway"]

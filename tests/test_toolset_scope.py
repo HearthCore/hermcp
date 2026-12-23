@@ -309,17 +309,18 @@ def test_ledger_with_cron_counts_the_failed_job(home):
     assert [a["count"] for a in out["attention"] if a["kind"] == "failed_cron"] == [1]
 
 
-# --------------------------------------------------------------------------- hermes_health detail
+# --------------------------------------------------------------------------- gateway detail (#153/#159)
 def _health(home, toolsets):
     reg, st = load_all(), _settings(home)
     principal = Principal("k1", "scope-key", _scopes(toolsets, (PROFILE,)))
-    res = reg.invoke("hermes_health", {"detail": True}, principal, st, None)
+    res = reg.invoke("gateway", {"detail": True}, principal, st, None)
     assert res["ok"], res
     return res["result"]
 
 
-def test_health_detail_without_mcp_and_skills_has_neither(home, monkeypatch):
+def test_gateway_detail_without_mcp_and_skills_has_neither(home, monkeypatch):
     from hermcp.adapters import overview as OV
+    from hermcp.tools import status as status_tools
     seen = {}
 
     def fake(names, gw, **kw):
@@ -327,15 +328,23 @@ def test_health_detail_without_mcp_and_skills_has_neither(home, monkeypatch):
         return _details()
 
     monkeypatch.setattr(OV, "profile_details", fake)
+    (home / "gateway_state.json").write_text(json.dumps(
+        {"pid": __import__("os").getpid(), "gateway_state": "running", "platforms": {},
+         "served_profiles": [PROFILE]}))
+    monkeypatch.setattr(status_tools, "list_profile_names", lambda: [PROFILE, OTHER])
+    monkeypatch.setattr(status_tools, "_version_facts", lambda: {"version": "v", "available": False})
     out = _health(home, ["status", "inbox"])
-    row = out["profile_details"][PROFILE]
-    assert "mcp" not in row and "skills" not in row
+    row = out["profiles"][PROFILE]
+    assert "mcp" not in row and "skills" not in row and "config_source" not in row
     assert seen["with_mcp"] is False and seen["with_skills"] is False
     assert "outline" not in json.dumps(row) and "40" not in json.dumps(row)
 
 
-def test_health_detail_with_mcp_and_skills_has_them(home, monkeypatch):
+def test_gateway_detail_with_mcp_and_skills_does_not_add_them(home, monkeypatch):
+    """`gateway` never carries the MCP set or the skill counts (#153): both belong to other toolsets and are
+    switched off at the source even for a key that holds them, so nothing is built and then dropped (#159)."""
     from hermcp.adapters import overview as OV
+    from hermcp.tools import status as status_tools
     seen = {}
 
     def fake(names, gw, **kw):
@@ -343,10 +352,16 @@ def test_health_detail_with_mcp_and_skills_has_them(home, monkeypatch):
         return _details()
 
     monkeypatch.setattr(OV, "profile_details", fake)
+    (home / "gateway_state.json").write_text(json.dumps(
+        {"pid": __import__("os").getpid(), "gateway_state": "running", "platforms": {},
+         "served_profiles": [PROFILE]}))
+    monkeypatch.setattr(status_tools, "list_profile_names", lambda: [PROFILE, OTHER])
+    monkeypatch.setattr(status_tools, "_version_facts", lambda: {"version": "v", "available": False})
     out = _health(home, ["status", "mcp", "skills"])
-    row = out["profile_details"][PROFILE]
-    assert row["mcp"]["enabled_count"] == 1 and row["skills"]["total"] == 40
-    assert seen["with_mcp"] is True and seen["with_skills"] is True
+    row = out["profiles"][PROFILE]
+    assert "mcp" not in row and "skills" not in row
+    assert seen["with_mcp"] is False and seen["with_skills"] is False
+    assert "outline" not in json.dumps(row) and '"total": 40' not in json.dumps(row)
 
 
 def test_profile_details_does_not_read_the_mcp_set_without_the_toolset(home, monkeypatch):

@@ -148,7 +148,7 @@ def test_agents_running_is_absent_from_the_key_when_nothing_runs(short_home):
 
 # --------------------------------------------------------------------------- next filter with deny_tools (#152 review)
 @pytest.mark.parametrize("deny", [
-    ("runs_active",), ("inbox_list",), ("status_gateway",), ("approvals_pending",), ("cron_list",),
+    ("runs_active",), ("inbox_list",), ("gateway",), ("approvals_pending",), ("cron_list",),
     ("agents_live",), ("runs_active", "inbox_list", "approvals_pending", "cron_list", "agents_live"),
 ])
 def test_next_never_names_a_denied_tool(short_home, deny):
@@ -429,7 +429,7 @@ def test_an_unrestricted_key_counts_every_profile(home):
 
 # --------------------------------------------------------------------------- next hints
 _OLD = {
-    "status_gateway": None, "inbox_poll": "inbox", "approval_detail": "approvals",
+    "gateway": None, "inbox_poll": "inbox", "approval_detail": "approvals",
     "inbox_ack": "inbox", "inbox_list": "inbox", "approvals_pending": "approvals",
     "agents_live": "status", "runs_active": "inbox", "cron_list": "cron", "chat_run_status": "chat",
 }
@@ -482,7 +482,7 @@ def test_meta_is_opt_in_on_this_tool(home):
 
 def test_meta_stays_the_registry_block_on_every_other_tool(home):
     """The opt-in is this tool's, not a global wrapper change (the card's boundary)."""
-    out = _call(home, ["status"])("hermes_health")["result"]
+    out = _call(home, ["status"])("gateway")["result"]
     assert isinstance(out.get("_meta"), dict)
 
 

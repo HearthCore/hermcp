@@ -1,4 +1,4 @@
-"""status_gateway / hermes_health must ignore leftovers of dead gateway processes."""
+"""`gateway` must ignore leftovers of dead gateway processes (it replaced status_gateway and hermes_health)."""
 import json
 import os
 
@@ -154,16 +154,15 @@ def test_sessions_read_marks_profile_active(pcall, monkeypatch):
         assert ok and r["profile"] == prof and r["profile_active"] is want   # still readable when inactive
 
 
-def test_hermes_health_splits_profiles(pcall):
+def test_gateway_served_splits_profiles(pcall):
     _write(pcall.home, {}, served_profiles=["default", "researcher"])
-    ok, r = pcall("hermes_health")
-    assert ok and r["reachable_profiles"] == ["default", "researcher"]
-    assert set(r["inactive_profiles"]) == set(DISK) - {"researcher"} and r["unknown_profiles"] == []
-    assert r["profiles"][:2] == ["default", "researcher"] and len(r["profiles"]) == 8   # legacy field, active first
-    assert r["served_source"]["status"] == "known" and "settings only" in r["profiles_note"]
+    ok, r = pcall("gateway")
+    assert ok and r["served"]["reachable"] == 2 and r["served"]["total"] == 8
+    assert r["served"]["not_reachable"] == sorted(set(DISK) - {"researcher"})
+    ok, d = pcall("gateway", detail=True)
+    assert ok and set(d["profiles"]) == {"default", "researcher"}   # only the served roster is read
 
 
-def test_hermes_health_profiles_unknown_without_state(pcall):
-    ok, r = pcall("hermes_health")
-    assert ok and r["reachable_profiles"] == [] and r["inactive_profiles"] == []
-    assert len(r["unknown_profiles"]) == 8 and r["served_source"]["status"] == "unknown"
+def test_gateway_served_unknown_without_state(pcall):
+    ok, r = pcall("gateway")
+    assert ok and r["served"]["reachable"] == 0 and r["served"]["total"] == 8

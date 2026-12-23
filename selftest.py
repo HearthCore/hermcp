@@ -185,29 +185,29 @@ def _check_one_profile(rep: Report, rig: Rig, prof: str) -> None:
 def check_global_tools(rep: Report, rig: Rig) -> None:
     def health():
         gs = json.loads(Path(rig.settings.data.parent.parent / "gateway_state.json").read_text())
-        h = rig.call("hermes_health", detail=False)
-        hidden = h["gateway"].get("stale_platforms_hidden", 0)
-        dbg = rig.call("hermes_health", detail=False, debug=True)
-        stale_n = len(dbg["gateway"].get("stale_platforms") or {})
+        h = rig.call("gateway", detail=True)
+        hidden = (h.get("platforms") or {}).get("stale_hidden", 0)
+        dbg = rig.call("gateway", detail=True, debug=True)
+        stale_n = len(dbg.get("stale_platforms") or {})
         rep.eq("stale platforms hidden count", hidden, stale_n)
-        rep.eq("hermes_health gateway pid vs file", h["gateway"]["pid"], gs["pid"])
-        rep.eq("hermes_health meta.gateway_pid", h["_meta"]["gateway_pid"], gs["pid"])
+        rep.eq("gateway pid vs file", (dbg.get("pid")), gs["pid"])
+        rep.eq("gateway meta.gateway_pid", h["_meta"]["gateway_pid"], gs["pid"])
         ver = _hermes_cli("default", ["--version"]).splitlines()[0]
         rep.add("hermes_version vs `hermes --version`", PASS if h["_meta"]["hermes_version"] and h["_meta"]["hermes_version"] in ver
                 else FAIL, f"meta={h['_meta']['hermes_version']} cli={ver[:60]}")
-        for pname, entry in h["gateway"]["platforms"].items():
-            if not {"updated_at", "writer_pid", "stale"} <= set(entry):
-                rep.add(f"gateway platform fields [{pname}]", FAIL, "missing updated_at/writer_pid/stale")
+        for pname, entry in ((h.get("platforms") or {}).get("state") or {}).items():
+            if not {"state", "updated_at"} <= set(entry):
+                rep.add(f"gateway platform fields [{pname}]", FAIL, "missing state/updated_at")
                 break
         else:
-            rep.add("gateway platform fields", PASS, f"{len(h['gateway']['platforms'])} live + "
+            rep.add("gateway platform fields", PASS, f"{len((h.get('platforms') or {}).get('state') or {})} live + "
                                                    f"{stale_n} stale entries flagged ({hidden} hidden by default)")
         if h["_meta"].get("hermcp_older_than_hermes_build"):
             rep.add("hermcp process vs Hermes build", INFO, "hermcp started BEFORE the Hermes build on disk: restart hermcp "
                                                           "(in-process answers may come from old code)")
         else:
             rep.add("hermcp process vs Hermes build", PASS, f"up {h['_meta']['hermcp']['uptime_s']:.0f}s, not older than the build")
-    _guard(rep, "hermes_health", health)
+    _guard(rep, "gateway", health)
 
     def plugins():
         got = rig.call("plugins_list", include="all", limit=500)
@@ -238,8 +238,8 @@ def _first_json(text: str) -> int:
 def check_meta_contract(rep: Report, rig: Rig) -> None:
     need = {"source", "sources", "generated_at", "profile", "gateway_pid", "hermes_version", "hermcp"}
     calls = [("config_get", {"key": "model.default"}), ("models_current", {}), ("mcp_list", {}), ("cron_list", {}),
-             ("skills_list", {"limit": 3}), ("status_gateway", {}), ("profiles_list", {"skills": False}),
-             ("hermes_health", {"skills": False}), ("logs_tail", {"lines": 2}), ("profile_files_read", {}),
+             ("skills_list", {"limit": 3}), ("gateway", {}), ("profiles_list", {"skills": False}),
+             ("logs_tail", {"lines": 2}), ("profile_files_read", {}),
              ("hooks_list", {}), ("secrets_status", {}), ("plugin_config_get", {"plugin": "hermcp"}),
              ("cron_runs", {"limit": 2}), ("kanban_boards", {}), ("sessions_list", {"limit": 1}),
              ("orchestration_overview", {"skills": False}), ("runs_active", {})]
@@ -371,8 +371,7 @@ def check_bound_isolation(rep: Report, rig: Rig, profiles: list[str]) -> None:
         # 3. matrix / overview views contain only this profile
         for tool, args in (("skills_list", {"profiles": "all", "view": "summary"}), ("mcp_list", {"profiles": "all"}),
                            ("cron_list", {"profiles": "all", "include": "all"}), ("profiles_list", {"skills": False}),
-                           ("hermes_health", {"skills": False}), ("orchestration_overview", {"skills": False}),
-                           ("status_gateway", {})):
+                           ("gateway", {"detail": True}), ("orchestration_overview", {"skills": False})):
             r = call(pr, tool, **args)
             if not r["ok"]:
                 bad.append(f"{tool}: {r['error']['code']}")

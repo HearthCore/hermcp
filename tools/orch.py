@@ -260,7 +260,8 @@ def _agents_visible(ctx, seen_runs: set[str]) -> dict:
 @reg.tool(DIGEST, toolset="status", core=True, meta_opt_in=True,
           description=(
               "START HERE. The compact ledger digest in one cheap call: `verdict` (ok, degraded, down) and `profiles` "
-              "(reachable/total); `running` (your key's runs still going, `waiting_for_approval` beneath); "
+              "(reachable/total); `running` (the runs still going that your key may see — every key's runs on the "
+              "profiles in scope, not only your own; `waiting_for_approval` beneath); "
               "`agents_running` (live units the gateway reports that your key may see: chats, Kanban workers, cron "
               "jobs, API runs; an API run in `running` counts once; `agents_no_detail` = units without detail); "
               "`attention` (counts and ids only, never text: `failed_runs_24h`, `approvals`, `failed_cron`); `next` "
@@ -295,7 +296,7 @@ def ledger(ctx, _meta=False):
                                                   else "ok")
     out["verdict"] = verdict
     if verdict != "ok":
-        hint("status_gateway")
+        hint("gateway")
     # The served profiles behind the verdict: two integers, plus the names that are not reachable —
     # the same datum `profiles_list` and the Ledger page read, never another toolset's content.
     info = served_info()

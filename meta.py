@@ -59,6 +59,11 @@ def note_source(name: str) -> None:
         col.sources.append(name)
 
 
+def current() -> "Collector | None":
+    """This call's collector (None outside a call): a tool may report what it read without a second read."""
+    return _current.get()
+
+
 def note_file(path: str | Path, source: str = "file") -> None:
     """Record that data was read from `path` (its mtime is reported)."""
     col = _current.get()
@@ -157,7 +162,7 @@ def build(profile: str | None, col: Collector | None, started_at: float, *, vers
         # come from old code; restart hermcp. (subprocess-backed tools are unaffected)
         out["hermcp_older_than_hermes_build"] = PROCESS_STARTED < built
         if out["hermcp_older_than_hermes_build"]:
-            # Visible in every _meta (hermes_health, orchestration_overview, ...): the warning survives a Hermes update
+            # Visible in every _meta (gateway, orchestration_overview, ...): the warning survives a Hermes update
             # until hermcp itself restarts, because the flag is recomputed from the process start time on every call.
             out["warnings"] = [f"hermcp process started before the Hermes build on disk (built {stamp.get('built_at')}): "
                                "in-process answers may come from old code. Restart hermcp.service with the hermcp_restart tool "

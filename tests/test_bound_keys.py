@@ -329,21 +329,22 @@ def test_approvals_only_own_and_default_is_shared(rig):
 
 def test_status_views_hide_other_profiles(rig):
     _gw(rig.home)
-    for tool, args in (("hermes_health", {"skills": False}), ("orchestration_overview", {"skills": False}),
-                       ("profiles_list", {"skills": False}), ("status_gateway", {})):
+    for tool, args in (("gateway", {}), ("gateway", {"detail": True}), ("orchestration_overview", {"skills": False}),
+                       ("profiles_list", {"skills": False})):
         r = rig.ok("w1", tool, **args)
         dump = json.dumps(r)
         assert "p2" not in dump and "researcher" not in dump, tool
-    h = rig.ok("w1", "hermes_health", skills=False)
-    assert h["profiles"] == ["p1"] and "hermes_home" not in h and set(h["gateway"]["platforms"]) == {"p1:telegram"}
+    g = rig.ok("w1", "gateway", detail=True)
+    assert (g["served"]["total"], g["served"]["reachable"]) == (1, 1) and set(g["profiles"]) == {"p1"}
+    assert set(g["platforms"]["state"]) == {"p1:telegram"} and "hermes_home" not in g
     o = rig.ok("w1", "orchestration_overview", skills=False)
     assert list(o["profiles"]) == ["p1"] and "hidden" in o["kanban"] and "hidden" in o["plugins"]
     assert "not visible" in o["approvals_pending"] or isinstance(o["approvals_pending"], dict)
     assert [p["name"] for p in rig.ok("w1", "profiles_list", skills=False)["profiles"]] == ["p1"]
     assert rig.call("w1", "profiles_show", name="p2")["error"]["code"] == "forbidden"
-    assert set(rig.ok("wd", "status_gateway")["platforms"]) == {"telegram"}              # default-bound: unprefixed only
-    full = rig.ok("adm", "hermes_health", skills=False)
-    assert set(full["profiles"]) >= {"p1", "p2"} and "hermes_home" in full
+    assert set(rig.ok("wd", "gateway", detail=True)["platforms"]["state"]) == {"telegram"}   # default-bound: unprefixed only
+    full = rig.ok("adm", "gateway")
+    assert full["served"]["total"] >= 3
 
 
 def test_stale_hidden_count_is_scoped_to_the_bound_profile(rig):
@@ -353,11 +354,12 @@ def test_stale_hidden_count_is_scoped_to_the_bound_profile(rig):
         "p2:telegram": {"state": "connected", "writer_pid": os.getpid(), "writer_start_time": 1, "updated_at": "u"},
         "p1:ghost": {"state": "retrying", "writer_pid": 7, "writer_start_time": 1},
         "p2:ghost": {"state": "retrying", "writer_pid": 7, "writer_start_time": 1}})
-    h = rig.ok("w1", "hermes_health", skills=False)
-    assert "stale_platforms" not in h["gateway"] and h["gateway"]["stale_platforms_hidden"] == 1
-    assert "p2:ghost" not in json.dumps(h)
-    hd = rig.ok("w1", "hermes_health", skills=False, debug=True)
-    assert set(hd["gateway"]["stale_platforms"]) == {"p1:ghost"}
+    g = rig.ok("w1", "gateway", detail=True)
+    assert "stale_platforms" not in g and g["platforms"]["stale_hidden"] == 1
+    assert "p2:ghost" not in json.dumps(g)
+    # `w1` is bound to one profile: it is not admin-on-unbound, so debug adds nothing beyond detail (#153)
+    gd = rig.ok("w1", "gateway", detail=True, debug=True)
+    assert "stale_platforms" not in gd and "writer_pids" not in gd
     o = rig.ok("w1", "orchestration_overview", skills=False)
     assert o["gateway"]["stale_platforms_hidden"] == 1 and "adapters_stale" not in o["profiles"]["p1"]
     p = rig.ok("w1", "profiles_list", skills=False)

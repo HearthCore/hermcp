@@ -339,7 +339,7 @@ def test_every_zero_argument_read_tool_is_clean(call):
     cfg["auxiliary"] = {"vision": {"api_key": LONG, "model": "m"}}
     (call.home / "config.yaml").write_text(yaml.safe_dump(cfg))
     (call.home / ".env").write_text(f"MY_TEST_PASS={PASS}\n")
-    skip = {"mcp_test", "approvals_answer", "chat_send", "plugins_check_updates", "status_doctor", "hermes_health",
+    skip = {"mcp_test", "approvals_answer", "chat_send", "plugins_check_updates", "status_doctor", "gateway",
             "skills_search", "orchestration_overview"}
     seen = 0
     for t in reg.tools.values():

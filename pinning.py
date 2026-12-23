@@ -18,11 +18,11 @@ OPEN = {
     "hermes_search_tools": "only lists tools the key may call",
     "hermes_whoami": "shows the key's own scopes",
     "skills_search": "public skill registries, no Hermes state",
-    "status_version": "version string only",
 }
 
 OWN = {
-    "hermes_health": "profiles, platforms, served/parked reduced to the key's profile(s)",
+    "gateway": "platforms, served/parked and profiles reduced to the key's profile(s); debug data needs an unbound "
+               "admin key (hermes_health, status_gateway and status_version merged, #153)",
     "ledger": "verdict, running runs, approval/run/cron counts reduced to the key's profile(s)",
     "agents_live": "only rows attributable to the key's profile(s); a profile argument outside the scope is refused",
     "orchestration_overview": "profiles, cron, MCP, plugins, gateway, runs reduced to the key's profile(s); no kanban config or boards",
@@ -90,7 +90,7 @@ NOTES = {
     "logs_tail": "own profile logs only; gateway/agent/errors of the default profile are the shared gateway log (denied); worker:<id> only for own tasks",
     "plugin_config_get": "profile config section and own plugin dir; shared plugin dirs: manifest only",
     "secrets_status": "own profile .env and config only; no default .env, no server environment",
-    "status_gateway": "platforms of other profiles are not shown",
+
     "chat_run_status": "run must belong to the key's profile (hermcp watch record)",
     "chat_run_stop": "same",
     "chat_run_approval": "same",

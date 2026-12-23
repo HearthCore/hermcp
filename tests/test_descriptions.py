@@ -104,9 +104,10 @@ def test_approval_tools_say_where_ids_come_from_and_what_is_allowed(reg):
 
 
 def test_health_profiles_config_and_inbox_descriptions(reg):
-    h = reg.tools["hermes_health"].description
-    for needle in ("stale_platforms", "attention", "health", "reachable_profiles", "inactive_profiles"):
-        assert needle in h, needle
+    g = reg.tools["gateway"].description
+    for needle in ("health", "platforms", "attention", "served", "update", "detail", "debug",
+                   "hermes_health", "status_gateway", "status_version"):
+        assert needle in g, needle
     pl = reg.tools["profiles_list"].description
     assert "reachable" in pl and "configuration on disk" in pl and "chat_send" in pl
     assert "[redacted]" in reg.tools["config_get"].description

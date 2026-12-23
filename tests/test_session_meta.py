@@ -10,7 +10,7 @@ What is held down here:
   says who started the work instead of hiding it. Free text (client, session handle, title, the session card)
   belongs to the key that owns the work: `runs_active` shows it for the caller's own runs and to admin keys,
   and carries identity and timing only for everybody else's;
-* `hermes_health` stays the short counters-only answer (the documented exception);
+* `gateway` stays the short counters-only answer (the documented exception);
 * a managed unit (kanban / admission worker, `kind=managed`) carries the id of the session it runs, so
   it is resolved too -- and a pid is only believed when the session's turn lease and the process start
   time agree, never because the pid happens to be in the answer.
@@ -399,19 +399,19 @@ def test_ledger_run_rows_carry_title_and_started_by(world):
 # the documented exception
 # ---------------------------------------------------------------------------
 
-def test_hermes_health_stays_the_short_counters_answer(app, world):
+def test_gateway_stays_the_short_counters_answer(app, world):
     gw = FakeGateway(world, agents({"kind": "chat", "session": KEY_DEFAULT, "pid": 1, "elapsed_s": 3.0,
                                     "idle_s": 1.0}))
     try:
-        r = call(app, "hermes_health")
+        r = call(app, "gateway")
         assert r["ok"], r
         result = r["result"]
         blob = json.dumps(result)
         for name in ("session_title", "session_ref", "started_by"):
             assert name not in blob
-        # still the counters/overview shape: profiles, gateway state, no per-agent list
+        # still the counters/overview shape: platforms and served, no per-agent list
         assert "agents" not in result and "count" not in result
-        assert "gateway" in result and "reachable_profiles" in result
+        assert result["platforms"].keys() >= {"connected", "total"} and "served" in result
     finally:
         gw.close()
 

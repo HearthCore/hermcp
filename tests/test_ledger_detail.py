@@ -109,15 +109,21 @@ class FakeRegistry:
             return {"ok": True, "result": {"profiles": [
                 {"name": "default", "reachable": True}, {"name": "developer", "reachable": True},
                 {"name": "parked", "reachable": False}]}}
-        if name == "status_gateway":
+        if name == "gateway":
             return {"ok": True, "result": {
-                "state": "running", "health": "ok", "pid": 4711, "active_agents": 2,
-                "code_version": "0.22.7", "state_updated_at": ago(0.1),
-                "platforms": {"telegram": {"state": "connected"},
-                              "email": {"state": "disconnected", "needs_attention": True, "error": "boom"}},
-                "stale_platforms": {}}}
+                "state": "running", "health": "ok",
+                "platforms": {"connected": 1, "total": 2,
+                              "state": {"telegram": {"state": "connected", "updated_at": ago(0.1)},
+                                        "email": {"state": "disconnected", "needs_attention": True,
+                                                  "error": "boom", "updated_at": ago(0.2)}}},
+                "attention": ["email"],
+                "served": {"reachable": 2, "total": 3, "not_reachable": ["parked"]},
+                "update": {"version": "0.22.7+1.gabc", "code_version": "0.22.7", "available": False,
+                           "checked_at": NOW},
+                "profiles": {}}}
         if name == "ledger":
             return {"ok": True, "result": {"verdict": "degraded", "profiles": {"reachable": 2, "total": 3},
+                                           "agents_running": 2,
                                            "_meta": {"hermes_version": "0.22.7+1.gabc"}}}
         if name == "sessions_list":
             rows = list(SESSIONS.get(profile, []))

@@ -350,6 +350,15 @@
   },
   "title": "Dashboard status"
  },
+ "gateway": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "title": "Gateway status"
+ },
  "gateway_restart": {
   "annotations": {
    "destructiveHint": true,
@@ -385,15 +394,6 @@
    "readOnlyHint": true
   },
   "title": "Describe a tool"
- },
- "hermes_health": {
-  "annotations": {
-   "destructiveHint": false,
-   "idempotentHint": true,
-   "openWorldHint": false,
-   "readOnlyHint": true
-  },
-  "title": "Health overview"
  },
  "hermes_search_tools": {
   "annotations": {
@@ -1286,15 +1286,6 @@
   },
   "title": "Run doctor diagnostics"
  },
- "status_gateway": {
-  "annotations": {
-   "destructiveHint": false,
-   "idempotentHint": true,
-   "openWorldHint": false,
-   "readOnlyHint": true
-  },
-  "title": "Gateway status"
- },
  "status_usage": {
   "annotations": {
    "destructiveHint": false,
@@ -1303,15 +1294,6 @@
    "readOnlyHint": true
   },
   "title": "Usage and cost report"
- },
- "status_version": {
-  "annotations": {
-   "destructiveHint": false,
-   "idempotentHint": true,
-   "openWorldHint": false,
-   "readOnlyHint": true
-  },
-  "title": "Hermes version"
  },
  "tools_disable": {
   "annotations": {

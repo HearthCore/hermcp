@@ -3,19 +3,25 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 
 from .. import __version__, meta
 from ..adapters import overview as OV
 from ..adapters.common import cli_text, hermes_scope, list_profile_names, profile_home  # noqa: F401
 from ..adapters.served import served_info, split_profiles
+from ..scopes import ACCESS_LEVELS
 from ..settings import hermes_home, ignored_profiles
 from ..toolsets import holds
 from . import reg
 
+#: What `debug=true` (raw gateway data) needs: the admin level on an unbound key — see `_debug_payload`.
+DEBUG_SCOPE = "admin"
+
 DEBUG_PROP = {"type": "boolean", "default": False,
-              "description": "Raw gateway data: also list profiles on the host ignore list (HERMCP_PROFILES_IGNORE) in "
-                             "served_profiles / parked_profiles and name them under ignored_profiles"}
+              "description": "Admin only: raw gateway data — process and writer PIDs, stale platform leftovers, "
+                             "sources with file ages, and profiles on the host ignore list (HERMCP_PROFILES_IGNORE) "
+                             "in the served / parked lists"}
 
 
 def _pid_alive(pid) -> bool:
@@ -26,58 +32,145 @@ def _pid_alive(pid) -> bool:
         return False
 
 
-@reg.tool("hermes_health", toolset="status", core=True,
-          description=("One-call overview: hermcp and Hermes version, the gateway process with `health` (ok or degraded, "
-                       "based only on platforms the running gateway reports; entries left behind by dead processes never "
-                       "count and are hidden by default, `stale_platforms_hidden` counts them, debug=true lists them "
-                       "under `stale_platforms`; `attention` names platforms that need action), "
-                       "and which profiles are served. Only profiles in `reachable_profiles` work with the chat tools; "
-                       "`inactive_profiles` exist only as configuration, `unknown_profiles` could not be determined. "
-                       "`profile_details` (detail=true; off by default, it is large) gives per profile the model, fallback chain, toolsets, "
-                       "platform_toolsets, served / parked, live adapters, MCP set and effective skill counts per "
-                       "platform; skills=false skips the skill counts. Every platform entry carries updated_at, "
-                       "writer_pid and a stale flag."),
-          properties={"detail": {"type": "boolean", "default": False}, "skills": {"type": "boolean", "default": True},
-                      "debug": DEBUG_PROP})
-def hermes_health(ctx, detail=False, skills=True, debug=False):
-    gw = scope_gateway(_gateway_state(profile_home("default")), ctx, debug)
-    sp = split_profiles([n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)], served_info())
-    ver = None
-    try:
-        ver = cli_text(["--version"], timeout=20).strip().splitlines()[0]
-    except Exception as exc:  # noqa: BLE001
-        ver = f"unavailable: {exc}"
-    sc = ctx.principal.scopes
-    full = (OV.profile_details(sp["ordered"], gw, with_skills=bool(skills) and holds(sc, "skills"),
-                               debug=debug, with_mcp=holds(sc, "mcp"))
-            if detail else {})
-    return {"hermcp": __version__, "hermes_version": ver,
-            **({} if ctx.restricted else {"hermes_home": str(hermes_home())}),
-            "gateway": gw, "profiles": sp["ordered"], "reachable_profiles": sp["reachable_profiles"],
-            "inactive_profiles": sp["inactive_profiles"], "unknown_profiles": sp["unknown_profiles"],
-            "served_source": sp["served_source"],
-            "profiles_note": "profiles lists all on disk, active first; only reachable_profiles are served by the "
-                             "running gateway (inactive ones are settings only; unknown = not determinable).",
-            "time": time.time(),
-            **({"profile_details": _profile_view(full, ctx.principal.scopes)} if detail else {})}
+def _version_facts() -> dict:
+    """Hermes version and update state, read once (issue #153): the install stamp plus one `hermes --version`.
 
-
-def _profile_view(details: dict, scopes) -> dict:
-    """Per-profile details without the MCP set and the skill counts a key's toolsets do not cover.
-
-    Both are another toolset's data: without `mcp` no server list and no count, without `skills` no
-    skill count (issue #159). Model, fallback chain, toolsets, adapters and served/parked stay.
+    `update.available` comes from the line the CLI prints for it, never from the version string: a local
+    build says `...dirty`, which is not an update. Without a stamp the first line of the CLI output is the
+    version, as `status_version` returned it. The CLI call is the only subprocess here (~0.4 s); everything
+    else in `gateway` is file reads.
     """
-    mcp_on, skills_on = holds(scopes, "mcp"), holds(scopes, "skills")
+    stamp = meta.hermes_stamp()
+    try:
+        out = cli_text(["--version"], timeout=20)
+    except Exception as exc:  # noqa: BLE001 - the rest of the answer stays useful
+        return {"version": stamp.get("version"), "available": None, "checked_at": time.time(),
+                "error": f"hermes --version: {exc}"[:200]}
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    low = out.lower()
+    # The running CLI's own line first (what `status_version` returned), the install stamp as the fallback: a
+    # binary that answers says which version it is; the stamp is what is on disk.
+    facts = {"version": (lines[0] if lines else None) or stamp.get("version"),
+             "available": True if "update available" in low else (False if "up to date" in low else None),
+             "checked_at": time.time()}
+    m = re.search(r"^Update available\b.*?(?:run\s+[`'\"]?([^'\"`]+)[`'\"]?)", out, re.I | re.M)
+    if m:
+        facts["command"] = m.group(1).strip()
+    return facts
+
+
+@reg.tool("gateway", toolset="status", core=True, profile_aware=True,
+          description=("The Hermes gateway in one call: `state` and `health` (ok or degraded, from the platforms the "
+                       "running gateway reports; leftovers of dead processes never count), `platforms` "
+                       "{connected, total} with `attention` naming only the platforms that need action, `served` "
+                       "{reachable, total} profiles (all names when some are not reachable), and `update` "
+                       "{version, code_version, available, command}. detail=true adds per-platform state and "
+                       "updated_at and `profiles`: model, fallback chain, toolsets, platform_toolsets and "
+                       "served/parked per profile (no MCP set, no skill counts — those are their toolsets). "
+                       "debug=true (admin) adds PIDs, writer PIDs, stale platform leftovers and the sources with "
+                       "their ages. Replaces `hermes_health`, `status_gateway` and `status_version`, gone with no "
+                       "alias. Read-only. `agents_running` (the number of live agents) is in `ledger`."),
+          properties={"detail": {"type": "boolean", "default": False},
+                      "debug": DEBUG_PROP})
+def gateway(ctx, detail=False, debug=False):
+    gw = scope_gateway(_gateway_state(profile_home("default")), ctx, debug)
+    # `scope_gateway` keeps `stale_platforms` in full only for debug (none of them for a plain call); raw leftovers
+    # with their writer PIDs and reasons are debug material, so they never leak through a detail=true answer (#153).
+    stale_raw = gw.get("stale_platforms") if isinstance(gw, dict) else None
+    if isinstance(gw, dict) and not debug:
+        stale_raw = gw.pop("stale_platforms", None)
+    stale_count = len(stale_raw or {}) or ((gw.get("stale_platforms_hidden") or 0) if isinstance(gw, dict) else 0)
+    sp = split_profiles([n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)], served_info())
+    plats = gw.get("platforms") or {}
+    connected = sum(1 for v in plats.values() if isinstance(v, dict) and v.get("state") == "connected")
+    reach = sp["reachable_profiles"]
+    names = sp["ordered"]
+    out: dict = {
+        "state": gw.get("state"),
+        "health": gw.get("health"),
+        "platforms": {"connected": connected, "total": len(plats)},
+        "attention": list(gw.get("attention") or []),
+        "served": {"reachable": len(reach), "total": len(names),
+                   **({"not_reachable": sorted(set(names) - set(reach))} if set(names) - set(reach) else {})},
+        "update": _version_facts(),
+    }
+    if detail or debug:
+        out["platforms"]["state"] = {n: _platform_state(n, gw) for n in plats}
+        # How many leftovers of dead gateway processes were hidden: a count, not raw process data, and the
+        # Ledger page shows it (#153). The raw entries with writer PIDs stay in `debug`.
+        if stale_count:
+            out["platforms"]["stale_hidden"] = stale_count
+        out["profiles"] = _profile_config(reach if gw.get("state") == "running" else [])
+    if debug:
+        out.update(_debug_payload(gw, ctx, stale_raw))
+    return out
+
+
+def _platform_state(name: str, gw: dict) -> dict:
+    """One line per current platform report: state, timestamp, error, attention, config-disabled flag — no PIDs."""
+    v = (gw.get("platforms") or {}).get(name) or {}
+    row = {"state": v.get("state"), "updated_at": v.get("updated_at")}
+    if v.get("needs_attention"):
+        row["needs_attention"] = True
+    if v.get("error"):
+        row["error"] = v["error"]
+    if v.get("config_disabled"):
+        row["config_disabled"] = v.get("config_disabled_reason") or True
+    return row
+
+
+def _profile_config(names: list[str]) -> dict:
+    """Per-profile configuration for `detail`: model, fallbacks, toolsets, adapters, served/parked (issue #153).
+
+    Built from `profile_details` with the MCP set and the skill counts switched OFF at the source: both belong
+    to other toolsets (#159), and the adapter is never run for this answer. Only profiles the gateway really
+    serves are read — an idle profile's config is not part of a gateway status. `config_source` (an absolute
+    path plus a read timestamp) is debug material and stays out.
+    """
+    if not names:
+        return {}
+    full = OV.profile_details(names, {"platforms": {}}, with_skills=False, with_mcp=False)
     out: dict = {}
-    for name, d in (details or {}).items():
-        row = {k: v for k, v in d.items() if k not in ("mcp", "skills")}
-        if mcp_on:
-            row["mcp"] = {"enabled_count": len((d.get("mcp") or {}).get("enabled") or []),
-                          "disabled_count": len((d.get("mcp") or {}).get("disabled") or [])}
-        if skills_on:
-            row["skills"] = d.get("skills")
-        out[name] = row
+    for n in names:
+        d = dict(full.get(n) or {})
+        # Belt and braces: the adapter is asked for neither set, and the answer drops them anyway, so no adapter
+        # change can leak another toolset's data through this tool (#153/#159).
+        for k in ("config_source", "mcp", "skills"):
+            d.pop(k, None)
+        out[n] = d
+    return out
+
+
+def _debug_payload(gw: dict, ctx, raw_stale: dict | None = None) -> dict:
+    """The raw view a caller may see: PIDs, writer PIDs, stale leftovers — admin level, unbound keys only.
+
+    Operator data needs more than admin access on an unbound key: a key restricted to named profiles inside
+    one Hermes home shares everything but conversation data with the other profiles (so `admin_tail` reads
+    the key store regardless), and a key bound to ONE profile never gets admin tools. Neither may reach the
+    machine's processes through a flag instead.
+    """
+    sc = ctx.principal.scopes
+    # Operator data needs the admin level, and never for a key bound to ONE profile (admin tools are refused
+    # for bound keys; the PIDs must not become reachable through a flag instead).
+    if sc.level() <= ACCESS_LEVELS["write"]:
+        return {"debug_withheld": f"debug needs the admin access level (this key is {sc.access!r})"}
+    if sc.bound_profile() is not None:
+        return {"debug_withheld": f"debug is operator data; this key is bound to profile {sc.bound_profile()!r}"}
+    out: dict = {"pid": gw.get("pid"), "pid_alive": gw.get("pid_alive"),
+                 "restart_requested": gw.get("restart_requested"), "exit_reason": gw.get("exit_reason"),
+                 "code_version": gw.get("code_version"),
+                 "writer_pids": {n: (v or {}).get("writer_pid")
+                                 for n, v in (gw.get("platforms") or {}).items() if isinstance(v, dict)}}
+    if raw_stale:
+        out["stale_platforms"] = raw_stale
+    else:
+        out["stale_platforms_hidden"] = gw.get("stale_platforms_hidden")
+    # Sources and ages of the files this very call read: the collector `_meta` already fills, not a second read.
+    col = meta.current()
+    if col is not None:
+        now = time.time()
+        out["sources"] = list(col.sources)
+        out["ages"] = [{"path": p, "age_s": None if m is None else round(now - m, 1)} for p, m in col.files.items()]
     return out
 
 
@@ -217,27 +310,9 @@ def _gateway_state(home) -> dict:
             "code_version": st.get("code_version"), "state_updated_at": st.get("updated_at")}
 
 
-@reg.tool("status_version", toolset="status", description="Hermes version string only. hermes_health gives the full overview.")
-def status_version(ctx):
-    return {"version": cli_text(["--version"], timeout=20).strip()}
-
-
-@reg.tool("status_gateway", toolset="status", profile_aware=True,
-          description=("Gateway process state and per-platform connection state of a profile, read from the gateway's "
-                       "state file (read-only). `platforms` are the current reports of the running process; leftovers "
-                       "of dead processes are ignored for health and hidden by default (`stale_platforms_hidden` counts "
-                       "them; debug=true lists them under `stale_platforms`); platforms disabled "
-                       "in config are flagged, not reported as errors. `health` is ok or degraded; `attention` lists "
-                       "platforms that need action. debug=true also shows the raw served/parked lists including "
-                       "profiles on the host ignore list."),
-          properties={"debug": DEBUG_PROP})
-def status_gateway(ctx, debug=False):
-    return scope_gateway(_gateway_state(profile_home(ctx.profile)), ctx, debug)
-
-
 @reg.tool("agents_live", toolset="status", core=True,
-          description=("Which agents are running, in one call (hermes_health only gives the number "
-                       "`active_agents`). One row per unit of work in the gateway, whatever started it: chat turns, cron "
+          description=("Which agents are running, in one call (`ledger` gives the count `agents_running`). One row "
+                       "per unit of work in the gateway, whatever started it: chat turns, cron "
                        "jobs, kanban workers, delegations. Per row: `kind`, `profile`, `source`, `session_ref` (short "
                        "hash), `run_id` (API runs), `session_id`, `session_title` (live from the session database), "
                        "`started_by` (client or agent), `elapsed_s`, `idle_s`, `model`, `current_tool`, `pid`, for cron "

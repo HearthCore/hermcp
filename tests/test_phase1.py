@@ -205,7 +205,7 @@ def test_access_hierarchy(happ):
 def test_toolset_allowlist_and_deny(happ):
     reg = happ.registry
     s = Scopes(access="admin", toolsets=["status"], deny_tools=["status_doctor"])
-    assert s.tool_allowed(reg.tools["status_gateway"])[0]
+    assert s.tool_allowed(reg.tools["gateway"])[0]
     assert not s.tool_allowed(reg.tools["status_doctor"])[0]
     assert not s.tool_allowed(reg.tools["config_get"])[0]
     assert s.tool_allowed(reg.tools["hermes_call"])[0]   # meta always available
@@ -321,7 +321,7 @@ def test_toolset_scope_hides_from_list(happ):
     c = TestClient(happ.app)
     t = mk(happ, "s", access="admin", toolsets=["status"])
     names = tool_names(c, t)
-    assert "hermes_health" in names and "config_get" not in names and "kanban_list" not in names
+    assert "gateway" in names and "config_get" not in names and "kanban_list" not in names
 
 
 def test_core_tool_count_reasonable(happ):
