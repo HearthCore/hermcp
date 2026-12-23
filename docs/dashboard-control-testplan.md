@@ -18,8 +18,8 @@ On another host replace them by what `dashboard_status` of step 1 shows and keep
 
 ## Step 0: baseline
 
-Call `hermes_health` with `{"detail": false}`. Record `gateway.pid` (also `_meta.gateway_pid`).
-Expected: `gateway.pid` is a number and `_meta.gateway_alive` is true.
+Call `gateway` with `{"debug": true}`. Record `pid` (also `_meta.gateway_pid`).
+Expected: `pid` is a number and `_meta.gateway_alive` is true.
 Abort if: the gateway is not alive (do not start a restart test on a sick system).
 
 ## Step 1: dashboard_status on the real system
@@ -77,7 +77,7 @@ Expected: same as step 3 (plan only).
 
 ## Step 5: nothing changed
 
-Call `dashboard_status` with `{}` and `hermes_health` with `{"detail": false}`.
+Call `dashboard_status` with `{}` and `gateway` with `{"debug": true}`.
 
 Expected: `pid` equals the dashboard baseline PID (same process, `unit.active_since` unchanged), `http["/"]` still 302/200;
 `gateway.pid` equals the step 0 value.
@@ -126,7 +126,7 @@ automatic dry-run pass.
    `verify.http["/"]` 302/200, `verify.http["/api/status"]` 200, `verify.log_errors` empty (non-empty = report the lines,
    not a failure by itself).
 3. Call `dashboard_status`: `pid` equals `new_pid`, `unit.state: active`.
-4. Call `hermes_health`: `gateway.pid` equals the step 0 value (the gateway must not have been touched).
+4. Call `gateway` with `{"debug": true}`: `pid` equals the step 0 value (the gateway must not have been touched).
 5. If the answer is `error.code == "restart_failed"`: do not repeat. Report `error.verify`, `error.steps`,
    `error.manual`. hermcp already tried `reset-failed` + `start` once.
 

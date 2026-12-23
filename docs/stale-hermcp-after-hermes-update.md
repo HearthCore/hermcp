@@ -13,7 +13,7 @@ in-process answers do not.
 - `_meta.hermcp_older_than_hermes_build` is `true`
 - `_meta.warnings` carries the restart hint
 
-Every tool returns `_meta`, so the warning shows up in `hermes_health` and `orchestration_overview`.
+Every tool returns `_meta`, so the warning shows up in `gateway` and `orchestration_overview`.
 
 ## Two ways to restart hermcp
 
@@ -33,7 +33,7 @@ Every tool returns `_meta`, so the warning shows up in `hermes_health` and `orch
      timer was confirmed `active`. A failed or vanished timer answers with `restart_failed`,
      `applied: false` and the exit code / timer state;
    - rate limit: one real restart per 60 s — consumed only when a restart was actually queued;
-   - the answer contains `old_pid`, `old_started_at` and `timer_unit`. Verify success with `hermes_health`:
+   - the answer contains `old_pid`, `old_started_at` and `timer_unit`. Verify success with `gateway`:
      `_meta.hermcp.started_at` must be greater than `old_started_at`, and
      `_meta.hermcp_older_than_hermes_build` must be `false`.
 

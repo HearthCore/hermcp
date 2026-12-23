@@ -134,12 +134,10 @@ Regenerate with `python -m hermcp docs-bound-keys` (or `hermcp keys policy` for 
 | `skills_search` | read | yes | public skill registries, no Hermes state |
 | `skills_uninstall` | admin | no | admin tools are not available to a key bound to one profile |
 | `skills_view` | read | yes (own profile) | profile argument forced to the bound profile |
-| `hermes_health` | read | filtered | profiles, platforms, served/parked reduced to the key's profile(s) |
+| `gateway` | read | filtered | platforms, served and profiles reduced to the key's profile(s); `debug` needs admin on an unbound key |
 | `orchestration_overview` | read | filtered | profiles, cron, MCP, plugins, gateway, runs reduced to the key's profile(s); no kanban config or boards |
 | `status_doctor` | read | yes (own profile) | profile argument forced to the bound profile |
-| `status_gateway` | read | yes (own profile) | platforms of other profiles are not shown |
 | `status_usage` | read | yes (own profile) | profile argument forced to the bound profile |
-| `status_version` | read | yes | version string only |
 | `tools_disable` | write | yes (own profile) | profile argument forced to the bound profile |
 | `tools_enable` | write | yes (own profile) | profile argument forced to the bound profile |
 | `tools_list` | read | yes (own profile) | profile argument forced to the bound profile |

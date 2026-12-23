@@ -2,7 +2,7 @@
 
 SessionStart-Hook: beim Start einer Claude-Code-Session holt er einmal
 `ledger` vom hermcp und legt eine kompakte Zusammenfassung als Kontext ab
-(Verdict, laufende eigene Runs, Aufmerksamkeitszahlen, nächster Schritt).
+(Verdict, laufende Runs des Key-Profils, Aufmerksamkeitszahlen, nächster Schritt).
 Nur lesend, keine Secrets im Plugin.
 
 ## Installation

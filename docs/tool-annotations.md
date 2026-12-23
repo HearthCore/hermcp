@@ -6,7 +6,7 @@ Every tool carries a `title` and the four MCP `ToolAnnotations` hints (`readOnly
 
 **Hints are advisory; scopes enforce.** The hints tell a client what kind of prompt to show before it calls a tool. What a key may actually call is decided by its scopes (`access`, `toolsets`, `deny_tools`, plus the explicit `approvals`, `dangerous`, `secrets_write`, `inbox_push` flags), and `tools/list` only advertises what that key may use. Never read a permission out of a hint.
 
-100 of 151 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 51 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
+98 of 149 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 51 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
 
 Class codes (the four booleans, so they cannot drift apart):
 
@@ -183,13 +183,11 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `skills_uninstall` | skills | admin | `D` | no | yes | no | no | Skills uninstall |
 | `skills_view` | skills | read | `R` | yes | no | yes | no | Skills view |
 | `agents_live` | status | read | `R` | yes | no | yes | no | List live agents |
-| `hermes_health` | status | read | `R` | yes | no | yes | no | Health overview |
+| `gateway` | status | read | `R` | yes | no | yes | no | Gateway status |
 | `ledger` | status | read | `R` | yes | no | yes | no | Ledger digest |
 | `orchestration_overview` | status | read | `R` | yes | no | yes | no | Orchestration overview |
 | `status_doctor` | status | read | `R-o` | yes | no | yes | yes | Run doctor diagnostics |
-| `status_gateway` | status | read | `R` | yes | no | yes | no | Gateway status |
 | `status_usage` | status | read | `R` | yes | no | yes | no | Usage and cost report |
-| `status_version` | status | read | `R` | yes | no | yes | no | Hermes version |
 | `tools_disable` | tools | write | `C-i` | no | no | yes | no | Tools disable |
 | `tools_enable` | tools | write | `C-i` | no | no | yes | no | Tools enable |
 | `tools_list` | tools | read | `R` | yes | no | yes | no | Tools list |
