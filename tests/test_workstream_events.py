@@ -484,3 +484,101 @@ def test_only_the_exact_selector_and_event_type_are_accepted(tmp_path):
             service.subscribe(principal, params)
     assert WE.validate_selector({"workstream_id": "ws-alpha-1"}) is True
     assert WE.validate_selector({"workstream_id": "w"}) is False
+
+
+# -- expiry of a watched member: umbrella route (hermcp #172 review) -------------------------------
+def _lost_rows(box):
+    with box._session() as db:
+        return [dict(r) for r in db.execute(
+            "SELECT id, run_id FROM events WHERE kind='run_lost' AND origin='watcher'").fetchall()]
+
+
+def _expire_watch(box, run_id):
+    with box._session() as db:
+        db.execute("UPDATE watches SET expires_at=? WHERE run_id=?", (time.time() - 1, run_id))
+    box.settle_watches()
+
+
+def test_umbrella_only_expiry_projects_one_lost_row_and_delivers_it(tmp_path):
+    box, store, key, principal = _setup(tmp_path)
+    box.ws_open("ws-alpha-1", key.id, key.name)
+    box.ws_bind("ws-alpha-1", key.id, "run", "run_umb", scope="default", profile="default")
+    _watch(box, key, "run_umb")
+    sent = []
+    EventsService(box, store, post=_post(sent)).subscribe(principal, _params("ws-alpha-1"))
+    assert _typed(box) == []
+
+    _expire_watch(box, "run_umb")
+    assert [r["run_id"] for r in _lost_rows(box)] == ["run_umb"]
+    events = _typed(box)
+    assert len(events) == 1 and events[0][1]["status"] == "lost" and events[0][1]["run_id"] == "run_umb"
+    assert len(_outbox(box)) == 1
+
+    _drain(DeliveryWorker(box, store, post=_post(sent)))
+    assert [(e["name"], e["data"]["status"]) for e in sent] == [(WE.UPDATED, "lost")]
+    assert _receipts(box) == [("delivered", 200)]
+
+
+def test_expiry_without_any_subscription_stays_silent(tmp_path):
+    box, store, key, _ = _setup(tmp_path)
+    box.ws_open("ws-alpha-1", key.id, key.name)
+    box.ws_bind("ws-alpha-1", key.id, "run", "run_plain", scope="default", profile="default")
+    _watch(box, key, "run_plain")
+    _expire_watch(box, "run_plain")
+    assert _lost_rows(box) == [] and _typed(box) == [] and _outbox(box) == []
+
+
+def test_run_and_umbrella_subscriptions_give_one_lost_row(tmp_path):
+    box, store, key, principal = _setup(tmp_path)
+    box.ws_open("ws-alpha-1", key.id, key.name)
+    box.ws_bind("ws-alpha-1", key.id, "run", "run_both", scope="default", profile="default")
+    _watch(box, key, "run_both")
+    service = EventsService(box, store, post=_post([]))
+    service.subscribe(principal, _params("ws-alpha-1"))
+    service.subscribe(principal, {"name": "hermes.run.settled",
+                                  "arguments": {"run_id": "run_both", "profile": "default"},
+                                  "delivery": {"mode": "webhook", "url": CALLBACK, "secret": SECRET}})
+    _expire_watch(box, "run_both")
+    assert len(_lost_rows(box)) == 1
+    assert len(_typed(box)) == 1
+
+
+def test_unsubscribed_umbrella_expires_silently(tmp_path):
+    box, store, key, principal = _setup(tmp_path)
+    box.ws_open("ws-alpha-1", key.id, key.name)
+    box.ws_bind("ws-alpha-1", key.id, "run", "run_gone", scope="default", profile="default")
+    _watch(box, key, "run_gone")
+    service = EventsService(box, store, post=_post([]))
+    service.subscribe(principal, _params("ws-alpha-1"))
+    service.unsubscribe(principal, _params("ws-alpha-1"))
+    _expire_watch(box, "run_gone")
+    assert _lost_rows(box) == [] and _typed(box) == []
+
+
+def test_umbrella_of_another_workstream_does_not_claim_a_non_member(tmp_path):
+    box, store, key, principal = _setup(tmp_path)
+    box.ws_open("ws-alpha-1", key.id, key.name)
+    box.ws_open("ws-beta-1", key.id, key.name)
+    box.ws_bind("ws-alpha-1", key.id, "run", "run_alpha", scope="default", profile="default")
+    _watch(box, key, "run_alpha")
+    _watch(box, key, "run_stray")
+    EventsService(box, store, post=_post([])).subscribe(principal, _params("ws-beta-1"))
+    _expire_watch(box, "run_alpha")
+    _expire_watch(box, "run_stray")
+    assert _lost_rows(box) == [] and _typed(box) == []
+
+
+# -- optional approval_id is validated when present ------------------------------------------------
+_APPROVAL = {"workstream_id": "ws-alpha-1", "member_kind": "approval", "status": "requested",
+             "timestamp": "2026-12-23T10:00:00.000000Z", "profile": "default", "run_id": "run_1",
+             "approval_id": "appr-1"}
+
+
+def test_valid_approval_id_passes_validation():
+    assert WE.validate_payload(dict(_APPROVAL)) is True
+    assert WE.validate_payload({k: v for k, v in _APPROVAL.items() if k != "approval_id"}) is True
+
+
+@pytest.mark.parametrize("bad", ["bad id", "", "x" * 257, 7, None, "a/b", "ok\n"])
+def test_malformed_approval_id_is_rejected(bad):
+    assert WE.validate_payload({**_APPROVAL, "approval_id": bad}) is False

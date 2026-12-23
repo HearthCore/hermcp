@@ -118,7 +118,9 @@ def validate_payload(payload: Any) -> bool:
         return False
     if not _ident(payload["timestamp"]) or not _ISO.fullmatch(payload["timestamp"]):
         return False
-    return all(_ident(payload[k]) for k in required - {"member_kind", "status", "timestamp"})
+    # Optional keys (the approval's id) are identifiers too when they are present.
+    ident_keys = (required | OPTIONAL_KEYS.get(member_kind, frozenset())) - {"member_kind", "status", "timestamp"}
+    return all(_ident(payload[k]) for k in ident_keys if k in payload)
 
 
 def validate_selector(keys: Any) -> bool:

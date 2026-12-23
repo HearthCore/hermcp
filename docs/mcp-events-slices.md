@@ -80,6 +80,7 @@ Not included: descendants, session-wide attribution, anything inferred from titl
 - **Catchup:** a new subscription receives the newest 200 already-retained events of its exact workstream, in the same transaction as the subscription. Events older than the Ledger retention window are not backfilled. The cutoff uses the stored timestamp's microsecond format; a whole-second cutoff would drop events in its own second.
 - **Authorization:** subscribing requires that the key owns the workstream and that it has not expired. Delivery re-checks, against the key's current scopes and under the admission lock, the owner, the expiry, the membership row and the source kind's own rule (run: profile plus watch; card: `kanban` toolset plus live assignee; approval: approvals scope plus profile). Revocation, narrowing and expiry stop delivery without a restart.
 - **Compatibility:** existing run, card, approval and session subscriptions and their selectors are unchanged. The workstream event adds no new worker, store, cursor or Core hook.
+- **Watch expiry:** a watched run that expires before a terminal state gets one `run_lost` row when its key holds a run subscription or an active umbrella subscription for a workstream that the key owns and that contains the run. Without either, expiry stays silent as before.
 
 Verification scope: unit and integration tests in `tests/test_workstream_events.py` on a local Ledger. Real client registration against a deployed build has not been run and is not claimed by this section.
 
