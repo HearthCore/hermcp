@@ -1,15 +1,20 @@
 """orchestration_overview: one compact call that orients an agent about the whole Hermes setup."""
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .. import meta
 from ..adapters import overview as OV
 from ..adapters.common import cli_json, list_profile_names, profile_home
 from ..adapters.served import served_info
+from ..scopes import Scopes
 from ..toolsets import holds, scope_view
 from . import reg
 from .status import DEBUG_PROP, _gateway_state, scope_gateway
+
+#: The digest's name. No `hermes_` prefix: the server prefix already says Hermes (issue #152).
+DIGEST = "ledger"
 
 
 def _plugins_config_summary() -> dict:
@@ -227,149 +232,126 @@ def narrow_live_agents(snap: dict, scopes) -> dict:
     return out
 
 
-def _without_run_counts(digest: dict) -> dict:
-    """The digest without the run half: no unread count by kind, no backlog, no failed-run number.
-
-    Approvals still count when the key holds them (they are the approvals toolset's own data); the
-    rest of the digest is run traffic and belongs to the inbox toolset (issue #159).
-    """
-    if not isinstance(digest, dict):
-        return digest
-    out = dict(digest)
-    out.pop("unread", None)
-    out.pop("unread_by_kind", None)
-    out.pop("older_unread", None)
-    out.pop("failed_runs_24h", None)
-    out.setdefault("approvals_waiting", 0)      # the approvals half stays a count, never a row
-    out["hidden"] = "inbox events need the inbox toolset"
-    return out
-
-
 def _runs_visible(ctx) -> bool:
     """Runs are the inbox toolset's data: a key without `inbox` gets neither a row nor a count."""
     return holds(ctx.principal.scopes, "inbox")
 
 
-def _without_kind(digest: dict, kind: str) -> dict:
-    """Drop one kind from a live-agents digest and keep its counts consistent with the rows left."""
-    if not isinstance(digest, dict) or not digest.get("available"):
-        return digest
-    by_kind = dict(digest.get("by_kind") or {})
-    gone = by_kind.pop(kind, 0)
-    if not gone:
-        return digest
-    out = dict(digest)
-    out["by_kind"] = by_kind
-    if isinstance(out.get("agents"), int):
-        out["agents"] = max(0, out["agents"] - gone)
-    return out
-
-
-def _drop_kind(runs_block: dict, kind: str) -> None:
-    """A runs block counts a kind it may not show: remove the count, keep the rest of the block."""
-    for key in ("by_kind", "kinds"):
-        if isinstance(runs_block.get(key), dict):
-            runs_block[key].pop(kind, None)
-
-
-@reg.tool("hermes_status", toolset="status", core=True,
-          description=("START HERE. Level-0 digest in one cheap call (well under 1 KB): `verdict` (ok, degraded, down), "
-                       "gateway state and platforms that are not connected, how many profiles are reachable, runs still "
-                       "going: `runs.mine` (started with your key; admin keys also see `other_keys`) and `gateway_agents` (everything the "
-                       "gateway itself runs, by kind, with `idle_5m` / `wedged` when something has been silent), pending approvals (counts, needs the approvals scope) "
-                       "and YOUR inbox: unread events by kind, `older_unread` backlog and failed runs of the last 24 h. "
-                       "Counts only, never event text. `next` names the tool to call for whatever needs attention; "
-                       "details live one level down (inbox_poll, runs_active, approvals_pending, status_gateway), the "
-                       "whole setup in orchestration_overview, per-profile configuration in hermes_health "
-                       "detail=true."),
-          properties={"consumer": {"type": "string", "minLength": 1, "maxLength": 48,
-                                   "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:@/-]*$",
-                                   "description": "Same consumer label you pass to inbox_poll (see there)"}})
-def hermes_status(ctx, consumer=None):
+@reg.tool(DIGEST, toolset="status", core=True, meta_opt_in=True,
+          description=(
+              "START HERE. The compact ledger digest of one cheap call: `verdict` (ok, degraded, down) with the "
+              "profiles the running gateway serves (`profiles`: reachable/total), "
+              "`running` (runs your key started and that are still going, with `waiting_for_approval` beneath it), "
+              "`attention` "
+              "(counts and ids only, never event or approval text: `failed_runs_24h`, `approvals` waiting, "
+              "failed `cron` jobs) and `next`, which names the tool to open for each item. A section whose toolset "
+              "you do not hold is left out completely, `running` included; `next` only ever names tools your key "
+              "may call. Details live one level down (`inbox_poll`, `runs_active`, `approvals_pending`, "
+              "`cron_list`), the whole setup in `orchestration_overview`, per-profile configuration in "
+              "`hermes_health detail=true`. This tool replaces the former `hermes_status`; it is gone, with no "
+              "alias. No `_meta` by default: pass `_meta=true` to get the provenance block."),
+          properties={"_meta": {"type": "boolean", "default": False,
+                                "description": "Also return the provenance block (source, generated_at, gateway "
+                                               "state, versions). Off by default to keep the digest small."}})
+def ledger(ctx, _meta=False):
     from ..adapters.inbox_store import get_inbox
-    from .inbox import _approvals, _consumer, _profiles, runs_active
+    from .inbox import _profiles, runs_active
+    sc: Scopes = ctx.principal.scopes
+    names = [n for n in list_profile_names() if sc.profile_allowed(n)]
+    runs_on, cron_on = _runs_visible(ctx), holds(sc, "cron")
+    out: dict = {}
+    attention: list[dict] = []
+    nexts: list[str] = []
+    # -- verdict (gateway; never a run, approval or job number)
     gw = scope_gateway(_gateway_state(profile_home("default")), ctx)
-    info = served_info()
-    names = [n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)]
-    reach = [n for n in names if n in info["served"]] if gw.get("state") == "running" else []
+    state = gw.get("state")
     platforms = gw.get("platforms") or {}
     bad = {k: v.get("state") for k, v in platforms.items() if v.get("state") != "connected"}
-    state = gw.get("state")
     verdict = "down" if state != "running" else ("degraded" if gw.get("health") != "ok" or bad or gw.get("attention")
                                                   else "ok")
-    out: dict = {"verdict": verdict,
-                 "gateway": {"state": state, "pid": gw.get("pid"),
-                             "platforms_connected": len(platforms) - len(bad), "platforms_total": len(platforms),
-                             **({"not_connected": bad} if bad else {}),
-                             **({"attention": gw.get("attention")} if gw.get("attention") else {})},
-                 "profiles": {"reachable": len(reach), "total": len(names),
-                              **({"not_reachable": sorted(set(names) - set(reach))} if set(names) - set(reach) else {})}}
-    try:
-        from ..adapters import active_work as AW
-        runs_on = _runs_visible(ctx)         # the inbox toolset owns the runs: no row, no count without it
-        if not runs_on:
-            out["runs"] = {"hidden": "runs need the inbox toolset"}
-        else:
-            mine = runs_active(ctx)["runs"]
-            out["runs"] = {"mine": len(mine),
-                           "waiting_for_approval": sum(1 for r in mine if "approval" in str(r.get("activity"))
-                                                       or r.get("status") == "waiting_for_approval")}
-            if ctx.principal.scopes.access == "admin":     # other keys' runs started through hermcp (counts only)
-                allr = get_inbox(ctx.settings).running(key_id=None)
-                out["runs"]["other_keys"] = max(0, len(allr) - len(mine))
-        ga = AW.health_digest(
-            AW.snapshot(allowed_profiles=set(ctx.principal.scopes.profiles) if ctx.restricted else None,
-                        settings=ctx.settings, resolve=False))     # counts only: no per-row metadata
-        # A cron row in the live list is the cron toolset's data: it is left out of every count when
-        # the key does not hold cron (issue #159).
-        cron_on = holds(ctx.principal.scopes, "cron")
-        if not cron_on:
-            ga = _without_kind(ga, "cron")
-            _drop_kind(out.get("runs") or {}, "cron")
-        out["gateway_agents"] = ga
-    except Exception as exc:  # noqa: BLE001
-        out["runs"] = {"error": f"{type(exc).__name__}"}
-    appr = approvals_overview(ctx, names, info)
-    if isinstance(appr, dict):
-        counts = {n: c for n, c in appr.items() if isinstance(c, int) and c}
-        out["approvals_pending"] = {"total": sum(counts.values()), **({"by_profile": counts} if counts else {})}
-    else:
-        out["approvals_pending"] = "not visible to this key"
-    scoped = _approvals(ctx)                 # query-level: no approval row, id or count without the scope
-    out["inbox"] = get_inbox(ctx.settings).digest(profiles=_profiles(ctx), consumer=_consumer(ctx, consumer),
-                                                  approvals=scoped)
-    if not _runs_visible(ctx):
-        # The digest counts run events; without the inbox toolset those counts would advertise rows
-        # the key may not read, so the whole run half of the digest is absent (issue #159).
-        out["inbox"] = _without_run_counts(out["inbox"])
-    try:                                    # Teil 4: the open approvals themselves, not just a count
-        waiting = get_inbox(ctx.settings).open_approvals(_profiles(ctx), approvals=scoped)
-        if waiting:
-            rows = [{k: a[k] for k in ("approval_key", "ts", "profile", "surface") if a.get(k)} for a in waiting[:10]]
-            if ctx.principal.scopes.approvals:   # the text of what would run needs the explicit scope
-                rows = [r | {k: a[k] for k in ("summary",) if a.get(k)}
-                        | {"action": a.get("action"), "run_id": a.get("run_id"), "session_key": a.get("session_key")}
-                        for r, a in zip(rows, waiting)]
-            out["inbox"]["open_approvals"] = rows
-    except Exception:  # noqa: BLE001
-        pass
-    nxt = []
+    out["verdict"] = verdict
     if verdict != "ok":
-        nxt.append("status_gateway")
-    if out["inbox"].get("unread"):
-        nxt.append("inbox_poll")
-    if out["inbox"].get("approvals_waiting"):
-        nxt.append("approval_detail <approval_key> (state, decision, protocol)")
-    if out["inbox"].get("older_unread"):
-        nxt.append("inbox_ack all=true (or inbox_poll include_older=true)")
-    if out["inbox"].get("failed_runs_24h"):
-        nxt.append("inbox_list kind=run_failed, then chat_run_status <run_id>")
-    if isinstance(out["approvals_pending"], dict) and out["approvals_pending"]["total"]:
-        nxt.append("approvals_pending")
-    ga = out.get("gateway_agents") or {}
-    if ga.get("idle_5m") or ga.get("wedged"):
-        nxt.append("agents_live (idle_s / wedged per agent)")
-    if out["runs"].get("mine"):
-        nxt.append("runs_active")
-    out["next"] = nxt or ["nothing needs attention"]
+        nexts.append("status_gateway")
+    # The served profiles behind the verdict: two integers, plus the names that are not reachable —
+    # the same datum `profiles_list` and the Ledger page read, never another toolset's content.
+    info = served_info()
+    reach = [n for n in names if n in info["served"]] if state == "running" else []
+    out["profiles"] = {"reachable": len(reach), "total": len(names),
+                       **({"not_reachable": sorted(set(names) - set(reach))} if set(names) - set(reach) else {})}
+    # -- running: the key's own runs (inbox toolset)
+    if runs_on:
+        try:
+            mine = runs_active(ctx)["runs"]
+            waiting = sum(1 for r in mine if r.get("status") == "waiting_for_approval"
+                          or "approval" in str(r.get("activity")))
+            out["running"] = len(mine)
+            if waiting:
+                out["waiting_for_approval"] = waiting
+                attention.append({"kind": "waiting_for_approval", "count": waiting})
+            if mine:
+                nexts.append("runs_active")
+        except Exception as exc:  # noqa: BLE001 - one unreadable section must not hide the rest
+            out["running"] = 0
+            out["error"] = f"runs: {type(exc).__name__}"
+    # -- attention: failed runs of the last 24 h (inbox toolset; approvals=False so the approvals
+    #    section below owns that number, with or without the scope)
+    if runs_on:
+        try:
+            digest = get_inbox(ctx.settings).digest(profiles=_profiles(ctx), approvals=False)
+            if digest.get("failed_runs_24h"):
+                attention.append({"kind": "failed_runs_24h", "count": int(digest["failed_runs_24h"])})
+                # Only the inbox toolset's own read: `chat_run_status` is another toolset's tool and
+                # must not be named for a key that does not hold `chat` (issue #152).
+                nexts.append("inbox_list kind=run_failed")
+        except Exception as exc:  # noqa: BLE001
+            out.setdefault("error", f"inbox: {type(exc).__name__}")
+    # -- attention: approvals (the explicit scope; the store query is the gate, as in #159).
+    #    The Ledger page answers this from the run bridge, which never lists another profile's
+    #    approvals, so a key restricted to named profiles keeps using it; the page's own tool set
+    #    holds no approvals scope, and its verdict does not depend on this row.
+    if sc.approvals:
+        pending: int | str | None = None
+        if not sc.restricted:
+            appr = approvals_overview(ctx, names, info)
+            pending = sum(c for c in appr.values() if isinstance(c, int)) if isinstance(appr, dict) else appr
+        if pending is None:
+            try:
+                pending = len(get_inbox(ctx.settings).open_approvals(_profiles(ctx), approvals=True))
+            except Exception as exc:  # noqa: BLE001
+                pending = f"unavailable: {type(exc).__name__}"
+        if isinstance(pending, int) and pending:
+            attention.append({"kind": "approvals", "count": pending})
+            # The count is the scope's; the hint is only added when the key can really run the tool
+            # (the approvals scope does not put the approvals toolset into `toolsets`, and an empty
+            # toolset list grants nothing — a hint to a dead name would be worse than none).
+            target = ctx.registry.tools.get("approvals_pending")
+            if target is not None and sc.tool_allowed(target)[0]:
+                nexts.append("approvals_pending")
+    # -- attention: failed cron jobs (cron toolset; jobs.json only, no new monitoring). Which jobs is
+    #    detail, and job names are free text: the count is all this digest carries, `cron_list` lists them.
+    if cron_on:
+        failed = _failed_cron(names)
+        if failed:
+            attention.append({"kind": "failed_cron", "count": failed})
+    out["attention"] = attention
+    out["next"] = nexts or ["nothing to do"]
+    if _meta:
+        # Opt-in here, on this tool only: the registry adds its block to every other tool's answer.
+        from .. import __version__
+        col, token = meta.begin()
+        try:
+            out["_meta"] = meta.build(None, col, time.time(), version=__version__)
+        finally:
+            meta.end(token)
     return out
+
+
+def _failed_cron(names: list[str]) -> int:
+    """Jobs whose last run failed, over the key's profiles — one read of each jobs.json, nothing else."""
+    total = 0
+    for n in names:
+        try:
+            total += len(OV.cron_summary(n).get("last_status_error") or [])
+        except Exception:  # noqa: BLE001 - an unreadable jobs.json counts nothing
+            continue
+    return total

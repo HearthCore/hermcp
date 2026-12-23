@@ -168,7 +168,7 @@ def render_annotations(out: Path) -> Path:
        "whose content depends on *this* call: a consumer's inbox floor and `last_seen`, a read mark, "
        "a card, a pushed event, a dispatched tool call. That is why `inbox_poll` is `C-i` (the first "
        "poll registers the consumer and freezes its floor, so later polls never deliver what came "
-       "before it) while the counts-only `hermes_status` — which only reads the digest — stays `R`: "
+       "before it) while the counts-only `ledger` digest — which only reads the digest — stays `R`: "
        "`Inbox.digest()` registers no consumer.\n")
     A_("**destructiveHint=true means the call erases or replaces what already exists** — delete, "
        "unset, overwrite a stored value/definition/name, abort a running thing, or authorise someone "

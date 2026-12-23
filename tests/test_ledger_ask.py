@@ -41,7 +41,7 @@ def test_approval_prompt_names_the_approval_and_asks_for_a_recommendation():
     for word in ("once", "session", "deny"):
         assert word in p
     assert "Nicht selbst antworten, nur beraten" in p
-    assert "approval_detail" in p and "hermes_status" in p
+    assert "approval_detail" in p and "ledger" in p
 
 
 def test_failed_run_prompt_asks_for_cause_completeness_and_continuation():
@@ -83,7 +83,7 @@ def test_every_prompt_sends_claude_to_the_tools_instead_of_embedding_content():
                         ("session", {"session_id": "s"})):
         p = ASK.prompt_for(kind, facts)
         assert "hermcp-Tools" in p, kind
-        for tool in ("hermes_status", "inbox_attention", "sessions_messages"):
+        for tool in ("ledger", "inbox_attention", "sessions_messages"):
             assert tool in p, (kind, tool)
 
 

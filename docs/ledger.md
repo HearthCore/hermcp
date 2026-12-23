@@ -38,7 +38,7 @@ Listen, kein „Clear errors" — nur eine gedimmte Zeile `✓ zero active inter
 die Listen darunter freigibt. Sobald irgendetwas offen ist (Fehler, Unterbrechung, wartende Freigabe
 oder in diesem Browser ausgeblendete Zeilen), erscheint das Panel unverändert. Dasselbe gilt für den
 Unterbrechungsblock, der sein eigenes Panel (`panel-interrupted`) hat. Die Kopfzähler bleiben in
-beiden Fällen identisch zu `hermes_status`.
+beiden Fällen identisch zu `ledger`.
 
 Fonts and stylesheet come from hermcp itself (`/ledger/assets/app.css`,
 `/ledger/assets/fonts/…`): JetBrains Mono and Sora as latin `woff2` subsets under the SIL Open Font

@@ -11,7 +11,7 @@ Everything that classifies an inbox row lives here:
   / ``history`` / ``noise``.
 * :func:`settled_text` — one plain sentence for a settled row ("ersetzt durch run_…").
 * :func:`group` — the buckets the page draws and the tools can hand out.
-* :func:`counts` — the numbers in ``hermes_status.inbox`` (``failed_runs_24h``,
+* :func:`counts` — the numbers of the level-0 digest (``failed_runs_24h``,
   ``approvals_waiting``) computed from the same buckets, so a badge cannot disagree with the list.
 
 The database side (``Inbox.attention``) uses the same predicate as ``digest``/``poll``; this

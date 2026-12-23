@@ -404,15 +404,6 @@
   },
   "title": "Search tools"
  },
- "hermes_status": {
-  "annotations": {
-   "destructiveHint": false,
-   "idempotentHint": true,
-   "openWorldHint": false,
-   "readOnlyHint": true
-  },
-  "title": "Level-0 status digest"
- },
  "hermes_whoami": {
   "annotations": {
    "destructiveHint": false,
@@ -637,6 +628,15 @@
    "readOnlyHint": true
   },
   "title": "List API keys"
+ },
+ "ledger": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "title": "Ledger digest"
  },
  "logs_tail": {
   "annotations": {

@@ -116,7 +116,7 @@ class FakeRegistry:
                 "platforms": {"telegram": {"state": "connected"},
                               "email": {"state": "disconnected", "needs_attention": True, "error": "boom"}},
                 "stale_platforms": {}}}
-        if name == "hermes_status":
+        if name == "ledger":
             return {"ok": True, "result": {"verdict": "degraded", "profiles": {"reachable": 2, "total": 3},
                                            "_meta": {"hermes_version": "0.22.7+1.gabc"}}}
         if name == "sessions_list":

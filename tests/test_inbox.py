@@ -242,18 +242,17 @@ def test_ack_needs_ids_or_all(box):
     assert not ok and err["code"] == "invalid_arguments"
 
 
-def test_hermes_status_is_a_small_digest_with_next_steps(home):
+def test_ledger_is_a_small_digest_with_next_steps(home):
     b2 = make(home)
-    ok, r = b2("admin", "hermes_status")
+    ok, r = b2("admin", "ledger")
     assert ok and r["verdict"] in ("ok", "degraded", "down")
-    assert set(r) >= {"verdict", "gateway", "profiles", "runs", "gateway_agents", "approvals_pending", "inbox", "next"}
-    assert "mine" in r["runs"]
+    assert set(r) >= {"verdict", "running", "attention", "next"}
     assert len(json.dumps(r)) < 1500                                  # level 0 stays small
-    assert r["inbox"]["unread"] == 0 and r["inbox"]["failed_runs_24h"] == 0
+    assert r["attention"] == [] or all(isinstance(a.get("count") or a.get("id"), (int, str)) for a in r["attention"])
 
 
 def test_a_digest_registers_no_consumer_read_state(home):
-    """`hermes_status` is a read tool: its inbox digest must not freeze a consumer floor.
+    """`ledger` is a read tool: its inbox digest must not freeze a consumer floor.
 
     Only a real `inbox_poll` decides read state (this is why that tool is annotated `C-i`).
     Before the annotations audit the digest shared `_floor()` with `poll()` and inserted a
@@ -262,7 +261,7 @@ def test_a_digest_registers_no_consumer_read_state(home):
     b = make(home)
     from hermcp.adapters.inbox_store import get_inbox
     box = get_inbox(b.app.settings)
-    ok, _ = b("admin", "hermes_status")
+    ok, _ = b("admin", "ledger")
     assert ok
     with closing(sqlite3.connect(box.path)) as db:
         assert db.execute("SELECT COUNT(*) FROM consumers").fetchone()[0] == 0
@@ -551,7 +550,7 @@ def test_inbox_connections_leave_no_resource_warning(home, opened):
 
 
 # ---- readOnlyHint=true is literal: a read tool writes nothing ---------------------------------
-READ_HINT_TOOLS = ("runs_active", "clients_overview", "hermes_status", "orchestration_overview")
+READ_HINT_TOOLS = ("runs_active", "clients_overview", "ledger", "orchestration_overview")
 
 
 def _mcp_call(client, token, name, **args):
@@ -627,20 +626,29 @@ def test_poll_settles_overdue_watches_and_drops_old_done_rows(happ):
     assert [r["run_id"] for r in box.active_watches()] == ["run_open"]
 
 
-def test_hermes_status_keeps_approval_text_behind_the_approvals_scope(home):
-    """A key without the `approvals` scope gets no approval row at all — not even its handle or a count."""
+def test_ledger_keeps_approval_text_out_entirely(home):
+    """A key without the `approvals` scope gets no approval row — not even its handle or a count.
+
+    With the scope the digest carries one number; the command text, the rationale and the request
+    stay in approval_detail (#152). Neither case may leak a canary.
+    """
     b = make(home)
     from hermcp.adapters.inbox_store import get_inbox
     box = get_inbox(b.app.settings)
-    box.open_approval(approval_key="k1", summary="canary-summary", profile="default", session_key="sk-secret", session_id="s1", run_id=None,
-                      approval_id="a1", action="rm -rf /tmp/canary-command", rationale="canary-rationale",
-                      requester="k", surface="gateway", origin="hook")
+    box.open_approval(approval_key="k1", summary="canary-summary", profile="default", session_key="sk-secret",
+                      session_id="s1", approval_id="a1", action="rm -rf /tmp/canary-command",
+                      rationale="canary-rationale", requester="k", surface="gateway", origin="hook")
     for who, toolsets in (("plain", ["status"]), ("reader", ["status", "inbox"])):
         b.tok[who] = b.app.keystore.create(who, Scopes(access="read", toolsets=toolsets))[1]
-        ok, r = b(who, "hermes_status")
+        ok, r = b(who, "ledger")
         assert ok
-        assert "open_approvals" not in r["inbox"]
-        assert r["inbox"]["approvals_waiting"] == 0
+        assert "open_approvals" not in r
+        assert not [a for a in r["attention"] if a["kind"] == "approvals"], (who, r)
         assert "canary" not in json.dumps(r) and "sk-secret" not in json.dumps(r)
-    ok, r = b("admin", "hermes_status")                      # admin fixture key holds `approvals`
-    assert ok and r["inbox"]["open_approvals"][0]["action"] == "rm -rf /tmp/canary-command"
+    # a key with the scope, the `status` toolset and one profile reads the count from the store
+    # (the bridge path needs a reachable profile; the store query is the gate either way)
+    b.tok["digest"] = b.app.keystore.create("digest", Scopes(access="admin", toolsets=["status", "inbox"],
+                                                             profiles=["default"], approvals=True))[1]
+    ok, r = b("digest", "ledger")
+    assert ok and [a["count"] for a in r["attention"] if a["kind"] == "approvals"] == [1]
+    assert "canary" not in json.dumps(r) and "sk-secret" not in json.dumps(r)

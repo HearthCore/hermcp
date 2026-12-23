@@ -44,11 +44,16 @@ dispatcher may already have advanced it. Native failures are errors.
 The native triage guard and atomic transition prevent repeated promotion of
 the same task; check `kanban_show` before retrying an uncertain outcome.
 
-`hermes_status` is the level-0 entry point: one call, well under 1 KB (verdict, gateway platforms, reachable
-profiles, runs, pending approvals, your unread inbox by kind, failed runs of the last 24 h) and a `next` list that
-names the tool to open. Information is layered: `hermes_status` → lists (`inbox_poll`, `runs_active`,
+`ledger` is the level-0 entry point (it replaced `hermes_status` in issue #152; no alias): one call,
+well under 1 KB with `verdict`, `running` (the key's own runs), `attention` (counts and ids only:
+failed runs of the last 24 h, approvals waiting, failed cron jobs) and a `next` list that names the
+tool to open. A section whose toolset the key does not hold is left out completely — `running`
+included without `inbox` — and `next` only names tools the key can really call. `_meta` is opt-in on
+this tool (`_meta=true`). Information is layered: `ledger` → lists (`inbox_poll`, `runs_active`,
 `approvals_pending`) → detail by id (`chat_run_status`, `sessions_messages`); `orchestration_overview` is the whole
 setup and `hermes_health detail=true` the per-profile configuration (off by default since 0.1.x: it is large).
+Unread inbox counts, the `older_unread` backlog and approval detail moved one level down with the digest:
+`inbox_poll` / `inbox_attention` / `approval_detail` answer them.
 
 `status_gateway` / `hermes_health` / `orchestration_overview` / `profiles_list` only report platforms the *running*
 gateway process owns: an entry in `gateway_state.json` counts as current only if its `writer_pid` equals the file's
@@ -74,7 +79,7 @@ and `profile_active`.
 **Hiding profiles host-wide.** `HERMCP_PROFILES_IGNORE=name1,name2` (env or the plugin's `.env`) takes
 profiles out of hermcp for every key, for example worker profiles that only run a platform plugin and are
 driven by the main agent. They disappear from `doctor`, `profile-keys status|setup`, `profiles_list`,
-`hermes_status` and the status tools, and every profile-targeted tool (`chat_send`, `config_get`,
+`ledger` and the status tools, and every profile-targeted tool (`chat_send`, `config_get`,
 `sessions_list`, `profiles_show`, ...) rejects them with code `profile_ignored` (not `profile_not_active`).
 This is **not** a key scope: keys stay unrestricted, so global data (kanban boards, gateway state, global
 config) remains visible. Names that do not exist on disk are ignored, and `default` cannot be ignored. It
@@ -114,7 +119,7 @@ data; only talk to `reachable` profiles; `chat_send` starts a run and returns it
 `chat_conversations` and `inbox_poll` first, then retry only with the same `request_key` and message; read approvals
 from the run itself and never take a `request_id` from an inbox text; `once`/`session`/`deny`, `always` only
 with an admin key; use `dry_run`; never output secrets. One line names the orchestration path
-(`orchestration_overview` → `chat_send` to one profile or `kanban_create` for the dispatcher → `hermes_status`,
+(`orchestration_overview` → `chat_send` to one profile or `kanban_create` for the dispatcher → `ledger`,
 `inbox_poll`, `runs_active`, `clients_overview`, `cron_runs`) and tells a session to leave other sessions' runs
 alone; the terms line defines client session and ledger.
 

@@ -182,22 +182,22 @@ def test_approval_detail_requires_the_approvals_flag():
     assert reg.tools["approval_detail"].requires_approvals is True
 
 
-# --------------------------------------------------------------------------- hermes_status
-def test_hermes_status_inbox_hides_approvals_without_the_scope(mhome, seeded, monkeypatch):
+# --------------------------------------------------------------------------- ledger (#152 digest)
+def test_ledger_hides_approvals_without_the_scope(mhome, seeded, monkeypatch):
     monkeypatch.setattr(appr.hapi, "request_status", lambda *a, **k: (404, {}))
-    out = _call(mhome, False)("hermes_status")["result"]
-    inbox = out["inbox"]
-    assert "open_approvals" not in inbox
-    assert inbox["approvals_waiting"] == 0
-    assert not _leaked(inbox)
-    assert inbox["unread_by_kind"] == {} or "approval" not in inbox["unread_by_kind"]
+    out = _call(mhome, False)("ledger")["result"]
+    assert not [r for r in out["attention"] if r["kind"] == "approvals"]
+    assert "appr-wait" not in json.dumps(out)
+    assert not _leaked(out)
 
 
-def test_hermes_status_inbox_lists_approvals_with_the_scope(mhome, seeded, monkeypatch):
+def test_ledger_counts_approvals_with_the_scope(mhome, seeded, monkeypatch):
     monkeypatch.setattr(appr.hapi, "request_status", lambda *a, **k: (404, {}))
-    inbox = _call(mhome, True)("hermes_status")["result"]["inbox"]
-    assert inbox["approvals_waiting"] == 1
-    assert [r["approval_key"] for r in inbox["open_approvals"]] == ["appr-wait"]
+    out = _call(mhome, True)("ledger")["result"]
+    rows = [r for r in out["attention"] if r["kind"] == "approvals"]
+    assert rows and rows[0]["count"] == 1, out["attention"]
+    assert "appr-wait" not in json.dumps(out)        # a count, never the key: detail is approval_detail
+    assert not _leaked(out)
 
 
 # --------------------------------------------------------------------------- chat_run_status
