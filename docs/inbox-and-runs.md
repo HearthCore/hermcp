@@ -455,3 +455,56 @@ be read (older Hermes, locked, no `state.db`) the fields fall back to the order 
 `queue_source` says so. `run.steered` and `approval.responded` show up as activity labels (`steered (guidance
 injected)`, `approval answered`) — never as inbox events.
 
+## Workstreams (explicit roots, #169)
+
+A workstream is an opt-in group that one key owns and that the caller names explicitly. It is the first slice of
+the S3 foundation; it records membership and nothing else. No events are produced for it, nothing is inherited,
+and no existing run, card, session or approval is linked automatically.
+
+- Ledger: `workstreams` (`id`, owning `owner_key_id`, `expires_at`; idle expiry after 14 days, renewed by each
+  admitted member) and `ws_nodes` (kind `run` or `card`, `ref`, `workstream_id`, `owner_key_id`, `profile` or
+  `board`, `session_id`, `session_scope`). `(kind, ref)` is the primary key: a run or card belongs to one workstream
+  for its whole life. Both tables are additive; the existing events, subscriptions and outbox are untouched.
+- Start: `chat_send` and `kanban_create` take an optional `workstream` id (`^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$`).
+  A new id creates it for the calling key; a known id of the same key is reused. An id owned by another key answers
+  `forbidden` with the same text whether or not it exists. An idle-expired id answers `workstream_expired`.
+  Refusals happen before any run starts or card is created, and nothing is written.
+- `chat_send`: the run is linked only after the gateway admitted it (its `run_id`). A retry with the same
+  `request_key` replays the same run and links it once. `start_unconfirmed` (no `run_id`) links nothing; retry with
+  the same `request_key`. `mode=steer` is refused with a workstream because it starts no run.
+- `session_scope`: `continued` when `session_id` (or `named_chat`) names an existing session, otherwise `new`. Sessions
+  are never members and never exclusive; the admitted run carries the membership.
+- `chat_send`: a reservation is written before the gateway is called (`ws_admissions`, keyed by the hermcp request
+  idempotency key, with a `run_id` that stays NULL until an answer is recorded). A binding happens only on an exact
+  match, decided in one transaction (`ws_admit`):
+  - fresh answer (not replayed): its `run_id` is recorded if the record is empty, or accepted if it already equals
+    that run. A different recorded run answers `conflict` (`request_key_reused_run_differs`, the key was reused after
+    the gateway forgot it): nothing new is bound.
+  - replayed answer: bound only when the recorded `run_id` is exactly this run for this owner, profile and workstream.
+    A NULL record (another caller is still in flight, or the earlier acceptance was unknown) or a different run answers
+    `replayed_run_not_proven`: nothing is claimed. A reservation this call created and that stays NULL is released;
+    one held by another caller is left alone.
+  - a key reserved by another workstream, owner or profile answers `conflict` before the gateway is called.
+  A same-stream retry links the same run once. `start_unconfirmed` (no `run_id`) keeps the reservation. A replayed
+  answer whose acceptance was unknown to the caller stays unproven until a new `request_key` is used.
+  `mode=steer` is refused with a workstream.
+- Member identity is `(kind, scope, ref)`: a run's scope is its profile, a card's scope is its canonical board. The same
+  run id under two profiles, or the same card id on two boards, are two members.
+- `session_scope`: `continued` when `session_id` (or `named_chat`) names an existing session, otherwise `new`. Sessions
+  are never members and never exclusive; the admitted run carries the membership.
+- `kanban_create`: `workstream` cannot be combined with `idempotency_key`. The native create returns only the card id,
+  not whether it made the card or returned an existing one, so a created-vs-existing claim cannot be proven. Such a
+  call is refused with `invalid_arguments` before any write (no duplicate is possible, nothing is linked). Without an
+  idempotency key the native create always inserts a new card, so the returned id is linked. No timestamp is read or
+  compared. Unsupported case: a retry-safe create that also joins a workstream needs a native receipt that reports
+  creation; none exists in the Hermes CLI today.
+- Board: with `workstream`, the board is resolved before any write from the native `kanban boards list --json`. An
+  explicit `board` must be a listed, non-archived slug; without one, the single board the list marks `is_current` is
+  used and passed explicitly to the create. An unavailable list, an unknown slug, or no single current board refuses
+  with `board_unresolved` and creates nothing.
+- Response: `workstream` = `{id, session_scope, bound, run_id|card_id, new, reason?, note?}`. A failed link never
+  hides the run or card id; read `bound` and `reason`. dry_run returns `workstream.exists`, `board` and `would_bind`,
+  and writes nothing.
+- Not in this slice: an umbrella event, descendant or lineage propagation, approval or terminal projection, and any
+  read tool for workstreams (`ws_nodes` is read by the later slices).
+

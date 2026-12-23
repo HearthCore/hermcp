@@ -289,6 +289,9 @@ path per run and remove the heuristic. This plugin deliberately does not patch H
   request_key}` at once (`wait_seconds` 0-20, default 0, optional short wait; the whole call stays under 35 s).
   Read the result with `chat_run_status` or the inbox. `request_key` (optional, generated if omitted) is the retry
   handle: see [Starting runs](inbox-and-runs.md#starting-runs-chat_send).
+  `workstream` (optional, #169) links the admitted run to an explicit workstream root owned by this key; see
+  [Workstreams](inbox-and-runs.md#workstreams-explicit-roots-169). `kanban_create` takes the same optional `workstream`
+  and links only the card that call created.
   `model`, `provider` and `model_options` (all optional) pick the model for that one run; see
   [Model per run](inbox-and-runs.md#model-per-run-model-provider-model_options) (a request, not a guarantee: read
   `runtime` in `chat_run_status`; refused with `mode=steer`).
