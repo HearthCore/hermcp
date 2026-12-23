@@ -46,6 +46,7 @@ Regenerate with `python -m hermcp docs-bound-keys` (or `hermcp keys policy` for 
 | `kanban_archive` | admin | no | admin |
 | `kanban_assign` | write | filtered | only to the key's own profile (no hand-off to other profiles) |
 | `kanban_assignees` | read | no | lists all profiles with task counts |
+| `kanban_attachment_read` | read | filtered | only attachments of tasks assigned to the key's profile(s); the type verdict and the containment check run before any byte is read, and the text is redacted before paging |
 | `kanban_block` | write | filtered | only tasks of the key's profile(s) |
 | `kanban_board_create` | admin | no | admin |
 | `kanban_boards` | read | no | boards and counts are global |

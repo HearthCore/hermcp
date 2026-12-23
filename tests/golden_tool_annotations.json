@@ -494,6 +494,15 @@
   },
   "title": "Kanban assignees"
  },
+ "kanban_attachment_read": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "title": "Kanban attachment read"
+ },
  "kanban_block": {
   "annotations": {
    "destructiveHint": false,

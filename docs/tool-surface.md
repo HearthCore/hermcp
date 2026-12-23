@@ -7,7 +7,7 @@ The tool catalog, the meta tools, the server instructions a client receives, and
 ---
 
 <!-- tool-counts:tool-surface -->
-**149 tools in the catalog — 145 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly** (42 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
+**150 tools in the catalog — 146 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly** (42 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
 <!-- /tool-counts:tool-surface --> Models (and especially voice modes) degrade with huge tool
 lists, so the long tail is reachable through meta tools:
 
@@ -23,7 +23,7 @@ worker, …) that the descriptions themselves do not carry. The keywords are sea
 `tools/list`. A query that matches nothing, or more than `limit`, comes back with a `hint`.
 
 Toolsets (tools per set): `status` 8, `chat` 9, `sessions` 9, `models` 11, `config` 6, `tools` 4,
-`plugins` 10, `mcp` 7, `skills` 8, `profiles` 7, `kanban` 17, `cron` 13, `providers` 11,
+`plugins` 10, `mcp` 7, `skills` 8, `profiles` 7, `kanban` 18, `cron` 13, `providers` 11,
 `approvals` 3, `memory` 4, `ops` 6, `inbox` 7, `admin` 3, plus the 4 `meta` tools. A key only ever
 sees (and can only call) the tools its scopes allow; the live truth for a key is `hermes_whoami`, and
 `hermes hermcp docs` regenerates the full catalog. These numbers move with every feature release —
