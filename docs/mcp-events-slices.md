@@ -84,6 +84,26 @@ Not included: descendants, session-wide attribution, anything inferred from titl
 
 Verification scope: unit and integration tests in `tests/test_workstream_events.py` on a local Ledger. Real client registration against a deployed build has not been run and is not claimed by this section.
 
+### Inherited native Kanban lineage (#175, S5)
+
+A Kanban card created by a member of a workstream joins that workstream as a member, so its status and comment events reach the same subscriber. The only evidence is the kernel's own `created` row on the card's board database:
+
+- `creator_task_id` (written by `create_task` when another card's agent creates the card);
+- `from_decompose_of` (written by the decomposition persistence for each child of a root).
+
+Rules:
+
+- The parent must be a member on the **same board**. Membership is keyed by `(board, card_id)`, and the child row is read from that board's own database, so a parent id on another board never matches.
+- A child with two sources is linked only when they name one workstream owned by one key. Creator precedence is fixed when both name the same workstream. Two workstreams, a foreign owner or an expired workstream leave the child unlinked. A source that is not a member does not block a member source.
+- Inheritance copies the owner key and the workstream. It never moves or re-owns an existing member, so explicit roots keep their workstream.
+- Two entry points, both idempotent (`INSERT OR IGNORE` on the member identity): the Kanban ingestion adds a new `created` row as it is observed, and an explicit card bind walks the native descendants (breadth-first, at most 8 levels and 500 cards per walk). A walk that hits a bound logs `truncated`; the rest stays unlinked until a later walk.
+- Inherited members are ordinary `ws_nodes` rows with two audit columns, `lineage_from` and `lineage_via` (`creator` or `decompose`). Explicit members keep both `NULL`. The columns are added to existing ledgers in place.
+- Projection (#172), delivery authorization and subscriptions apply unchanged, so no subscription is created, changed or removed.
+
+Not used as evidence, and never inferred: dependency links (`parents`), titles, comments, timestamps, notify subscriptions, and the shared `session_id`. Session-based attribution (exclusive session plus creator profile) is not implemented, because the kernel's session column cannot prove exclusivity; cards outside the two fields stay unlinked.
+
+Verification scope: `tests/test_workstream_lineage.py` (nested chains, decomposition, dependency, title, comment and shared-session negatives, cross-board, ambiguity, expiry, foreign owner, explicit roots, late bind, duplicate and restart delivery, bounds, unreadable board, schema migration) on synthetic kernel databases and a local Ledger. No deployed build has been exercised.
+
 ## Compatibility and acceptance boundary
 
 Preserve all #125 authorization, key-generation/revocation, expiry, retry/admission, signature, SSRF/pinned-transport and privacy invariants. `hermes.run.settled` is unchanged. For all three slices, verify exact selector/filter rejection, nonmatching-event exclusion, delivery-time authorization/revocation, unsubscribe/expiry, stable retry identity, no duplicate emission and absence of forbidden text. Session tests cover automatic Kanban-return turns. Approval events are notifications only and never approve/execute. Kanban tests cover only exact card transitions/comments, with no board-wide stream, and the call site's own tests cover the ingestion: every new kernel row reaching the producer once, the landed/prior status facts (including a row that did not move the card), the comment-id resolution, a failing row retried and stepped over after its budget, a second pass appending nothing, and the existing Run Watcher tick being what drives it. Full acceptance, independent QA and any live-client smoke test remain per issues #130–#132 and their downstream review; this document is not evidence that slices or live behavior exist.

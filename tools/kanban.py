@@ -352,6 +352,18 @@ def _resolve_board(board: str | None) -> str:
     return current[0]
 
 
+def _reconcile_lineage(box, scope_board, tid) -> None:
+    """Link the native descendants of a card just bound to a workstream (#175). Best effort: never fails the bind."""
+    try:
+        from ..adapters import kanban_lineage as KL
+
+        KL.reconcile_bound_card(box, scope_board, tid)
+    except Exception:  # noqa: BLE001 - the card is bound; an unlinked descendant stays unlinked, never an error here
+        import logging
+
+        logging.getLogger("hermcp.events").warning("kanban lineage reconcile failed for %s", tid, exc_info=True)
+
+
 def _bind_card(ctx, box, ws_id, res, scope_board) -> dict:
     """Link the card this create call made. Only reached without idempotency_key, where the native create always
     inserts a new card, so the returned id is a card this call created. No timestamp is compared."""
@@ -362,6 +374,7 @@ def _bind_card(ctx, box, ws_id, res, scope_board) -> dict:
         return {**info, "bound": False, "reason": "no_card_id", "note": "the create result named no task; nothing was linked"}
     try:
         box.ws_bind(ws_id, ctx.principal.id, "card", tid, scope=scope_board, board=scope_board)
+        _reconcile_lineage(box, scope_board, tid)
         return {**info, "bound": True, "card_id": tid}
     except ToolError as exc:
         return {**info, "bound": False, "card_id": tid, "reason": exc.code, "note": exc.message}
