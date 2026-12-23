@@ -499,3 +499,27 @@ def test_show_uses_one_resolved_board_for_check_cli_and_log(kb, monkeypatch):
     unresolved = kb.ok("adm", "kanban_show", task_id="t_d0b00001", log_lines=0)
     assert "attachments" not in unresolved and unresolved["attachments_unavailable"] == "board_unresolved"
 
+
+def test_log_follows_the_same_resolved_board_as_show(kb, monkeypatch):
+    from hermcp.adapters import kanban_attachments as KA
+    other = kb.board("other")
+    other.task("t_d0b00002", assignee="researcher")
+    kb.task("t_d0b00002", assignee="developer")
+    (kb.home / "kanban" / "logs").mkdir(parents=True, exist_ok=True)
+    (kb.home / "kanban" / "logs" / "t_d0b00002.log").write_text("default worker line\n")
+    other_logs = kb.home / "kanban" / "boards" / "other" / "logs"
+    other_logs.mkdir(parents=True, exist_ok=True)
+    (other_logs / "t_d0b00002.log").write_text("other worker line\n")
+
+    kb.state["current"] = "other"
+    assert kb.deny("dev", "kanban_log", task_id="t_d0b00002") == "forbidden"
+    kb.state["current"] = "default"
+    r = kb.ok("dev", "kanban_log", task_id="t_d0b00002")
+    dumped = json.dumps(r)
+    assert "default worker line" in dumped and "other worker line" not in dumped
+
+    monkeypatch.setattr(KA, "cli_json", lambda *a, **k: [{"slug": "default", "is_current": True},
+                                                         {"slug": "other", "is_current": True}])
+    assert kb.deny("dev", "kanban_log", task_id="t_d0b00002") == "board_unresolved"
+
+

@@ -207,8 +207,14 @@ def kanban_show(ctx, task_id, board=None, log_lines=30):
                       "contains": {"type": "string", "maxLength": 100}, "exclude": {"type": "string", "maxLength": 100}},
           required=["task_id"])
 def kanban_log(ctx, task_id, board=None, lines=150, contains=None, exclude=None):
-    KS.require_own_task(ctx, task_id, board)
-    p = _worker_log_path(task_id, board)
+    slug, unresolved = _canonical_board(board)
+    if slug is None and ctx.restricted:
+        # same rule as kanban_show: a profile-bound key never checks ownership or reads a log on a guessed board
+        raise ToolError("board_unresolved", f"the board could not be resolved ({unresolved}); a profile-bound key "
+                                            "needs one canonical board. No data returned.")
+    scope = slug or board                       # the one canonical board for the ownership check and the log
+    KS.require_own_task(ctx, task_id, scope)
+    p = _worker_log_path(task_id, scope)
     if p is None:
         raise ToolError("not_found", f"no worker log for {task_id!r} (ids look like t_0fb61c46; tasks that never ran have none)")
     return {"task_id": task_id, "path": str(p), **safe.tail_lines(p, lines, contains=contains, exclude=exclude)}
