@@ -92,7 +92,8 @@ def test_gateway_state_source_and_platform_fields(rig):
     b = d["stale_platforms"]["buzz"]
     assert b["stale"] is True and b["writer_pid"] == 1922890 and b["updated_at"].startswith("2026-10-11")
     assert d["writer_pids"] == {"telegram": me}
-    assert r["_meta"]["source"] == "gateway-state"
+    assert "_meta" not in r                       # the provenance block is suppressed on this tool (#153 review)
+    assert {"gateway-state", "subprocess"} <= set(d["sources"])   # debug reports what this call read
     assert r["served"]["reachable"] == 1 and r["served"]["not_reachable"] == ["researcher"]
 
 

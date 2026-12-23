@@ -16,10 +16,8 @@
 """
 import json
 import os
-import subprocess
-import time
 
-from hermcp.registry import Principal, ToolError
+from hermcp.registry import Principal
 from hermcp.scopes import Scopes
 from hermcp.settings import load_settings
 from hermcp.tools import load_all
@@ -46,7 +44,7 @@ def rig(home):
         assert r["ok"], r
         return r["result"]
 
-    call.ok, call.invoke, call.reg, call.st, call.admin = ok, call, reg, st, admin
+    call.ok, call.invoke, call.call, call.reg, call.st, call.admin = ok, call, call, reg, st, admin
     return call
 
 
@@ -104,13 +102,33 @@ def test_default_is_compact(home):
     assert out["served"]["reachable"] == 1                  # only p1 is served
     assert out["served"]["total"] >= 3 and PROFILE not in (out["served"].get("not_reachable") or [])
     assert out["update"]["version"] and out["update"]["available"] in (True, False, None)
+    assert out["update"]["code_version"] == "0.1.0+build"   # #153 review: in every tier, not just debug
     # nothing detail-shaped in the default answer
     assert "state" not in out["platforms"] and "profiles" not in out
-    body = {k: v for k, v in out.items() if k != "_meta"}        # `_meta.gateway_pid` is provenance, not this
-    blob = json.dumps(body)
-    for forbidden in ('"pid"', "writer_pid", "config_source", "stale_reason", "stale_platforms"):
+    blob = json.dumps(out)                                  # the WHOLE answer, `_meta` included
+    for forbidden in ('"pid"', "writer_pid", "config_source", "stale_reason", "stale_platforms",
+                      "_meta", "gateway_pid", "hermes_version"):
         assert forbidden not in blob, forbidden
-    assert len(json.dumps(body)) < 1000                  # a compact answer, not the old 1.6 KB block
+    assert len(blob) < 1000                                 # a compact answer, not the old 1.6 KB block
+
+
+def test_no_provenance_block_even_when_asked(home):
+    """#153 review: the registry's provenance block would carry `gateway_pid`, the profile and file paths.
+    `gateway` suppresses it for every caller — an explicit `_meta: true` must not resurrect it."""
+    r = rig(home)
+    _state(home)
+    for who in (None, _reader(), Principal("w", "w", Scopes(access="write")),
+                Principal("b", "b", Scopes(access="admin", profiles=[PROFILE]))):
+        for args in ({}, {"detail": True}):
+            res = r.call("gateway", principal=who, **args)
+            assert res["ok"], (who, args, res)
+            blob = json.dumps(res["result"])
+            for forbidden in ("_meta", "gateway_pid", "gateway_alive", "hermes_commit"):
+                assert forbidden not in blob, (who, args, forbidden)
+            assert "meta" not in res                  # not beside a list result either
+            assert "/profiles/" not in blob, (who, args)   # no absolute file paths from the collector
+    # `_meta` is not even an argument: a caller cannot ask for the block at all
+    assert r.call("gateway", _meta=True)["error"]["code"] == "invalid_arguments"
 
 
 # ---- detail: per-platform + permitted profile config ---------------------------------------------
@@ -125,9 +143,10 @@ def test_detail_adds_platform_state_and_profile_config(home):
     assert PROFILE in out["profiles"]
     row = out["profiles"][PROFILE]
     assert "model" in row and "fallback_chain" in row and "toolsets" in row
-    # the fields #153 keeps out of every tier
-    blob = json.dumps(out)
-    for forbidden in ("config_source", '"mcp"', '"skills"', "writer_pid", '"pid"'):
+    # the fields #153 keeps out of every tier — checked on the WHOLE answer, `_meta` included
+    blob = json.dumps(r.call("gateway", detail=True))
+    for forbidden in ("config_source", '"mcp"', '"skills"', "writer_pid", '"pid"',
+                      "_meta", "gateway_pid", "hermes_version"):
         assert forbidden not in blob, forbidden
 
 
@@ -141,17 +160,61 @@ def test_detail_reads_no_profile_config_when_the_gateway_is_down(home):
     assert "telegram" in out["platforms"]["state"]
 
 # ---- debug: admin, unbound only -------------------------------------------------------------------
-def test_debug_needs_admin_on_an_unbound_key(home):
+def test_debug_full_json_granted_and_denied(home):
+    """#153 review: assert on the WHOLE returned JSON — a denied key must have no raw field anywhere."""
     r = rig(home)
     _state(home)
-    adm = r.ok("gateway", debug=True)
+    raw_fields = ("writer_pid", "stale_platforms", "stale_reason", "writer_pids", "pid_alive",
+                  "\"pid\"", "_meta", "gateway_pid", "config_source", "/profiles/")
+
+    adm_res = r.call("gateway", debug=True)
+    assert adm_res["ok"]
+    adm = adm_res["result"]
     assert adm["pid"] == os.getpid() and adm["pid_alive"] is True
     assert adm["writer_pids"]["telegram"] == os.getpid()
     assert set(adm["stale_platforms"]) == {"push"}
     assert adm["stale_platforms"]["push"]["stale_reason"]
     assert adm["code_version"] == "0.1.0+build"
     assert "sources" in adm and "ages" in adm and adm["profiles"]      # debug implies detail
+    granted_blob = json.dumps(adm_res)                                  # granted key: the raw fields live here
+    assert "writer_pids" in granted_blob and "stale_platforms" in granted_blob
 
+    denied = {
+        "read": _reader(),
+        "write": Principal("w", "w", Scopes(access="write")),
+        "admin-bound": Principal("b", "b", Scopes(access="admin", profiles=[PROFILE])),
+    }
+    for label, who in denied.items():
+        for args in ({"debug": True}, {"detail": True, "debug": True}):
+            res = r.call("gateway", principal=who, **args)
+            assert res["ok"], (label, args, res)
+            body, blob = res["result"], json.dumps(res)
+            assert "debug_withheld" in body, (label, args)
+            for forbidden in raw_fields:
+                assert forbidden not in blob, (label, args, forbidden)
+    # the per-profile config is detail-level data: a bound key still gets only its own profile's rows
+    bound_res = r.call("gateway", principal=Principal("b", "b", Scopes(access="admin", profiles=[PROFILE])),
+                       debug=True)
+    assert set(bound_res["result"].get("profiles") or {}) <= {PROFILE}
+
+
+def test_debug_does_not_scope_unscoped_state_for_denied_keys(home):
+    """The permission runs BEFORE `scope_gateway`: a denied key's state is never read unscoped (#153 review)."""
+    r = rig(home)
+    _state(home, platforms={
+        "p1:telegram": {"state": "connected", "writer_pid": os.getpid(), "writer_start_time": 1, "updated_at": "u"},
+        "p2:telegram": {"state": "connected", "writer_pid": os.getpid(), "writer_start_time": 1, "updated_at": "u"},
+    })
+    bound = Principal("b", "b", Scopes(access="admin", profiles=[PROFILE]))
+    res = r.call("gateway", principal=bound, debug=True)
+    blob = json.dumps(res)
+    assert "p2" not in blob and "debug_withheld" in res["result"]
+    assert set(res["result"]["platforms"]["state"]) == {"p1:telegram"}   # own scope only, even on a denied debug
+
+
+def test_debug_needs_admin_on_an_unbound_key(home):
+    r = rig(home)
+    _state(home)
     # a read key: not admin — the raw view is withheld with the reason, never silently empty
     loose = r.ok("gateway", debug=True, principal=_reader())
     assert "pid" not in loose and "stale_platforms" not in loose and "writer_pids" not in loose

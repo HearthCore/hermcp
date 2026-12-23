@@ -6,13 +6,12 @@ import os
 import re
 import time
 
-from .. import __version__, meta
+from .. import meta
 from ..adapters import overview as OV
 from ..adapters.common import cli_text, hermes_scope, list_profile_names, profile_home  # noqa: F401
 from ..adapters.served import served_info, split_profiles
 from ..scopes import ACCESS_LEVELS
-from ..settings import hermes_home, ignored_profiles
-from ..toolsets import holds
+from ..settings import ignored_profiles
 from . import reg
 
 #: What `debug=true` (raw gateway data) needs: the admin level on an unbound key — see `_debug_payload`.
@@ -32,25 +31,27 @@ def _pid_alive(pid) -> bool:
         return False
 
 
-def _version_facts() -> dict:
+def _version_facts(code_version=None) -> dict:
     """Hermes version and update state, read once (issue #153): the install stamp plus one `hermes --version`.
 
     `update.available` comes from the line the CLI prints for it, never from the version string: a local
     build says `...dirty`, which is not an update. Without a stamp the first line of the CLI output is the
     version, as `status_version` returned it. The CLI call is the only subprocess here (~0.4 s); everything
-    else in `gateway` is file reads.
+    else in `gateway` is file reads. `code_version` is the gateway's own code version from its state file and
+    is reported in every tier (it is a version string, not process data).
     """
     stamp = meta.hermes_stamp()
     try:
         out = cli_text(["--version"], timeout=20)
     except Exception as exc:  # noqa: BLE001 - the rest of the answer stays useful
-        return {"version": stamp.get("version"), "available": None, "checked_at": time.time(),
-                "error": f"hermes --version: {exc}"[:200]}
+        return {"version": stamp.get("version"), "code_version": code_version, "available": None,
+                "checked_at": time.time(), "error": f"hermes --version: {exc}"[:200]}
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     low = out.lower()
     # The running CLI's own line first (what `status_version` returned), the install stamp as the fallback: a
     # binary that answers says which version it is; the stamp is what is on disk.
     facts = {"version": (lines[0] if lines else None) or stamp.get("version"),
+             "code_version": code_version,
              "available": True if "update available" in low else (False if "up to date" in low else None),
              "checked_at": time.time()}
     m = re.search(r"^Update available\b.*?(?:run\s+[`'\"]?([^'\"`]+)[`'\"]?)", out, re.I | re.M)
@@ -59,7 +60,7 @@ def _version_facts() -> dict:
     return facts
 
 
-@reg.tool("gateway", toolset="status", core=True, profile_aware=True,
+@reg.tool("gateway", toolset="status", core=True, profile_aware=True, suppress_meta=True,
           description=("The Hermes gateway in one call: `state` and `health` (ok or degraded, from the platforms the "
                        "running gateway reports; leftovers of dead processes never count), `platforms` "
                        "{connected, total} with `attention` naming only the platforms that need action, `served` "
@@ -69,15 +70,19 @@ def _version_facts() -> dict:
                        "served/parked per profile (no MCP set, no skill counts — those are their toolsets). "
                        "debug=true (admin) adds PIDs, writer PIDs, stale platform leftovers and the sources with "
                        "their ages. Replaces `hermes_health`, `status_gateway` and `status_version`, gone with no "
-                       "alias. Read-only. `agents_running` (the number of live agents) is in `ledger`."),
+                       "alias. Read-only, and it carries no provenance block. `agents_running` (the number of live "
+                       "agents) is in `ledger`."),
           properties={"detail": {"type": "boolean", "default": False},
                       "debug": DEBUG_PROP})
 def gateway(ctx, detail=False, debug=False):
-    gw = scope_gateway(_gateway_state(profile_home("default")), ctx, debug)
-    # `scope_gateway` keeps `stale_platforms` in full only for debug (none of them for a plain call); raw leftovers
-    # with their writer PIDs and reasons are debug material, so they never leak through a detail=true answer (#153).
+    # The raw view is decided BEFORE the state is scoped: a call that may not have it never asks `scope_gateway`
+    # for the unscoped data in the first place (#153 review).
+    raw_ok = debug and _may_read_raw(ctx)
+    gw = scope_gateway(_gateway_state(profile_home("default")), ctx, raw_ok)
+    # `scope_gateway` keeps `stale_platforms` in full only for a permitted debug (none of them otherwise); raw
+    # leftovers with their writer PIDs and reasons are debug material and never leak through detail=true (#153).
     stale_raw = gw.get("stale_platforms") if isinstance(gw, dict) else None
-    if isinstance(gw, dict) and not debug:
+    if isinstance(gw, dict) and not raw_ok:
         stale_raw = gw.pop("stale_platforms", None)
     stale_count = len(stale_raw or {}) or ((gw.get("stale_platforms_hidden") or 0) if isinstance(gw, dict) else 0)
     sp = split_profiles([n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)], served_info())
@@ -92,7 +97,7 @@ def gateway(ctx, detail=False, debug=False):
         "attention": list(gw.get("attention") or []),
         "served": {"reachable": len(reach), "total": len(names),
                    **({"not_reachable": sorted(set(names) - set(reach))} if set(names) - set(reach) else {})},
-        "update": _version_facts(),
+        "update": _version_facts(gw.get("code_version")),
     }
     if detail or debug:
         out["platforms"]["state"] = {n: _platform_state(n, gw) for n in plats}
@@ -102,7 +107,7 @@ def gateway(ctx, detail=False, debug=False):
             out["platforms"]["stale_hidden"] = stale_count
         out["profiles"] = _profile_config(reach if gw.get("state") == "running" else [])
     if debug:
-        out.update(_debug_payload(gw, ctx, stale_raw))
+        out.update(_debug_payload(gw, ctx, stale_raw) if raw_ok else _withheld(ctx))
     return out
 
 
@@ -141,8 +146,8 @@ def _profile_config(names: list[str]) -> dict:
     return out
 
 
-def _debug_payload(gw: dict, ctx, raw_stale: dict | None = None) -> dict:
-    """The raw view a caller may see: PIDs, writer PIDs, stale leftovers — admin level, unbound keys only.
+def _raw_denial(ctx) -> str | None:
+    """Why this caller may not see the raw view, or None when it may (issue #153 review).
 
     Operator data needs more than admin access on an unbound key: a key restricted to named profiles inside
     one Hermes home shares everything but conversation data with the other profiles (so `admin_tail` reads
@@ -150,12 +155,26 @@ def _debug_payload(gw: dict, ctx, raw_stale: dict | None = None) -> dict:
     machine's processes through a flag instead.
     """
     sc = ctx.principal.scopes
-    # Operator data needs the admin level, and never for a key bound to ONE profile (admin tools are refused
-    # for bound keys; the PIDs must not become reachable through a flag instead).
     if sc.level() <= ACCESS_LEVELS["write"]:
-        return {"debug_withheld": f"debug needs the admin access level (this key is {sc.access!r})"}
+        return f"debug needs the admin access level (this key is {sc.access!r})"
     if sc.bound_profile() is not None:
-        return {"debug_withheld": f"debug is operator data; this key is bound to profile {sc.bound_profile()!r}"}
+        return f"debug is operator data; this key is bound to profile {sc.bound_profile()!r}"
+    return None
+
+
+def _may_read_raw(ctx) -> bool:
+    """The one permission check: the raw view and the unscoped state are both gated on it."""
+    return _raw_denial(ctx) is None
+
+
+def _withheld(ctx) -> dict:
+    return {"debug_withheld": _raw_denial(ctx) or "debug is not available"}
+
+
+def _debug_payload(gw: dict, ctx, raw_stale: dict | None = None) -> dict:
+    """The raw view a caller may see: PIDs, writer PIDs, stale leftovers — admin level, unbound keys only."""
+    if not _may_read_raw(ctx):
+        return _withheld(ctx)
     out: dict = {"pid": gw.get("pid"), "pid_alive": gw.get("pid_alive"),
                  "restart_requested": gw.get("restart_requested"), "exit_reason": gw.get("exit_reason"),
                  "code_version": gw.get("code_version"),
