@@ -6,7 +6,7 @@ Every tool carries a `title` and the four MCP `ToolAnnotations` hints (`readOnly
 
 **Hints are advisory; scopes enforce.** The hints tell a client what kind of prompt to show before it calls a tool. What a key may actually call is decided by its scopes (`access`, `toolsets`, `deny_tools`, plus the explicit `approvals`, `dangerous`, `secrets_write`, `inbox_push` flags), and `tools/list` only advertises what that key may use. Never read a permission out of a hint.
 
-98 of 149 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 51 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
+99 of 150 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 51 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
 
 Class codes (the four booleans, so they cannot drift apart):
 
@@ -91,6 +91,7 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `kanban_archive` | kanban | admin | `D` | no | yes | no | no | Kanban archive |
 | `kanban_assign` | kanban | write | `C` | no | no | no | no | Kanban assign |
 | `kanban_assignees` | kanban | read | `R` | yes | no | yes | no | Kanban assignees |
+| `kanban_attachment_read` | kanban | read | `R` | yes | no | yes | no | Kanban attachment read |
 | `kanban_block` | kanban | write | `C` | no | no | no | no | Kanban block |
 | `kanban_board_create` | kanban | admin | `C` | no | no | no | no | Kanban board create |
 | `kanban_boards` | kanban | read | `R` | yes | no | yes | no | Kanban boards |

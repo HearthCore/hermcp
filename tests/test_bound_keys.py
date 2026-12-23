@@ -165,7 +165,11 @@ def _tasks(h):
 @pytest.fixture()
 def kb(rig, monkeypatch):
     _tasks(rig.home)
+    from hermcp.adapters import kanban_attachments
     from hermcp.tools import kanban
+    monkeypatch.setattr(kanban_attachments, "cli_json", lambda *_a, **_kw: [
+        {"slug": "default", "is_current": True, "archived": False},
+    ])
     seen = []
 
     def fake(argv, profile=None, timeout=30.0):
