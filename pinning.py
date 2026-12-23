@@ -40,6 +40,8 @@ OWN = {
     "kanban_list": "forced to tasks assigned to the key's profile(s)",
     "kanban_show": "only tasks assigned to the key's profile(s); links to foreign tasks are counted, not shown",
     "kanban_log": "only worker logs of tasks assigned to the key's profile(s)",
+    "kanban_attachment_read": "only attachments of tasks assigned to the key's profile(s); type and containment "
+                              "checks run before any byte is read",
     "kanban_comment": "only tasks of the key's profile(s)",
     "kanban_edit": "only tasks of the key's profile(s)",
     "kanban_block": "only tasks of the key's profile(s)",
