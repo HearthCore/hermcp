@@ -81,17 +81,20 @@ def test_gateway_state_source_and_platform_fields(rig):
         "buzz": {"state": "retrying", "error_message": "x", "needs_attention": True,
                  "updated_at": "2026-10-11T11:14:40+00:00", "writer_pid": 1922890, "writer_start_time": 5}},
         served_profiles=["default"], parked_profiles={})
-    r = rig.ok("status_gateway")
-    assert r["platforms"]["telegram"] == {**r["platforms"]["telegram"], "stale": False, "writer_pid": me,
-                                          "updated_at": "2026-10-25T10:00:00+00:00"}
-    assert "stale_platforms" not in r and r["stale_platforms_hidden"] == 1
-    assert "buzz" not in r["platforms"]
-    d = rig.ok("status_gateway", debug=True)
+    r = rig.ok("gateway", detail=True)
+    assert r["platforms"]["state"]["telegram"]["state"] == "connected"
+    assert r["platforms"]["state"]["telegram"]["updated_at"] == "2026-10-25T10:00:00+00:00"
+    assert "writer_pid" not in json.dumps(r["platforms"]["state"])     # PIDs are debug material (#153)
+    assert "stale_platforms" not in r and r["platforms"]["stale_hidden"] == 1
+    assert "buzz" not in r["platforms"]["state"]
+    assert r["platforms"]["connected"] == 1 and r["platforms"]["total"] == 1
+    d = rig.ok("gateway", detail=True, debug=True)
     b = d["stale_platforms"]["buzz"]
     assert b["stale"] is True and b["writer_pid"] == 1922890 and b["updated_at"].startswith("2026-10-11")
-    assert "stale_platforms_hidden" not in d
-    assert r["_meta"]["source"] == "gateway-state"
-    assert r["served_profiles"] == ["default"]
+    assert d["writer_pids"] == {"telegram": me}
+    assert "_meta" not in r                       # the provenance block is suppressed on this tool (#153 review)
+    assert {"gateway-state", "subprocess"} <= set(d["sources"])   # debug reports what this call read
+    assert r["served"]["reachable"] == 1 and r["served"]["not_reachable"] == ["researcher"]
 
 
 def test_meta_tools_are_not_wrapped(rig):
@@ -254,13 +257,13 @@ def test_stale_platform_leftovers_are_hidden_by_default(rig):
     _gw(rig.home, served_profiles=["default", "researcher"], parked_profiles={}, platforms={
         "telegram": {"state": "connected", "updated_at": "u", "writer_pid": me, "writer_start_time": 1},
         "push": dict(dead), "hermex": dict(dead), "hermcp": dict(dead)})
-    for tool, args in (("status_gateway", {}), ("hermes_health", {"skills": False})):
-        r = rig.ok(tool, **args)
-        gw = r if tool == "status_gateway" else r["gateway"]
-        assert "stale_platforms" not in gw, tool
-        assert gw["stale_platforms_hidden"] == 3, tool
-        assert set(gw["platforms"]) == {"telegram"}, tool
-        assert gw["health"] == "ok" and gw["attention"] == [], tool
+    for args in ({}, {"detail": True}):
+        r = rig.ok("gateway", **args)
+        gw = r["platforms"]
+        assert "stale_platforms" not in r, args
+        assert gw["stale_hidden"] == 3 if "detail" in args else "stale_hidden" not in gw, args
+        assert (set(gw["state"]) if "detail" in args else gw["total"]) in ({"telegram"}, 1), args
+        assert r["health"] == "ok" and r["attention"] == [], args
     o = rig.ok("orchestration_overview", skills=False)
     assert "stale_platforms" not in o["gateway"] and o["gateway"]["stale_platforms_hidden"] == 3
     assert set(o["gateway"]["platforms"]) == {"telegram"}
@@ -268,14 +271,11 @@ def test_stale_platform_leftovers_are_hidden_by_default(rig):
     p = rig.ok("profiles_list", skills=False)
     assert p["stale_platforms_hidden"] == 3
     assert all("stale_entries" not in x["details"]["adapters"] for x in p["profiles"])
-    h = rig.ok("hermes_health", detail=True, skills=False)
-    assert all("stale_entries" not in d["adapters"] for d in h["profile_details"].values())
+    h = rig.ok("gateway", detail=True)
+    assert all("adapters" not in d or "stale_entries" not in d["adapters"] for d in h["profiles"].values())
 
-    s = rig.ok("status_gateway", debug=True)
-    assert set(s["stale_platforms"]) == {"push", "hermex", "hermcp"} and "stale_platforms_hidden" not in s
-    hd = rig.ok("hermes_health", detail=True, skills=False, debug=True)
-    assert set(hd["gateway"]["stale_platforms"]) == {"push", "hermex", "hermcp"}
-    assert set(hd["profile_details"]["default"]["adapters"]["stale_entries"]) == {"push", "hermex", "hermcp"}
+    d = rig.ok("gateway", detail=True, debug=True)
+    assert set(d["stale_platforms"]) == {"push", "hermex", "hermcp"}
     od = rig.ok("orchestration_overview", skills=False, debug=True)
     assert set(od["gateway"]["platforms"]) == {"telegram", "push", "hermex", "hermcp"}
     assert set(od["profiles"]["default"]["adapters_stale"]) == {"push", "hermex", "hermcp"}

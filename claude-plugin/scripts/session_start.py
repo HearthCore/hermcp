@@ -80,7 +80,7 @@ def build_digest(raw: str) -> str:
                    if isinstance(a, dict) and a.get("kind") == kind)
 
     lines = ["hermcp-Status (Session-Start, read-only):"]
-    lines.append("- Verdict {v}, laufende eigene Runs {r}".format(v=verdict, r=running))
+    lines.append("- Verdict {v}, laufende Runs {r}".format(v=verdict, r=running))
     counts = [("- Fehlerlaeufe 24h {n}".format(n=count("failed_runs_24h")), count("failed_runs_24h")),
               ("- Freigaben wartend {n}".format(n=count("approvals")), count("approvals")),
               ("- Cron-Jobs mit Fehler {n}".format(n=count("failed_cron")), count("failed_cron"))]

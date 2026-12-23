@@ -192,7 +192,7 @@ def test_another_key_does_not_inherit_a_refused_page(home):
     other, other_token = app.keystore.create("other", Scopes(access="read", profiles=["*"]))
 
     for _ in range(4):                                     # key A spends part of its read window …
-        _r, res, _body = tools_call(c, token, "status_version")
+        _r, res, _body = tools_call(c, token, "profiles_list")
         assert not res["isError"]
     assert overview(c, token).status_code == 429           # … so its page run out of reads mid-build
 
@@ -206,18 +206,18 @@ def test_the_page_and_mcp_share_one_window(home):
     app, c, rec, token, clock = make(home, HERMCP_RATE_PER_MIN="2", HERMCP_RATE_READ_PER_MIN="0",
                                      HERMCP_RATE_WRITE_PER_MIN="0", HERMCP_RATE_ADMIN_PER_MIN="0",
                                      HERMCP_LEDGER_CACHE_TTL="0")
-    _r, res, body = tools_call(c, token, "status_version")
+    _r, res, body = tools_call(c, token, "profiles_list")
     assert not res["isError"] and body["ok"]
     assert app.ratelimit.spent(rec.id) == 1
 
     # the page's first read fills the window that /mcp just used, the second is refused
     assert overview(c, token).status_code == 429
 
-    _r, res, body = tools_call(c, token, "status_version")   # … and the key's own tools see it too
+    _r, res, body = tools_call(c, token, "profiles_list")   # … and the key's own tools see it too
     assert body["ok"] is False and body["error"]["code"] == "rate_limited"
 
     clock.tick(61.0)                                        # one window later the slots are back
-    _r, res, body = tools_call(c, token, "status_version")
+    _r, res, body = tools_call(c, token, "profiles_list")
     assert not res["isError"] and body["ok"]
 
 

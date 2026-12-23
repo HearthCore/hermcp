@@ -290,12 +290,12 @@ def test_status_digest_counts_unread_by_kind_and_failed_runs(home):
     assert box.digest(consumer="other")["unread"] == 2
 
 
-def test_hermes_health_is_slim_by_default(home):
+def test_gateway_is_slim_by_default(home):
     b = make(home)
-    ok, r = b("admin", "hermes_health", skills=False)
-    assert ok and "profile_details" not in r
-    ok, r = b("admin", "hermes_health", skills=False, detail=True)
-    assert ok and "profile_details" in r
+    ok, r = b("admin", "gateway")
+    assert ok and "profiles" not in r and "state" not in r["platforms"]
+    ok, r = b("admin", "gateway", detail=True)
+    assert ok and "profiles" in r and "state" in r["platforms"]
 
 
 def test_runs_active_takes_progress_from_the_gateway(monkeypatch):

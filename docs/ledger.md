@@ -275,7 +275,7 @@ Die Frage wird **serverseitig** gebaut, je Art des Eintrags:
 *Der Button in der Fußzeile des Pop-ups — ein Link, kein Aufruf; der Tooltip erklärt, was er tut.*
 
 Jede Frage nennt die IDs (Session, Run, Approval, Job), Art, Status, Zeiten, Profil und Oberfläche und
-fordert Claude auf, die Details selbst über die hermcp-Tools zu lesen (`hermes_status`,
+fordert Claude auf, die Details selbst über die hermcp-Tools zu lesen (`ledger`,
 `inbox_attention`, `approval_detail`, `chat_run_status`, `sessions_messages`) — statt Inhalte in den
 Link zu schreiben.
 
@@ -405,7 +405,7 @@ Der Ledger entscheidet **nicht selbst**, was Aufmerksamkeit ist. Diese Entscheid
 einer Stelle — `adapters/attention.py` (Einstufung, Text, Zähler) und `Inbox.attention_view()` (die
 Abfrage) — und wird von beiden Seiten benutzt:
 
-* die MCP-Tools `hermes_status` (`inbox.failed_runs_24h`, `inbox.approvals_waiting`), `inbox_poll`,
+* die MCP-Tools `ledger` (`attention.failed_runs_24h`, `attention.approvals`), `inbox_poll`,
   `inbox_list` und das neue `inbox_attention`;
 * die Ledger-Seite, die für ihren Attention-Teil `inbox_attention` aufruft.
 
@@ -463,11 +463,11 @@ seam, not of the buttons. There is no approve, start, stop, retry or config path
 
 | Section | Tools |
 |---|---|
-| Gateway state, version, active agents, every platform and stale writers | `status_gateway`, `hermes_status` |
+| Gateway state, version, active agents, every platform and stale writers | `gateway` (detail), `ledger` |
 | Pop-up of one entry: facts, last three actions, links | `sessions_get`, `sessions_messages`, `cron_runs`, `approval_detail`, inbox run watches |
 | Session full view | `sessions_get`, `sessions_messages`, inbox run watches and open approvals |
 | Sub-pages (sessions/runs/cron/approvals) | `sessions_list`, `inbox_list` classified with `attention.classify`, `cron_runs`, `approval_detail` |
-| `/ledger/gateway` | `status_gateway`, `hermes_status`, `profiles_list`, `keys_list` (only with an admin view) |
+| `/ledger/gateway` | `gateway`, `profiles_list`, `keys_list` (only with an admin view) |
 | Sessions per reachable profile: profile, title, starting client (`started_by`), platform, derived status, last activity, session id, model, link | `profiles_list`, `sessions_list` |
 | Clients and sessions: sessions grouped by client with kind, purpose, state, last seen and open runs | hermcp's own session cards and run watches (same data as `clients_overview`) |
 | Cron ledger of the last `HERMCP_LEDGER_WINDOW_HOURS` (default 24): job, status, start, duration, delivery outcome, session id, link for agent runs | `cron_runs` |
@@ -558,6 +558,7 @@ Why those shapes:
 
 ## Cost
 
-One `/ledger/overview` is a handful of read calls (`status_gateway` and `hermes_status` are the
-slow ones at ~0.6 s each; `sessions_list` is ~0.05–0.5 s per profile). With 9 profiles a cold build
+One `/ledger/overview` is a handful of read calls (`gateway` is the slow one at ~0.5 s — one
+`hermes --version` subprocess plus file reads; it replaced the two calls, `status_gateway` and
+`hermes_status`, that each paid for the same work; `sessions_list` is ~0.05–0.5 s per profile). With 9 profiles a cold build
 is ~4 s, and the 8 s cache means a 15 s poll costs nothing extra.

@@ -179,9 +179,9 @@ def test_the_app_wires_the_budget_from_settings(home):
 def test_tools_call_over_the_limit_returns_rate_limited(home):
     b = make(home, HERMCP_RATE_PER_MIN="2", HERMCP_RATE_READ_PER_MIN="0")
     for _ in range(2):
-        r, res, body = b("reader", "status_version")
-        assert not res["isError"] and body["ok"] and "version" in body["result"]
-    r, res, body = b("reader", "status_version")
+        r, res, body = b("reader", "profiles_list")
+        assert not res["isError"] and body["ok"] and "profiles" in body["result"]
+    r, res, body = b("reader", "profiles_list")
     assert r.status_code == 200                    # tools/call keeps HTTP 200 + isError
     assert res["isError"] and body["ok"] is False
     assert body["error"]["code"] == "rate_limited"
@@ -189,15 +189,15 @@ def test_tools_call_over_the_limit_returns_rate_limited(home):
     log = (b.app.settings.data / "audit.jsonl").read_text()
     refused = [json.loads(line) for line in log.splitlines()
                if json.loads(line).get("status") == "rate_limited"]
-    assert len(refused) == 1 and refused[0]["tool"] == "status_version"    # the log tells the truth
-    assert b("reader", "status_version")[2]["error"]["code"] == "rate_limited"   # a refused call costs nothing
+    assert len(refused) == 1 and refused[0]["tool"] == "profiles_list"    # the log tells the truth
+    assert b("reader", "profiles_list")[2]["error"]["code"] == "rate_limited"   # a refused call costs nothing
 
 
 def test_the_budget_is_per_key_through_the_server(home):
     b = make(home, HERMCP_RATE_PER_MIN="1", HERMCP_RATE_READ_PER_MIN="0")
-    assert not b("reader", "status_version")[1]["isError"]
-    assert b("reader", "status_version")[2]["error"]["code"] == "rate_limited"
-    r, res, body = b("other", "status_version")    # a different key still has its own window
+    assert not b("reader", "profiles_list")[1]["isError"]
+    assert b("reader", "profiles_list")[2]["error"]["code"] == "rate_limited"
+    r, res, body = b("other", "profiles_list")    # a different key still has its own window
     assert not res["isError"] and body["ok"]
 
 
@@ -214,21 +214,21 @@ def test_a_forbidden_call_does_not_spend_budget(home):
     b = make(home, HERMCP_RATE_PER_MIN="1", HERMCP_RATE_READ_PER_MIN="0")
     _, res, body = b("reader", "config_set", key="model.default", value="x")   # write tool, read key
     assert res["isError"] and body["error"]["code"] == "forbidden"
-    assert not b("reader", "status_version")[1]["isError"]                     # the one slot is still free
+    assert not b("reader", "profiles_list")[1]["isError"]                     # the one slot is still free
 
 
 def test_hermes_call_is_billed_once(home):
     b = make(home, HERMCP_RATE_PER_MIN="2", HERMCP_RATE_READ_PER_MIN="0")
     for _ in range(2):
-        _, res, body = b("reader", "hermes_call", name="status_version")
+        _, res, body = b("reader", "hermes_call", name="profiles_list")
         assert not res["isError"] and body["ok"]
-    assert b("reader", "hermes_call", name="status_version")[2]["error"]["code"] == "rate_limited"
+    assert b("reader", "hermes_call", name="profiles_list")[2]["error"]["code"] == "rate_limited"
 
 
 def test_a_meta_tool_does_not_spend_the_budget_of_its_own_call(home):
     """`hermes_whoami` is meta: the call itself is not billed, so it stays reachable."""
     b = make(home, HERMCP_RATE_PER_MIN="1", HERMCP_RATE_READ_PER_MIN="0")
-    assert not b("reader", "status_version")[1]["isError"]
+    assert not b("reader", "profiles_list")[1]["isError"]
     for _ in range(3):
         _, res, body = b("reader", "hermes_whoami")
         assert not res["isError"] and body["result"]["key_name"] == "reader"
@@ -238,4 +238,4 @@ def test_the_write_class_can_be_reached_through_the_server(home):
     b = make(home, HERMCP_RATE_PER_MIN="100", HERMCP_RATE_WRITE_PER_MIN="1", HERMCP_RATE_READ_PER_MIN="0")
     assert not b("writer", "config_set", key="model.default", value="x", dry_run=True)[1]["isError"]
     assert b("writer", "config_set", key="model.default", value="x", dry_run=True)[2]["error"]["code"] == "rate_limited"
-    assert not b("writer", "status_version")[1]["isError"]     # reads are a different window
+    assert not b("writer", "profiles_list")[1]["isError"]     # reads are a different window

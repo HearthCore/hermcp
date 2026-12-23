@@ -992,7 +992,7 @@ function renderAttention(d){
   }
   top.appendChild(leftCol);
 
-  var g = panel("02", "gateway", "status_gateway", {id: "panel-gateway"});
+  var g = panel("02", "gateway", "gateway", {id: "panel-gateway"});
   var gBody = g.body;
   var gwrap = el("div", "chips");
   gwrap.style.display = "flex";
@@ -1440,7 +1440,7 @@ function renderGateway(){
     var gw = d.gateway || {};
 
     var top = el("div", "grid-top");
-    var p1 = panel("01", "plattformen", "status_gateway", {flush: true});
+    var p1 = panel("01", "plattformen", "gateway", {flush: true});
     var plats = gw.platforms || [];
     if(plats.length){
       var h = el("div", "lhead");
@@ -1477,7 +1477,7 @@ function renderGateway(){
     }
     top.appendChild(p1.panel);
 
-    var p2 = panel("02", "versionen", "hermes_health", {});
+    var p2 = panel("02", "versionen", "gateway", {});
     var dl = el("dl", "meta-list");
     [["Gateway", gw.state || "—"], ["Health", gw.health || "—"], ["PID", gw.pid || "—"],
      ["Code", gw.code_version || "—"], ["Hermes", gw.hermes_version || "—"],

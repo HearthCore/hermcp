@@ -23,7 +23,7 @@ def body(result):
 def test_read_tools_accept_dry_run_over_mcp(happ):
     c = TestClient(happ.app)
     _, tok = happ.keystore.create("a", Scopes(access="read"))
-    for name in ("profiles_list", "hermes_health", "cron_list"):
+    for name in ("profiles_list", "gateway", "cron_list"):
         r = c.post("/mcp", headers={"Authorization": f"Bearer {tok}"},
                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                          "params": {"name": name, "arguments": {"dry_run": True}}})

@@ -206,7 +206,7 @@ def _timer_state(unit_name: str, scope: str = "system") -> str:
                        "call made during the gap fails: wait a few seconds, then repeat a read call. "
                        "Needs confirm=true; without it, or with dry_run, only the plan is returned (applied false). "
                        "Rate limit: one real restart per "
-                       f"{RESTART_MIN_INTERVAL_S} s. To verify success call hermes_health later: "
+                       f"{RESTART_MIN_INTERVAL_S} s. To verify success call gateway later: "
                        "_meta.hermcp.started_at must be newer than old_started_at and "
                        "_meta.hermcp_older_than_hermes_build must be false. Watches and the event inbox live in "
                        "SQLite and survive the restart; runs that are going keep going."),
@@ -234,7 +234,7 @@ def hermcp_restart(ctx, confirm=False):
             "side_effects": ["hermcp drops this MCP connection and all open streams",
                              "in-memory run-watcher backoff timers reset; watches and inbox events persist in SQLite",
                              "gateway and dashboard are not touched"],
-            "verify": "call hermes_health: _meta.hermcp.started_at > old_started_at and "
+            "verify": "call gateway: _meta.hermcp.started_at > old_started_at and "
                       "_meta.hermcp_older_than_hermes_build == false"}
     if ctx.dry_run or not confirm:
         from ..adapters import active_work as AW

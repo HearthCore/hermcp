@@ -550,27 +550,29 @@ def interrupted_run_view(event: Dict[str, Any], targets: Dict[str, Any]) -> Dict
 def _gateway(registry, principal, settings, errors: Dict[str, str]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     try:
-        st = call(registry, principal, settings, "status_gateway", profile="default") or {}
+        # `gateway` (#153) is the one status tool now; the page reads its `detail` view. The page's principal
+        # is read-only, so it never gets `debug` (raw PIDs) — that is the operator's, not the browser's.
+        st = call(registry, principal, settings, "gateway", profile="default", detail=True) or {}
+        plats = (st.get("platforms") or {})
+        up = st.get("update") or {}
         out = {
             "state": clean(st.get("state"), 24),
             "health": clean(st.get("health"), 24),
-            "pid": st.get("pid"),
-            "active_agents": st.get("active_agents"),
-            "restart_requested": bool(st.get("restart_requested")),
-            "code_version": clean(st.get("code_version"), 40),
-            "state_updated_at": iso(st.get("state_updated_at")),
+            "restart_requested": False,          # not in the compact answer; `gateway_restart` reports its own
+            "code_version": clean(up.get("code_version"), 40),
             "platforms": [
                 {"name": clean(name, 40), "state": clean((i or {}).get("state"), 24),
                  "needs_attention": bool((i or {}).get("needs_attention")),
-                 "stale": bool((i or {}).get("stale")), "updated_at": iso((i or {}).get("updated_at")),
+                 "stale": False, "updated_at": iso((i or {}).get("updated_at")),
                  "error": clean(redacted((i or {}).get("error")), 120)}
-                for name, i in (st.get("platforms") or {}).items() if isinstance(i, dict)
+                for name, i in (plats.get("state") or {}).items() if isinstance(i, dict)
             ],
-            "stale_platforms": [
-                {"name": clean(name, 40), "reason": clean(redacted((i or {}).get("stale_reason")), 120)}
-                for name, i in (st.get("stale_platforms") or {}).items() if isinstance(i, dict)
-            ],
-            "stale_platforms_hidden": st.get("stale_platforms_hidden"),
+            "stale_platforms": [],
+            "stale_platforms_hidden": plats.get("stale_hidden"),
+            "connected": plats.get("connected"), "total": plats.get("total"),
+            # The page shows a PID and a "Stand" row. The PID is operator data (debug only) and None here;
+            # the timestamp is the version call's own clock, which the page may show.
+            "pid": None, "state_updated_at": iso(up.get("checked_at")),
         }
     except Exception as exc:  # noqa: BLE001
         errors["gateway"] = str(exc)
@@ -580,6 +582,10 @@ def _gateway(registry, principal, settings, errors: Dict[str, str]) -> Dict[str,
         from .tools.orch import DIGEST
         st = call(registry, principal, settings, DIGEST) or {}
         out["verdict"] = clean(st.get("verdict"), 24)
+        # The gateway panel's "Agenten" chip and KPI: `gateway` no longer carries `active_agents` (a PID-adjacent
+        # process datum), the digest's `agents_running` is the same number narrowed to the key (#152/#153).
+        agents = st.get("agents_running")
+        out["active_agents"] = agents if isinstance(agents, int) else None
         out["profiles"] = st.get("profiles") if isinstance(st.get("profiles"), dict) else None
         out["hermes_version"] = clean(((st.get("_meta") or {}).get("hermes_version")), 40)
     except Exception as exc:  # noqa: BLE001

@@ -7,7 +7,7 @@ The tool catalog, the meta tools, the server instructions a client receives, and
 ---
 
 <!-- tool-counts:tool-surface -->
-**151 tools in the catalog — 147 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly** (42 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
+**149 tools in the catalog — 145 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly** (42 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
 <!-- /tool-counts:tool-surface --> Models (and especially voice modes) degrade with huge tool
 lists, so the long tail is reachable through meta tools:
 
@@ -45,17 +45,19 @@ The native triage guard and atomic transition prevent repeated promotion of
 the same task; check `kanban_show` before retrying an uncertain outcome.
 
 `ledger` is the level-0 entry point (it replaced `hermes_status` in issue #152; no alias): one call,
-well under 1 KB with `verdict`, `running` (the key's own runs), `attention` (counts and ids only:
+well under 1 KB with `verdict`, `running` (the runs still going that the key may see — every key's runs
+on the profiles in scope, not only its own; `runs_active own_only=true` narrows), `attention` (counts and ids only:
 failed runs of the last 24 h, approvals waiting, failed cron jobs) and a `next` list that names the
 tool to open. A section whose toolset the key does not hold is left out completely — `running`
 included without `inbox` — and `next` only names tools the key can really call. `_meta` is opt-in on
 this tool (`_meta=true`). Information is layered: `ledger` → lists (`inbox_poll`, `runs_active`,
 `approvals_pending`) → detail by id (`chat_run_status`, `sessions_messages`); `orchestration_overview` is the whole
-setup and `hermes_health detail=true` the per-profile configuration (off by default since 0.1.x: it is large).
+setup and `gateway detail=true` the per-platform state and per-profile configuration (outsized detail is off by
+default: it is large).
 Unread inbox counts, the `older_unread` backlog and approval detail moved one level down with the digest:
 `inbox_poll` / `inbox_attention` / `approval_detail` answer them.
 
-`status_gateway` / `hermes_health` / `orchestration_overview` / `profiles_list` only report platforms the *running*
+`gateway` / `orchestration_overview` / `profiles_list` only report platforms the *running*
 gateway process owns: an entry in `gateway_state.json` counts as current only if its `writer_pid` equals the file's
 gateway `pid`, the process is alive and `writer_start_time` matches. Everything else (dead writers, errored entries
 without `writer_pid`) is ignored for `attention` and `health` (`ok`/`degraded`) and **hidden by default**: those
@@ -84,13 +86,14 @@ driven by the main agent. They disappear from `doctor`, `profile-keys status|set
 This is **not** a key scope: keys stay unrestricted, so global data (kanban boards, gateway state, global
 config) remains visible. Names that do not exist on disk are ignored, and `default` cannot be ignored. It
 does not change which profiles the Hermes gateway serves. The gateway's `served_profiles` /
-`parked_profiles` lists (in `hermes_health`, `status_gateway`, `orchestration_overview`) leave ignored names out
+`parked_profiles` lists (`orchestration_overview`; `gateway` reports the served roster as counts) leave ignored names out
 by default and report how many were left out as `hidden_profiles`; pass `debug: true` for the raw lists, with the
 ignored names under `ignored_profiles`. Per-platform gateway rows stay as the gateway reports them.
 
-`hermes_health` mirrors that split: `reachable_profiles` (served, active first), `inactive_profiles`
-(settings only) and `unknown_profiles` (state not determinable), plus `served_source`. The legacy flat
-`profiles` list stays for compatibility, now ordered active-first.
+`gateway` reports the served roster as `served {reachable, total, not_reachable}` — the names only when some are not
+reachable — with `detail=true` reading the config of the served profiles only (model, fallback chain, toolsets,
+platform_toolsets: no MCP set, no skill counts). `profiles_list` keeps the per-profile `reachable` flag
+(served / settings only / unknown) and its `served_source`.
 
 **Browse the whole surface, including every tool's schema and the exact guidance string the
 server sends on `initialize`:** open [`docs/tools.html`](tools.html). It is generated
@@ -174,7 +177,7 @@ Every tool that lists single work items names the same four fields, in addition 
 | `started_by` | the client or external agent that started it (a hermcp key such as `claude-ai-cloud`, otherwise the door: `telegram`, `cli`, `api_server`, `cron`, ...) |
 
 They are standard, no opt-in parameter; a value nobody knows is `null`, never missing, so the shape of a
-row does not change with the data. `hermes_health` and the other count/overview answers stay as short as
+row does not change with the data. `gateway` and the other count/overview answers stay as short as
 before — they are the documented exception.
 
 The free text of a work item — the session title, a run's `client` and `client_session`, the session card
@@ -303,10 +306,10 @@ path per run and remove the heuristic. This plugin deliberately does not patch H
 - `agents_live` — read. Which agents are running, in one call: one row per unit of work in the gateway (chat turns from
   Telegram / e-mail / webhook / API, cron jobs, delegations, managed kanban/admission workers) with `kind`, `profile`,
   `source`, `session_id`, `session_title`, `started_by`, `elapsed_s`, `idle_s`,
-  `model`, `current_tool`, `restart_safe` for cron, plus totals (`by_kind`, `by_profile`, `unlisted`). `hermes_health`
-  only gives the number `active_agents`. hermcp asks the gateway's local control socket (`gateway.sock`, verb
+  `model`, `current_tool`, `restart_safe` for cron, plus totals (`by_kind`, `by_profile`, `unlisted`). `ledger`
+  gives `agents_running`, the number of live units the key may see. hermcp asks the gateway's local control socket (`gateway.sock`, verb
   `active-work`, read-only, 2 s timeout); without it the answer is `available: false` and the plain count stays in
-  `hermes_health`. Session keys (chat identities) are never returned, only the platform and a short `session_ref`.
+  `gateway` (from the state file's `active_agents`). Session keys (chat identities) are never returned, only the platform and a short `session_ref`.
   Profile-restricted keys see only rows of their own profiles.
 - `gateway_restart` — admin, needs `confirm=true`. Interrupts running agent sessions after a drain; documented as
   destructive. The plan (dry run, or missing `confirm`) lists the agents that are running (`running_agents`, same data

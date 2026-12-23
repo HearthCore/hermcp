@@ -165,7 +165,7 @@ def snapshot(allowed_profiles: set[str] | None = None, profile: str | None = Non
     if res is None:
         return {"available": False, "source": "none", "complete": False, "count": None, "agents": [],
                 "reason": "gateway control socket not reachable (no gateway.sock, foreign owner, busy gateway or an "
-                          "older Hermes); only the number `active_agents` in hermes_health is known"}
+                          "older Hermes); only the number `active_agents` in gateway is known"}
     rows = [shape(e) for e in res["active_work"]]
     if resolve:
         meta = session_meta.Resolver(settings)
