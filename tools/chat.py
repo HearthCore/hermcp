@@ -7,7 +7,7 @@ import time
 import uuid
 
 from ..adapters import approval_ledger, hapi, named_chats, session_queue
-from ..adapters.inbox_store import get_inbox
+from ..adapters.inbox_store import WS_ID_PATTERN, get_inbox
 from ..adapters.run_approval import pending_approval
 from ..adapters.served import annotate, reachable, require_served
 from ..registry import AdapterError, ToolError
@@ -210,6 +210,25 @@ MODE = {"type": "string", "enum": list(MODES), "default": "queue",
                        "session_id."}
 
 
+WORKSTREAM = {"type": "string", "pattern": WS_ID_PATTERN,
+              "description": "Optional id of a workstream this run belongs to. A new id creates it, owned by this key; "
+                             "a known id of this key adds the run to it. The run is linked only when it is actually "
+                             "admitted, and a run belongs to one workstream only. Sessions are not members; the run is. "
+                             "Not used with mode=steer (it starts no run)."}
+
+
+def _bind_run(box, ws_id, ctx, run_id, session_id, scope) -> dict:
+    info = {"id": ws_id, "session_scope": scope}
+    try:
+        res = box.ws_bind(ws_id, ctx.principal.id, "run", run_id, profile=ctx.profile, session_id=session_id,
+                          session_scope=scope)
+        return {**info, "bound": True, "run_id": run_id, "new": res["new"]}
+    except ToolError as exc:
+        return {**info, "bound": False, "run_id": run_id, "reason": exc.code, "note": exc.message}
+    except Exception as exc:  # noqa: BLE001 - the run exists; never lose the run_id over a ledger write
+        return {**info, "bound": False, "run_id": run_id, "reason": type(exc).__name__}
+
+
 @reg.tool("chat_send", toolset="chat", access="write", profile_aware=True, core=True,
           description="Start an agent run on a profile with reachable=true (see profiles_list) and return at once with "
                       "run_id, session_id, status, request_key and `start` — bounded evidence that the run really "
@@ -233,10 +252,11 @@ MODE = {"type": "string", "enum": list(MODES), "default": "queue",
                       "wait_seconds": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT, "default": 0,
                                        "description": "Seconds to wait for the answer (0 = return at once, max 20). "
                                                       "Long tasks: leave at 0 and read the result later."},
-                      "model": MODEL, "provider": PROVIDER, "model_options": MODEL_OPTIONS},
+                      "model": MODEL, "provider": PROVIDER, "model_options": MODEL_OPTIONS,
+                      "workstream": WORKSTREAM},
           required=["message"])
 def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, mode="queue", client_session=None,
-              force=False, model=None, provider=None, model_options=None, named_chat=None,
+              force=False, model=None, provider=None, model_options=None, named_chat=None, workstream=None,
               _explicit_wait: bool | None = None):
     started = time.monotonic()
     require_served(ctx.profile)
@@ -257,6 +277,8 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
     if mode != "queue" and not session_id:
         raise ToolError("invalid_arguments", f"mode={mode} needs session_id (the session whose running run it "
                                              "targets); without a session there is nothing to steer or interrupt")
+    if mode == "steer" and workstream:
+        raise ToolError("invalid_arguments", "workstream needs a new run; mode=steer starts none. Nothing was sent.")
     if mode == "steer":
         return _send_steer(ctx, message, session_id, client_session, force)
     target, forced = None, None
@@ -273,6 +295,18 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
                             f"(limit {limit}, HERMCP_SESSION_MAX_RUNS). Wait for some to finish or cancel them.",
                             open_runs=open_runs, limit=limit)
     request_key = request_key or "req-" + uuid.uuid4().hex[:24]
+    ws_extra: dict = {}
+    scope = "continued" if session_id else "new"
+    if workstream:
+        box_ws = get_inbox(ctx.settings)
+        if ctx.dry_run:
+            ws_state = box_ws.ws_probe(workstream, ctx.principal.id)
+            ws_extra = {"workstream": {"id": workstream, "exists": ws_state["exists"], "session_scope": scope,
+                                       "would_bind": "run after admission"}}
+        else:
+            ws_open = box_ws.ws_open(workstream, ctx.principal.id, ctx.principal.name)   # refuses before any run
+            ws_extra = {"workstream": {"id": workstream, "created": ws_open["created"], "session_scope": scope,
+                                       "bound": False, "reason": "no run_id yet; retry with the same request_key"}}
     body = {"input": message, **({"session_id": session_id} if session_id else {}), **route}
     if ctx.dry_run:
         extra = {}
@@ -286,10 +320,10 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
                         **({"requested_route": route, "route_note": ROUTE_CAVEAT if session_id else
                             "new session: the request applies unless a profile-level model lock overrides it"}
                            if route else {}),
-                        watch="the run would be registered with the inbox run watcher", **extra)
+                        watch="the run would be registered with the inbox run watcher", **extra, **ws_extra)
     base = {"run_id": None, "session_id": session_id, "profile": ctx.profile, "request_key": request_key,
             **({"client": ctx.principal.client} if ctx.principal.client else {}),
-            **({"client_session": client_session} if client_session else {})}
+            **({"client_session": client_session} if client_session else {}), **ws_extra}
     if mode != "queue":
         base["mode"] = mode
     if route:
@@ -307,6 +341,8 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
     run_id = run["run_id"]
     out = {**base, "run_id": run_id, "status": str(run.get("status") or "queued"),
            **({"replayed": True} if replayed else {})}
+    if workstream:
+        out["workstream"] = _bind_run(box_ws, workstream, ctx, run_id, session_id, scope)
     notes: list[str] = []
     try:
         out["watch"] = _register_watch(ctx, run_id, session_id, client_session)

@@ -64,6 +64,10 @@ _SUCCESSOR_KIND = {"completed": "run_finished", "failed": "run_failed", "lost": 
 ATTENTION_KINDS = ("needs_approval", "run_failed", "run_lost", APPROVAL_KIND)
 MAX_ACTION, MAX_RATIONALE = 800, 400
 SESSION_TTL_DAYS, MAX_SESSIONS_PER_KEY = 30, 100
+# Workstreams (hermcp #169): idle expiry, the member kinds the ledger accepts, and the one ownership rule.
+WS_IDLE_DAYS = 14.0
+WS_KINDS = ("run", "card")
+WS_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$"
 NEW_COLUMNS = (("run_id", "TEXT"), ("session_id", "TEXT"), ("profile", "TEXT"), ("approval_id", "TEXT"),
                ("requester", "TEXT"), ("action", "TEXT"), ("rationale", "TEXT"), ("session_key", "TEXT"),
                ("origin", "TEXT NOT NULL DEFAULT 'push'"), ("dedupe_key", "TEXT"))
@@ -163,6 +167,15 @@ def summary_for_state(state: str, decision: str | None, surface: str | None, ext
     if decision in ("timeout", "cancelled", "notify_failed"):
         return f"Approval closed without an answer{where}: {decision}." + (f" {extra}" if extra else "")
     return f"Approval no longer waiting{where}." + (f" {extra}" if extra else "")
+
+
+def _ws_check(row, key_id: str, ws_id: str) -> None:
+    """One ownership rule for every workstream read or write. The message never says whether another key has it."""
+    if row is None or row["owner_key_id"] != key_id:
+        raise ToolError("forbidden", "this workstream id is not available to this key. Nothing was changed.")
+    if row["expires_at"] < time.time():
+        raise ToolError("workstream_expired", f"workstream {ws_id!r} was idle for {WS_IDLE_DAYS:g} days and expired; "
+                                              "use a new id. Nothing was changed.")
 
 
 def run_approval_key(run_id: str, request_id: str | None, action: str | None, rationale: str | None) -> str:
@@ -317,6 +330,18 @@ class Inbox:
         # existing Run Watcher tick, so no second loop, thread or database is introduced.
         db.execute("""CREATE TABLE IF NOT EXISTS kanban_ingest (
             board TEXT PRIMARY KEY, last_row_id INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)""")
+        # Workstream ledger (hermcp #169, S3). A workstream is an opt-in, explicit root that one key owns.
+        # Members are exact objects the caller named at admission time (a run, a Kanban card); a node
+        # belongs to at most one workstream for its whole life (PRIMARY KEY kind+ref). Sessions are never
+        # members: a continued or named session is shared, membership sits on the run that was admitted.
+        db.execute("""CREATE TABLE IF NOT EXISTS workstreams (
+            id TEXT PRIMARY KEY, owner_key_id TEXT NOT NULL, owner_key_name TEXT NOT NULL,
+            created_at REAL NOT NULL, last_seen REAL NOT NULL, expires_at REAL NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS ws_nodes (
+            kind TEXT NOT NULL, ref TEXT NOT NULL, workstream_id TEXT NOT NULL, owner_key_id TEXT NOT NULL,
+            profile TEXT, board TEXT, session_id TEXT, session_scope TEXT, bound_at REAL NOT NULL,
+            PRIMARY KEY(kind, ref))""")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_ws_nodes_ws ON ws_nodes(workstream_id)")
 
     @staticmethod
     def _backfill_failed_runs(db: sqlite3.Connection) -> None:
@@ -1407,6 +1432,57 @@ class Inbox:
         with self._session() as db:
             return db.execute("SELECT COUNT(*) FROM watches WHERE done=0 AND expires_at>? AND client_session=?",
                               (now, handle)).fetchone()[0]
+
+    # ---- workstream ledger (hermcp #169, S3): explicit roots only, no inference, no events ----------------
+    def ws_probe(self, ws_id: str, key_id: str) -> dict[str, Any]:
+        """Read-only check (dry_run): does the workstream exist, and may this key use it? Writes nothing."""
+        with self._session() as db:
+            row = db.execute("SELECT owner_key_id, expires_at FROM workstreams WHERE id=?", (ws_id,)).fetchone()
+        if row is None:
+            return {"id": ws_id, "exists": False}
+        _ws_check(row, key_id, ws_id)
+        return {"id": ws_id, "exists": True}
+
+    def ws_open(self, ws_id: str, key_id: str, key_name: str) -> dict[str, Any]:
+        """Create the workstream for this key, or confirm an existing one owned by the same key.
+
+        Idempotent: a retry with the same id reuses the row. An id owned by another key, or one that went
+        idle past WS_IDLE_DAYS, is refused with nothing changed.
+        """
+        now = time.time()
+        with self._session() as db:
+            cur = db.execute("INSERT OR IGNORE INTO workstreams(id, owner_key_id, owner_key_name, created_at, "
+                             "last_seen, expires_at) VALUES (?,?,?,?,?,?)",
+                             (ws_id, key_id, key_name, now, now, now + WS_IDLE_DAYS * 86400))
+            row = db.execute("SELECT owner_key_id, expires_at FROM workstreams WHERE id=?", (ws_id,)).fetchone()
+            _ws_check(row, key_id, ws_id)
+        return {"id": ws_id, "created": cur.rowcount == 1}
+
+    def ws_bind(self, ws_id: str, key_id: str, kind: str, ref: str, *, profile: str | None = None,
+                board: str | None = None, session_id: str | None = None,
+                session_scope: str | None = None) -> dict[str, Any]:
+        """Attach one exact admitted object (kind 'run' or 'card') to a workstream the key owns.
+
+        Idempotent for the same workstream. A node already in another workstream is refused and stays there.
+        """
+        if kind not in WS_KINDS:
+            raise ToolError("invalid_arguments", f"unknown workstream member kind {kind!r}")
+        now = time.time()
+        with self._session() as db:
+            row = db.execute("SELECT owner_key_id, expires_at FROM workstreams WHERE id=?", (ws_id,)).fetchone()
+            if row is None:
+                raise ToolError("not_found", f"workstream {ws_id!r} does not exist")
+            _ws_check(row, key_id, ws_id)
+            cur = db.execute("INSERT OR IGNORE INTO ws_nodes(kind, ref, workstream_id, owner_key_id, profile, board, "
+                             "session_id, session_scope, bound_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                             (kind, ref, ws_id, key_id, profile, board, session_id, session_scope, now))
+            owner = db.execute("SELECT workstream_id FROM ws_nodes WHERE kind=? AND ref=?", (kind, ref)).fetchone()
+            if owner["workstream_id"] != ws_id:
+                raise ToolError("conflict", f"{kind} {ref} already belongs to another workstream; it stays there. "
+                                            "Nothing was changed.")
+            db.execute("UPDATE workstreams SET last_seen=?, expires_at=? WHERE id=?",
+                       (now, now + WS_IDLE_DAYS * 86400, ws_id))
+        return {"bound": True, "new": cur.rowcount == 1}
 
     def run_sessions(self, run_ids: list[str], key_id: str | None = None) -> dict[str, dict[str, Any]]:
         """{run_id: session_brief} for runs that were started under a registered session (others are absent).

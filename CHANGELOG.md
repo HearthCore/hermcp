@@ -7,6 +7,9 @@ request, where there is one). `CONTRIBUTING.md` explains how to keep this file c
 
 ## [Unreleased]
 
+### Added
+- Workstream ledger foundation (#169, S3): two additive tables in the existing Ledger, `workstreams` (one owning key, idle expiry after 14 days) and `ws_nodes` (exact members: an admitted `run` or a newly created `card`; a member belongs to one workstream for life). Optional `workstream` on `chat_send` and `kanban_create` creates or reuses an owned id. Foreign, expired and steer-mode uses are refused with nothing changed; dry_run writes nothing; an idempotency hit on a pre-existing card is not linked and says so; sessions are not members (`session_scope` only). No events, inheritance or old-object linking yet. Docs: `docs/inbox-and-runs.md#workstreams-explicit-roots-169`.
+
 ### Fixed
 - Managed-unit session lookup searches only the effective candidates (#150): profiles the running gateway serves, minus `HERMCP_PROFILES_IGNORE`, narrowed to a restricted key's profiles. Inactive, parked, unannounced and ignored profile stores are no longer opened by that fan-out; unknown served state is reported as `managed_resolution: degraded` instead of falling back to every on-disk profile. Explicit profile-named reads are unchanged. Active-work rows whose session key names an ignored profile are dropped before enrichment: no name, no count, no store read. Named tools are exact-profile reads and remain the explicit historical access.
 

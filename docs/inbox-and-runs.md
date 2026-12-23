@@ -455,3 +455,32 @@ be read (older Hermes, locked, no `state.db`) the fields fall back to the order 
 `queue_source` says so. `run.steered` and `approval.responded` show up as activity labels (`steered (guidance
 injected)`, `approval answered`) — never as inbox events.
 
+## Workstreams (explicit roots, #169)
+
+A workstream is an opt-in group that one key owns and that the caller names explicitly. It is the first slice of
+the S3 foundation; it records membership and nothing else. No events are produced for it, nothing is inherited,
+and no existing run, card, session or approval is linked automatically.
+
+- Ledger: `workstreams` (`id`, owning `owner_key_id`, `expires_at`; idle expiry after 14 days, renewed by each
+  admitted member) and `ws_nodes` (kind `run` or `card`, `ref`, `workstream_id`, `owner_key_id`, `profile` or
+  `board`, `session_id`, `session_scope`). `(kind, ref)` is the primary key: a run or card belongs to one workstream
+  for its whole life. Both tables are additive; the existing events, subscriptions and outbox are untouched.
+- Start: `chat_send` and `kanban_create` take an optional `workstream` id (`^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$`).
+  A new id creates it for the calling key; a known id of the same key is reused. An id owned by another key answers
+  `forbidden` with the same text whether or not it exists. An idle-expired id answers `workstream_expired`.
+  Refusals happen before any run starts or card is created, and nothing is written.
+- `chat_send`: the run is linked only after the gateway admitted it (its `run_id`). A retry with the same
+  `request_key` replays the same run and links it once. `start_unconfirmed` (no `run_id`) links nothing; retry with
+  the same `request_key`. `mode=steer` is refused with a workstream because it starts no run.
+- `session_scope`: `continued` when `session_id` (or `named_chat`) names an existing session, otherwise `new`. Sessions
+  are never members and never exclusive; the admitted run carries the membership.
+- `kanban_create`: the card is linked only when this call created it. With an `idempotency_key` the card's
+  `created_at` is compared with the call's start; an earlier card is an idempotency hit, is not linked, and the
+  response says `idempotency_hit_existing_card`. A card created in the same second as the call can be misread as
+  new; that edge is accepted for this slice.
+- Response: `workstream` = `{id, session_scope, bound, run_id|card_id, new, reason?, note?}`. A failed link never
+  hides the run or card id; read `bound` and `reason`. dry_run returns `workstream.exists` and `would_bind`, and
+  writes nothing.
+- Not in this slice: an umbrella event, descendant or lineage propagation, approval or terminal projection, and any
+  read tool for workstreams (`ws_nodes` is read by the later slices).
+

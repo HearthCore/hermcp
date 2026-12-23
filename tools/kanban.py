@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import time
 
 from ..adapters import kanban_scope as KS
 from ..adapters import listing as L
 from ..adapters import safe
 from ..adapters.common import cli_json, run_hermes
+from ..adapters.inbox_store import WS_ID_PATTERN, get_inbox
 from ..settings import hermes_home
 from ..adapters.hsessions import slim
 from ..registry import ToolError
@@ -184,7 +186,9 @@ def kanban_assignees(ctx, board=None):
               "(orchestration_overview shows orchestrator_profile, default_assignee and dispatch_profiles). The body "
               "is the worker's whole brief: it does not see your conversation. Follow the task with kanban_show "
               "(status, comments, runs) and kanban_log (worker log); the worker's turn appears in agents_live, not "
-              "in runs_active. Use idempotency_key so a retry never creates a second task; dry_run shows the plan."),
+              "in runs_active. Use idempotency_key so a retry never creates a second task; dry_run shows the plan. "
+              "workstream: optional; links the card to that workstream only when this call created it (an "
+              "idempotency hit on a card that already existed is not linked and says so)."),
           properties={"board": BOARD, "title": {"type": "string", "minLength": 1, "maxLength": 300},
                       "body": {"type": "string", "description": "The full brief for the worker: goal, limits, what to report back"},
                       "assignee": {"type": "string", "description": "Profile that should do the work (see kanban_assignees)"},
@@ -197,10 +201,13 @@ def kanban_assignees(ctx, board=None):
                       "idempotency_key": {"type": "string",
                                           "description": "Same key on a retry returns the existing task instead of a duplicate"},
                       "skills": {"type": "array", "items": {"type": "string"},
-                                 "description": "Skill names the worker should load for this task"}},
+                                 "description": "Skill names the worker should load for this task"},
+                      "workstream": {"type": "string", "pattern": WS_ID_PATTERN,
+                                     "description": "Optional workstream id: a new id creates it for this key, a known id "
+                                                    "of this key adds the card to it. Members are exact cards only."}},
           required=["title"])
 def kanban_create(ctx, title, board=None, body=None, assignee=None, parents=None, priority=None, triage=False,
-                  tenant=None, idempotency_key=None, skills=None):
+                  tenant=None, idempotency_key=None, skills=None, workstream=None):
     if ctx.restricted:
         if assignee is None and ctx.bound:
             assignee = ctx.bound
@@ -210,13 +217,53 @@ def kanban_create(ctx, title, board=None, body=None, assignee=None, parents=None
                                          "Nothing was created.")
         for pid in parents or []:
             KS.require_own_task(ctx, pid, board)
+    box, ws_plan = None, None
+    if workstream:
+        box = get_inbox(ctx.settings)
+        if ctx.dry_run:
+            ws_plan = {"workstream": {**box.ws_probe(workstream, ctx.principal.id), "would_bind": "card after creation"}}
+        else:
+            box.ws_open(workstream, ctx.principal.id, ctx.principal.name)   # refuses before any card is created
     argv = ["create", title]
     add_opts(argv, assignee=assignee, parent=parents, priority=priority, triage=triage, tenant=tenant,
              idempotency_key=idempotency_key, skill=skills, created_by=_author(ctx))
     if body:
         argv += ["--body-file", "-"]
     argv.append("--json")
-    return _write(ctx, "create task", argv, board, stdin=body or None, json_out=True)
+    started = int(time.time())
+    res = _write(ctx, "create task", argv, board, stdin=body or None, json_out=True)
+    if ws_plan is not None:
+        return {**res, **ws_plan}
+    if workstream and not ctx.dry_run:
+        res["workstream"] = _bind_card(ctx, box, workstream, res, board, assignee, idempotency_key, started)
+    return res
+
+
+def _bind_card(ctx, box, ws_id, res, board, assignee, idempotency_key, started) -> dict:
+    """Link the card this call created. A card that existed before the call (idempotency hit) is not linked."""
+    info = {"id": ws_id}
+    result = res.get("result") if isinstance(res, dict) else None
+    tid = None
+    if isinstance(result, dict):
+        tid = result.get("id") or result.get("task_id") or (result.get("task") or {}).get("id")
+    if not tid:
+        return {**info, "bound": False, "reason": "no_card_id", "note": "the create result named no task; nothing was linked"}
+    if idempotency_key:
+        try:
+            created = int(cli_json(_base(board) + ["show", tid, "--json"], None, 30)["task"]["created_at"])
+        except Exception as exc:  # noqa: BLE001 - the card exists; report instead of guessing
+            return {**info, "bound": False, "card_id": tid, "reason": type(exc).__name__,
+                    "note": "could not read the card's creation time; nothing was linked"}
+        if created < started:
+            return {**info, "bound": False, "card_id": tid, "reason": "idempotency_hit_existing_card",
+                    "note": "this card existed before the call; it was not linked to the workstream"}
+    try:
+        box.ws_bind(ws_id, ctx.principal.id, "card", tid, profile=assignee, board=board or "current")
+        return {**info, "bound": True, "card_id": tid}
+    except ToolError as exc:
+        return {**info, "bound": False, "card_id": tid, "reason": exc.code, "note": exc.message}
+    except Exception as exc:  # noqa: BLE001 - the card exists; never lose its id over a ledger write
+        return {**info, "bound": False, "card_id": tid, "reason": type(exc).__name__}
 
 
 # Native triage commands can call an auxiliary model for up to 180 seconds.
