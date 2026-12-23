@@ -87,6 +87,7 @@ class Tool:
     requires_approvals: bool = False  # needs the explicit `approvals` scope (never implied by '*')
     dangerous: bool = False        # exfiltration/irreversible: needs the explicit `dangerous` scope
     requires_inbox_push: bool = False  # needs the explicit `inbox_push` scope (never implied by '*')
+    meta_opt_in: bool = False      # `_meta` only when the call asks for it (args `_meta: true`); the registry adds it
     annotations: "_annotations.ToolAnnotations | None" = None  # title + MCP hints; filled in Registry.add
 
     def input_schema(self) -> dict[str, Any]:
@@ -130,12 +131,13 @@ class Registry:
     def tool(self, name: str, *, toolset: str, access: str = "read", description: str,
              properties: dict | None = None, required: list[str] | None = None,
              profile_aware: bool = False, core: bool = False, secrets: bool = False, meta: bool = False,
-             requires_approvals: bool = False, dangerous: bool = False, requires_inbox_push: bool = False):
+             requires_approvals: bool = False, dangerous: bool = False, requires_inbox_push: bool = False,
+             meta_opt_in: bool = False):
         def deco(fn):
             self.add(Tool(name=name, toolset=toolset, access=access, description=description, handler=fn,
                           properties=properties or {}, required=required or [], profile_aware=profile_aware,
                           core=core, secrets=secrets, meta=meta, requires_approvals=requires_approvals,
-                          dangerous=dangerous, requires_inbox_push=requires_inbox_push))
+                          dangerous=dangerous, requires_inbox_push=requires_inbox_push, meta_opt_in=meta_opt_in))
             return fn
         return deco
 
@@ -214,7 +216,11 @@ class Registry:
             call_args = {**args, **({"profile": profile} if profile else {})}
             result = redact_result(tool.toolset, tool.name, tool.handler(ctx, **args), call_args, tool.access)   # output only, never data
             out_meta = None
-            if not tool.meta and result is not None and not (isinstance(result, dict) and "_meta" in result):
+            # `meta_opt_in` (the compact `ledger` digest, #152) gets the block from HERE only when its `_meta`
+            # argument is true: this call's collector and start, so the sources and duration are the real ones.
+            # A per-tool flag, not a wrapper around every tool.
+            want_meta = not tool.meta and (not tool.meta_opt_in or args.get("_meta") is True)
+            if want_meta and result is not None and not (isinstance(result, dict) and "_meta" in result):
                 from . import __version__
                 # added AFTER redaction (nothing in it is secret) and as an extra field: old clients ignore it
                 out_meta = _meta.build(profile if tool.profile_aware else None, col, started, version=__version__)

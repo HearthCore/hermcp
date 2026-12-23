@@ -378,7 +378,7 @@ Every leaf command of the Hermes CLI maps to exactly one row. The rest of the He
 | `hermes insights` | Analyze session history to show token usage, costs, tool patterns, and activity trends | `hermes_insights` | status | read | no | session analytics; text tables |
 | `hermes logs` | View, tail, and filter agent.log / errors.log / gateway.log / gui.log / desktop.log / upda | `hermes_logs` | status | read | no | tail/filter log files; no JSON |
 | `hermes prompt-size` | Report the fixed prompt budget for a fresh session: system prompt total, skills index, mem | `hermes_prompt_size` | status | read | no | byte breakdown; --json available; --json |
-| `hermes status` | Display status of Hermes Agent components | `hermes_status` | status | read | no | read-only; --json absent, text parse |
+| `hermes status` | Display status of Hermes Agent components | `ledger` | status | read | no | read-only; --json absent, text parse |
 | `hermes usage` | Fetch the configured provider's account limits (Codex 5h/weekly windows, plan, banked rese | `hermes_usage` | status | read | no | provider rate-limit windows; --json available; --json |
 | `hermes browser close-profile` | Close the browser locking your real profile (asks nothing — run only with the user's expli | `hermes_browser_close_profile` | tools | admin | yes | kills whatever process locks the browser profile |
 | `hermes computer-use doctor` | Drive cua-driver's stable `health_report` MCP tool and render its check matrix (TCC permis | `hermes_computer_use_doctor` | tools | read | no | --json |
@@ -821,7 +821,7 @@ Only this list is offered to an MCP client directly; everything else from §2 go
 
 | Tool | Toolset | access | Purpose |
 |---|---|---|---|
-| `hermes_status` | status | read | Lage des Systems: Gateway, Version, Health |
+| `ledger` | status | read | Lage des Systems: Gateway, Version, Health |
 | `hermes_doctor` | status | read | Diagnose-Report (read-only) |
 | `hermes_usage` | status | read | Token-/Kosten-Übersicht |
 | `hermes_config_get` | config | read | Config-Wert lesen (Secrets maskiert) |

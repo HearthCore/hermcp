@@ -21,7 +21,7 @@ ASK_URL_MAX = 1800
 ASK_PROMPT_MAX = 1200
 ASK_COMMAND_CHARS = 120
 ALLOWED_SCHEMES = ("https://", "http://", "claude://")
-TOOLS_HINT = ("hermes_status, inbox_attention, approval_detail, chat_run_status, sessions_messages")
+TOOLS_HINT = ("ledger, inbox_attention, approval_detail, chat_run_status, sessions_messages")
 NO_CONTENT = ("Bitte lies die Details selbst über die hermcp-Tools (" + TOOLS_HINT +
               "), statt sie aus dieser Nachricht abzuleiten.")
 

@@ -40,7 +40,7 @@ TOOLS = {
                       "email": {"state": "disconnected", "needs_attention": True, "error": "boom"}},
         "stale_platforms": {"push": {"stale": True, "stale_reason": "writer_pid differs"}},
     },
-    "hermes_status": {"verdict": "degraded", "profiles": {"reachable": 2, "total": 3},
+    "ledger": {"verdict": "degraded", "profiles": {"reachable": 2, "total": 3},
                       "_meta": {"hermes_version": "0.22.7+1.gabc"}},
     "approvals_pending": {"mode": "multiplex-shared", "count": 0, "hidden_other_profiles": 0, "pending": []},
     "cron_runs": {"count": 1, "truncated": False, "runs": [

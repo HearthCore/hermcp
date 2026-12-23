@@ -204,7 +204,7 @@ def test_a_read_key_is_offered_only_read_only_tools_except_the_documented_three(
     assert listed["hermes_call"]["annotations"]["destructiveHint"] is True
     assert listed["inbox_ack"]["annotations"]["idempotentHint"] is True
     assert listed["inbox_poll"]["annotations"]["idempotentHint"] is True
-    assert listed["hermes_status"]["annotations"]["readOnlyHint"] is True   # digest writes no read state
+    assert listed["ledger"]["annotations"]["readOnlyHint"] is True   # digest writes no read state
     assert "inbox_push" not in listed            # needs the explicit inbox_push scope
     assert "config_set" not in listed
 

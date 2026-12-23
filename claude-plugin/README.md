@@ -1,8 +1,8 @@
 # hermcp (Claude-Code-Plugin)
 
 SessionStart-Hook: beim Start einer Claude-Code-Session holt er einmal
-`hermes_status` vom hermcp und legt eine kompakte Zusammenfassung als Kontext ab
-(Verdict, Gateway, Plattformen, erreichbare Profile, Runs, Freigaben, Inbox-Aufmerksamkeit).
+`ledger` vom hermcp und legt eine kompakte Zusammenfassung als Kontext ab
+(Verdict, laufende eigene Runs, Aufmerksamkeitszahlen, nächster Schritt).
 Nur lesend, keine Secrets im Plugin.
 
 ## Installation

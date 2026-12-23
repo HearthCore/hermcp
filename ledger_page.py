@@ -575,7 +575,10 @@ def _gateway(registry, principal, settings, errors: Dict[str, str]) -> Dict[str,
     except Exception as exc:  # noqa: BLE001
         errors["gateway"] = str(exc)
     try:
-        st = call(registry, principal, settings, "hermes_status", consumer="ledger") or {}
+        # The digest (#152) carries the verdict and the reachable/total profile counts the page needs;
+        # it reads them itself, so the page asks for it under its own read-only principal.
+        from .tools.orch import DIGEST
+        st = call(registry, principal, settings, DIGEST) or {}
         out["verdict"] = clean(st.get("verdict"), 24)
         out["profiles"] = st.get("profiles") if isinstance(st.get("profiles"), dict) else None
         out["hermes_version"] = clean(((st.get("_meta") or {}).get("hermes_version")), 40)

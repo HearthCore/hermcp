@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """hermcp-status: SessionStart-Hook fuer Claude Code (Version 0.1.0).
 
-Ruft einmal `hermes_status` per MCP (Streamable HTTP) am lokalen oder
+Ruft einmal `ledger` per MCP (Streamable HTTP) am lokalen oder
 entfernten hermcp auf und gibt eine kompakte Zusammenfassung als
 `additionalContext` aus. Nur lesend.
 
@@ -60,7 +60,7 @@ def _num(value, default=0):
 
 
 def build_digest(raw: str) -> str:
-    """Kompakte Zeilen aus der hermes_status-Antwort. Keine PIDs, keine Rohdaten."""
+    """Kompakte Zeilen aus der `ledger`-Antwort (#152). Keine PIDs, keine Rohdaten."""
     try:
         data = json.loads(raw)
         r = data.get("result", data)
@@ -70,47 +70,23 @@ def build_digest(raw: str) -> str:
             cut = cut[: cut.rfind("\n")]
         return ("hermcp-Status (Rohformat, gekuerzt):\n" + cut) if cut.strip() else ""
 
-    gw = r.get("gateway", {}) or {}
-    prof = r.get("profiles", {}) or {}
-    runs = r.get("runs", {}) or {}
-    appr = r.get("approvals_pending", {}) or {}
-    inbox = r.get("inbox", {}) or {}
+    verdict = r.get("verdict", "unbekannt")
+    running = _num(r.get("running"))
+    attention = r.get("attention") or []
+    nexts = [str(n) for n in (r.get("next") or []) if str(n) != "nothing to do"]
 
-    unread = _num(inbox.get("unread"))
-    failed = _num(inbox.get("failed_runs_24h"))
-    appr_wait = _num(inbox.get("approvals_waiting"))
-    appr_total = _num(appr.get("total"))
+    def count(kind):
+        return sum(_num(a.get("count")) for a in attention
+                   if isinstance(a, dict) and a.get("kind") == kind)
 
     lines = ["hermcp-Status (Session-Start, read-only):"]
-    lines.append(
-        "- Verdict {v}, Gateway {gs}, Plattformen {pc}/{pt}".format(
-            v=r.get("verdict", "unbekannt"),
-            gs=gw.get("state", "unbekannt"),
-            pc=_num(gw.get("platforms_connected")),
-            pt=_num(gw.get("platforms_total")),
-        )
-    )
-    nr = prof.get("not_reachable") or []
-    nr_txt = (" (nicht erreichbar: " + ", ".join(str(x) for x in nr) + ")") if nr else ""
-    lines.append(
-        "- Profile {rc}/{tt} erreichbar{nr}".format(
-            rc=_num(prof.get("reachable")), tt=_num(prof.get("total")), nr=nr_txt
-        )
-    )
-    lines.append(
-        "- Runs: {m} eigene, {w} wartend auf Freigabe, {o} fremde; Freigaben offen: {a}".format(
-            m=_num(runs.get("mine")),
-            w=_num(runs.get("waiting_for_approval")),
-            o=_num(runs.get("other_keys")),
-            a=appr_total,
-        )
-    )
-    if unread > 0 or failed > 0 or appr_wait > 0 or appr_total > 0:
-        lines.append(
-            "- Aufmerksamkeit: Inbox ungelesen {u}, Fehlerlaeufe 24h {f}, Freigaben wartend {w}".format(
-                u=unread, f=failed, w=appr_wait
-            )
-        )
+    lines.append("- Verdict {v}, laufende eigene Runs {r}".format(v=verdict, r=running))
+    counts = [("- Fehlerlaeufe 24h {n}".format(n=count("failed_runs_24h")), count("failed_runs_24h")),
+              ("- Freigaben wartend {n}".format(n=count("approvals")), count("approvals")),
+              ("- Cron-Jobs mit Fehler {n}".format(n=count("failed_cron")), count("failed_cron"))]
+    lines += [text for text, n in counts if n > 0]
+    if nexts:
+        lines.append("- Naechster Schritt: " + "; ".join(nexts))
     text = "\n".join(lines)
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS]
@@ -137,7 +113,7 @@ def main() -> int:
         _, res = _post(
             {
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "hermes_status", "arguments": {}},
+                "params": {"name": "ledger", "arguments": {}},
             },
             sid,
         )

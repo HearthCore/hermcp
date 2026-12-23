@@ -24,7 +24,7 @@ secret-looking tokens (`hmcp_…`, `Bearer …`, `sk-…`) are masked.
 | `inbox_poll` | read | toolset `inbox` | unread events (for this consumer), oldest first, filters `source`/`kind`/`after_id`/`limit`/`consumer`/`include_older`; does **not** ack |
 | `inbox_ack` | read | toolset `inbox` | acknowledge by `ids` (max 100) or `all=true`; per consumer; touches only the mailbox |
 | `inbox_list` | read | toolset `inbox` | history, newest first, `status`/`source`/`kind`/`before_id`/`consumer`; acked/unread from this consumer's view |
-| `inbox_attention` | read | toolset `inbox` | the whole attention classification in one call: `waiting`, `attention`, `interrupted`, `settled`, `history` plus `counts` (`failed_runs_24h`, `approvals_waiting`). Same rows and counters as `hermes_status.inbox` and the Ledger page; read-only, never touches read state. Approval rows need the `approvals` scope |
+| `inbox_attention` | read | toolset `inbox` | the whole attention classification in one call: `waiting`, `attention`, `interrupted`, `settled`, `history` plus `counts` (`failed_runs_24h`, `approvals_waiting`). Same rows and counters as the Ledger page; read-only, never touches read state. Approval rows need the `approvals` scope |
 | `inbox_push` | read | toolset `inbox` **+ `inbox_push` scope** | deliver one event; rate-limited per key |
 | `session_card_set` | read | toolset `inbox` | register this session and get its `client_session` handle (shaped by the kind of client: `cc-…` Claude Code, `cw-…` Cowork, `ai-…` chat, `vo-…` voice), or update its card (`purpose`, `role`, `kind`); `native_id` makes re-registering return the same card; touches only hermcp's own ledger |
 | `session_cards_list` | read | toolset `inbox` | the key's own cards with last_seen and open runs, `client_session` marks yours; `scope=all` (admin) lists every key's cards |
@@ -78,7 +78,7 @@ take the id from an inbox text.
 **Approval rows need the `approvals` scope.** A key without it gets no approval data anywhere: the approval
 tools (`approval_detail`, `approvals_pending`, `approvals_answer`) are out of reach, and approval rows are filtered
 out in the store's own query — so they are absent from `inbox_poll`/`inbox_list`/`inbox_attention` rows and ids, from
-every count (`unread_total`, `older_unread`, `approvals_waiting`), from `hermes_status.inbox` and
+every count (`unread_total`, `older_unread`, `approvals_waiting`), from the `ledger` digest's `attention` and
 `open_approvals`, from the ledger's approval list, session view and peek, from a run's status (`chat_run_status`
 shows `status: waiting_for_approval`, never the prompt, its `request_id` or `pending_controls`) and from the
 `hermes.approval.*` event subscriptions. `*` and `admin` do not imply it. The state of a run that waits for an
@@ -167,7 +167,7 @@ already over and folds legacy `approval_pending`/`approval_resolved` pairs into 
 
 #### What the default view shows
 
-`hermes_status` and `inbox_poll` default to **attention only**: approvals still `waiting`, `run_failed`, `run_lost`
+`inbox_poll` defaults to **attention only**: approvals still `waiting`, `run_failed`, `run_lost`
 that nothing settled yet, and runs waiting for an approval. Resolved approvals, the decision protocol, the raw hook
 kinds, finished runs, restart interruptions and settled failures stay
 out of the digest and out of the default poll; they remain reachable through
@@ -191,7 +191,7 @@ tool signature changes for it now.
 
 - **Three levels instead of many commands.** (1) *Is anything open for me?* — the default, one call.
   (2) *What exactly?* — one run, one approval, one session, named. (3) *History* — everything,
-  explicitly asked for. Levels 1 and 2 are `hermes_status` / `inbox_poll` and the
+  explicitly asked for. Levels 1 and 2 are `inbox_poll` (the `ledger` digest is level 0) and the
   `approval_key` / `run_id` / `session_key` filters today; level 3 is `detail=true` / `inbox_list`.
 - **The default level becomes a short list, not counts plus a second call.** The last 5–10 entries,
   open work first, then the most recent decisions. Length as a plugin option
@@ -231,9 +231,10 @@ The check runs in the watcher on every tick that ends a run (`Inbox.settle_failu
 #### The attention window: one number, three readers
 
 The failure part of the attention view is bounded: `run_failed` / `run_lost` count as attention for
-`ATTENTION_WINDOW_H` (24 h). The Ledger page, `hermes_status.inbox` and the default `inbox_poll` use that
+`ATTENTION_WINDOW_H` (24 h). The Ledger page, the `ledger` digest's `failed_runs_24h` row and the default
+`inbox_poll` use that
 same window and the same classification, so a failure cannot be closed for one reader and unread for another.
-Before that, `hermes_status.inbox` reported `unread: 7` next to `failed_runs_24h: 0` in the same payload: the
+Before that, the level-0 digest reported `unread: 7` next to `failed_runs_24h: 0` in the same payload: the
 digest counted every unread failure since the consumer's first poll, the failure counter counted 24 h (#100).
 
 Rows outside the window are not hidden silently — they are an `older_unread` count, together with the backlog

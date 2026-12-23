@@ -52,7 +52,7 @@ TERMINAL_KINDS = ("run_finished", "run_failed", "run_cancelled", "run_lost", "ru
 # session took it over, and nobody acknowledged it (read state is per consumer, see `reads`).
 FAILURE_KINDS = ("run_failed", "run_lost")
 # A failed run is news for one day, not forever. Every reader of the attention view — the Ledger
-# page, the numbers in `hermes_status.inbox`, the default `inbox_poll` — uses this one window, so a
+# page, the numbers of the `ledger` digest, the default `inbox_poll` — uses this one window, so a
 # failure can never be "closed" for one of them and "unread" for another. Older failures are still
 # in the history (`detail=true`, `inbox_list`) and are reported as an `older_unread` count.
 ATTENTION_WINDOW_H = 24.0
@@ -1465,7 +1465,7 @@ class Inbox:
 
         `persist=False` is for the counts-only `digest`: it computes the same floor without registering
         the consumer or refreshing `last_seen`. Read state belongs to the call that decides it — a real
-        poll — so `hermes_status` stays a read tool that changes nothing the caller chose."""
+        poll — so the `ledger` digest stays a read tool that changes nothing the caller chose."""
         now = _now()
         stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         r = db.execute("SELECT floor_id FROM consumers WHERE consumer=?", (consumer,)).fetchone()
@@ -1565,7 +1565,7 @@ class Inbox:
 
         Failures obey the same `hours` window as `attention_view`; anything older lands in
         `older_unread` instead of in `unread`. Before that, `unread` counted a week-old failure while
-        `failed_runs_24h` in the same payload counted nothing — one `hermes_status` call contradicting
+        `failed_runs_24h` in the same payload counted nothing — one level-0 digest contradicting
         itself (#100).
 
         The two headline numbers come from :meth:`attention_view`, the same call the Ledger page uses,

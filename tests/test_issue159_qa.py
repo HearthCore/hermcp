@@ -218,7 +218,7 @@ def test_f5_outside_profile_rows_never_leave_a_key_for_one_profile(home, monkeyp
     principal = Principal("k1", "k", _scopes(toolsets, (PROFILE,)))
 
     # a key calls only the reads of the toolsets it holds; the overview is always asked
-    status = reg.invoke("hermes_status", {}, principal, st, None) if "status" in toolsets or "*" in toolsets else None
+    status = reg.invoke("ledger", {}, principal, st, None) if "status" in toolsets or "*" in toolsets else None
     if status is not None:
         assert status["ok"], status
     inbox = reg.invoke("inbox_list", {}, principal, st, None) if "inbox" in toolsets or "*" in toolsets else None

@@ -256,13 +256,21 @@ def test_overview_with_inbox_counts_the_runs(home, monkeypatch):
     assert "count" in out["runs_active"]
 
 
-# --------------------------------------------------------------------------- hermes_status
+# --------------------------------------------------------------------------- ledger (#152 digest)
 def _status(home, toolsets, profiles=(PROFILE,)):
     reg, st = load_all(), _settings(home)
     principal = Principal("k1", "scope-key", _scopes(toolsets, profiles))
-    res = reg.invoke("hermes_status", {}, principal, st, None)
+    res = reg.invoke("ledger", {}, principal, st, None)
     assert res["ok"], res
     return res["result"]
+
+
+def _cron_jobs_for(home, profile, *, failed=1, total=2):
+    d = home / "profiles" / profile / "cron"
+    d.mkdir(parents=True, exist_ok=True)
+    jobs = [{"id": f"j{i}", "name": f"n{i}", "enabled": True, "state": "scheduled",
+             "last_status": "error" if i < failed else "ok"} for i in range(total)]
+    (d / "jobs.json").write_text(json.dumps({"jobs": jobs}))
 
 
 def _seed_inbox(home):
@@ -272,42 +280,33 @@ def _seed_inbox(home):
     return box
 
 
-def test_hermes_status_without_inbox_has_no_run_or_inbox_counts(home):
+def test_ledger_without_inbox_has_no_run_count_and_no_run_rows(home):
     _seed_inbox(home)
     out = _status(home, ["status", "kanban", "cron"])
-    assert out["inbox"]["hidden"] == "inbox events need the inbox toolset"
-    for gone in ("unread", "unread_by_kind", "older_unread", "failed_runs_24h"):
-        assert gone not in out["inbox"]
+    assert "running" not in out                     # the inbox toolset owns the runs
+    assert not [a for a in out["attention"] if a["kind"] in ("failed_runs_24h", "waiting_for_approval")]
     assert "secret run text" not in json.dumps(out)
-    assert out["runs"]["hidden"] == "runs need the inbox toolset"
+    assert not any("inbox" in str(n) for n in out["next"])
 
 
-def test_hermes_status_with_inbox_counts_them(home):
+def test_ledger_with_inbox_counts_the_failed_run(home):
     _seed_inbox(home)
     out = _status(home, ["status", "inbox", "kanban", "cron"])
-    assert "unread" in out["inbox"] and "failed_runs_24h" in out["inbox"]
-    assert "mine" in out["runs"]
+    assert "running" in out and out["running"] == 0
+    assert [a["count"] for a in out["attention"] if a["kind"] == "failed_runs_24h"] == [1]
+    assert "secret run text" not in json.dumps(out)      # a count, never the summary
 
 
-def test_hermes_status_without_cron_leaves_cron_out_of_the_live_counts(home, monkeypatch):
-    from hermcp.adapters import active_work as AW
-    snap = {"available": True, "active_agents": 2, "count": 2, "unlisted": 0,
-            "agents": [{"kind": "chat", "profile": PROFILE}, {"kind": "cron", "profile": PROFILE, "job_id": "j-1"}],
-            "by_kind": {"chat": 1, "cron": 1}, "by_profile": {PROFILE: 2}, "complete": True}
-    monkeypatch.setattr(AW, "snapshot", lambda **kw: dict(snap))
+def test_ledger_without_cron_counts_no_job_error(home):
+    _cron_jobs_for(home, PROFILE, failed=1)
     out = _status(home, ["status", "inbox", "kanban"])
-    assert "cron" not in (out.get("gateway_agents") or {}).get("by_kind", {})
-    assert (out.get("gateway_agents") or {}).get("agents") == 1
+    assert not [a for a in out["attention"] if a["kind"] == "failed_cron"]
 
 
-def test_hermes_status_with_cron_counts_its_rows(home, monkeypatch):
-    from hermcp.adapters import active_work as AW
-    snap = {"available": True, "active_agents": 2, "count": 2, "unlisted": 0,
-            "agents": [{"kind": "chat", "profile": PROFILE}, {"kind": "cron", "profile": PROFILE, "job_id": "j-1"}],
-            "by_kind": {"chat": 1, "cron": 1}, "by_profile": {PROFILE: 2}, "complete": True}
-    monkeypatch.setattr(AW, "snapshot", lambda **kw: dict(snap))
+def test_ledger_with_cron_counts_the_failed_job(home):
+    _cron_jobs_for(home, PROFILE, failed=1)
     out = _status(home, ["status", "inbox", "kanban", "cron"])
-    assert out["gateway_agents"]["by_kind"]["cron"] == 1
+    assert [a["count"] for a in out["attention"] if a["kind"] == "failed_cron"] == [1]
 
 
 # --------------------------------------------------------------------------- hermes_health detail

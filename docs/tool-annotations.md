@@ -21,7 +21,7 @@ Class codes (the four booleans, so they cannot drift apart):
 | `D-i` | no | yes | yes | no | destructive write, repeating it is a no-op |
 | `G` | no | yes | no | yes | generic dispatcher: conservative union of everything it can reach |
 
-**readOnlyHint=true means the call decides no state — and no read path issues a write.** The one piece of housekeeping that used to ride along on a read (a watch past its TTL, a done watch past its retention) lives in `Inbox.settle_watches()` and is called only from paths that already write (`Inbox.poll()`) and from the background run watcher; `active_watches()` is a plain SELECT, so every read tool answers without changing a row. A write is state whose content depends on *this* call: a consumer's inbox floor and `last_seen`, a read mark, a card, a pushed event, a dispatched tool call. That is why `inbox_poll` is `C-i` (the first poll registers the consumer and freezes its floor, so later polls never deliver what came before it) while the counts-only `hermes_status` — which only reads the digest — stays `R`: `Inbox.digest()` registers no consumer.
+**readOnlyHint=true means the call decides no state — and no read path issues a write.** The one piece of housekeeping that used to ride along on a read (a watch past its TTL, a done watch past its retention) lives in `Inbox.settle_watches()` and is called only from paths that already write (`Inbox.poll()`) and from the background run watcher; `active_watches()` is a plain SELECT, so every read tool answers without changing a row. A write is state whose content depends on *this* call: a consumer's inbox floor and `last_seen`, a read mark, a card, a pushed event, a dispatched tool call. That is why `inbox_poll` is `C-i` (the first poll registers the consumer and freezes its floor, so later polls never deliver what came before it) while the counts-only `ledger` digest — which only reads the digest — stays `R`: `Inbox.digest()` registers no consumer.
 
 **destructiveHint=true means the call erases or replaces what already exists** — delete, unset, overwrite a stored value/definition/name, abort a running thing, or authorise someone else's destructive call. A boolean/status flag whose inverse call restores it (`tools_enable`/`tools_disable`, `mcp_enable`/`mcp_disable`, `cron_pause`, `sessions_pin`, `sessions_archive`) is `C-i`, and so is adding a new entry; `sessions_rename` and `cron_edit` are `D-i` because they overwrite a stored name or definition, exactly like `profiles_rename` and `config_set`.
 
@@ -184,7 +184,7 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `skills_view` | skills | read | `R` | yes | no | yes | no | Skills view |
 | `agents_live` | status | read | `R` | yes | no | yes | no | List live agents |
 | `hermes_health` | status | read | `R` | yes | no | yes | no | Health overview |
-| `hermes_status` | status | read | `R` | yes | no | yes | no | Level-0 status digest |
+| `ledger` | status | read | `R` | yes | no | yes | no | Ledger digest |
 | `orchestration_overview` | status | read | `R` | yes | no | yes | no | Orchestration overview |
 | `status_doctor` | status | read | `R-o` | yes | no | yes | yes | Run doctor diagnostics |
 | `status_gateway` | status | read | `R` | yes | no | yes | no | Gateway status |

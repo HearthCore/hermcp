@@ -61,7 +61,7 @@ selftest` against a live install. Each row links to the section that documents i
 | Client sessions | Session cards, `client_session` handles, run attribution, foreign-run guard, `recover_from`, claim of unclaimed runs, situation report | [Client sessions](docs/client-sessions.md) |
 | Cron ledger | `cron_runs` (lean metadata from `executions.db`) and `cron_run_output` (full saved output by run id, paged, redacted); session attribution, scope filtering, untrusted marking | [Cron ledger](docs/tool-surface.md#cron-ledger) |
 | Event inbox + run watcher | Status-only mailbox with per-consumer read state; the watcher turns run status into `needs_approval` / `run_finished` / `run_failed` / `run_cancelled` / `run_lost` / `run_interrupted` | [Event inbox](docs/inbox-and-runs.md) |
-| One attention classification | `inbox_attention` and `hermes_status.inbox` share one decision: waiting approvals, open failures, interruptions, settled failures (with `settled_reason` / `superseded_by`), decided approvals with their decision protocol | [Ledger](docs/ledger.md#eine-wahrheit-für-seite-und-tools) |
+| One attention classification | `inbox_attention` shares one decision with the Ledger page: waiting approvals, open failures, interruptions, settled failures (with `settled_reason` / `superseded_by`), decided approvals with their decision protocol | [Ledger](docs/ledger.md#eine-wahrheit-für-seite-und-tools) |
 | Per-profile api_server keys | `profile-keys status / setup / rotate`, never printing a key | [Per-profile api_server keys](docs/profile-keys.md) |
 | Output redaction | Every result and audit line redacted centrally; write tools return changes, never values | [Output redaction](docs/tool-surface.md#output-redaction) |
 | Single instance + lifecycle | `flock`-guarded single server, `status`, `stop`, `install-service`, self-restart, auto-restart after a Hermes update | [Single instance](docs/install.md#single-instance) |
@@ -150,7 +150,7 @@ hermes_search_tools(query) -> hermes_describe_tool(name) -> hermes_call(name, ar
 ```
 
 `hermes_call` re-runs the full scope check, so it cannot reach a tool the key may not use.
-`hermes_status` is the level-0 entry point; every mutating tool accepts `dry_run: true`.
+`ledger` is the level-0 entry point; every mutating tool accepts `dry_run: true`.
 
 Browse the whole surface — every schema and the exact `initialize` instructions — in
 **[docs/tools.html](docs/tools.html)**, generated from the live registry on every server start.

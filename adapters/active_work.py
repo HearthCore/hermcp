@@ -225,7 +225,7 @@ def restart_preview(allowed_profiles: set[str] | None = None, home: Path | None 
             "restart_safe": len(agents) - len(unsafe)}
 
 
-IDLE_FLAG_S = 300     # `idle_5m` in hermes_status: an agent silent for this long deserves a look (not an error by itself)
+IDLE_FLAG_S = 300     # `idle_5m` in the live-agents digest: an agent silent for this long deserves a look (not an error by itself)
 
 
 def by_run_id(snap: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -234,7 +234,7 @@ def by_run_id(snap: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def health_digest(snap: dict[str, Any]) -> dict[str, Any]:
-    """Counts for hermes_status from one snapshot: who runs, what kind, who has been silent for a while."""
+    """Counts for the live-agents digest from one snapshot: who runs, what kind, who has been silent for a while."""
     if not snap.get("available"):
         return {"available": False}
     rows = snap.get("agents") or []

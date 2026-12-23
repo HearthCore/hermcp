@@ -92,7 +92,7 @@ def test_profiles_list_returns_only_the_others(ignore, call):
 
 
 def test_status_tools_do_not_count_them(ignore, call):
-    ok, r = call("hermes_status")
+    ok, r = call("ledger")
     assert ok
     blob = json.dumps(r)
     assert "worker-a" not in blob and "worker-b" not in blob

@@ -49,7 +49,7 @@ inside the store — a watch past its TTL, a done watch past its retention — l
 the background run watcher; `active_watches()` is a plain SELECT. A write is state whose content
 depends on *this* call — a consumer's floor and `last_seen`, a read mark, a card, a pushed event, a
 dispatched tool call. `Inbox.digest()` therefore registers no consumer (only `poll` does), which
-is why `inbox_poll` is C-i while the counts-only `hermes_status` stays R.
+is why `inbox_poll` is C-i while the counts-only `ledger` digest stays R.
 
 destructiveHint follows the MCP definition: true when the call erases or replaces what already
 exists — delete, unset, overwrite a stored value/definition/name, abort a running thing, or
@@ -182,7 +182,7 @@ TITLE_OVERRIDES: dict[str, str] = {
     "hermes_describe_tool": "Describe a tool",
     "hermes_health": "Health overview",
     "hermes_search_tools": "Search tools",
-    "hermes_status": "Level-0 status digest",
+    "ledger": "Ledger digest",
     "hermes_whoami": "Show this key's identity",
     "inbox_ack": "Acknowledge inbox events",
     "inbox_push": "Push an inbox event",
