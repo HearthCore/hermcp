@@ -8,7 +8,7 @@ request, where there is one). `CONTRIBUTING.md` explains how to keep this file c
 ## [Unreleased]
 
 ### Added
-- Opt-in turn-end emitter `hermcp_turn_emitter` (#149): one `on_session_end` observer for a single profile that appends settled-turn events to the central inbox only. It refuses the default profile, a profile that also loads full hermcp, profiles the central gateway does not serve, and profiles on `HERMCP_PROFILES_IGNORE`. It reads only the central `.env` keys for the ignore list and inbox retention.
+- Opt-in turn-end emitter `hermcp_turn_emitter` (#149): one `on_session_end` observer for a single profile that appends settled-turn events to the central inbox only. Registration refuses only the default profile; every other eligibility check runs per event and fails closed: the live home must still name the captured profile, the central roster must be `known` and list the profile (a roster that is not live yet waits, it does not block startup), the profile must not be on `HERMCP_PROFILES_IGNORE`, its own config must not also load full hermcp, and the central `.env` inbox settings are read fresh and must parse. An early return with no terminal flag writes nothing and logs the native `turn_exit_reason`. It reads only the central `.env` keys for the ignore list and inbox settings.
 
 ### Changed
 - Session-turn events (#149) are produced from `on_session_end` instead of `post_llm_call`: interrupted and early-return turns are handled, `interrupted` > `failed` > `completed` decides the status, lifecycle calls without a turn id and subagent turns record nothing, and the event carries no summary or text.
