@@ -765,6 +765,16 @@ def _process_keystore():
         return None
 
 
+def _link_lineage(board: str, card_id: str, payload: Any, inbox: Inbox | None) -> None:
+    """Workstream lineage of one new native card (#175). Best effort: a failure links nothing, never raises."""
+    try:
+        from . import kanban_lineage
+
+        kanban_lineage.link_created_row(board, card_id, _payload(payload), inbox=inbox)
+    except Exception:  # noqa: BLE001 - a lineage problem must never fail a card write
+        log.warning("Kanban lineage link failed for board=%s card=%s", board, card_id, exc_info=True)
+
+
 def hermes_kanban_hook(
     *,
     board: str,
@@ -786,6 +796,10 @@ def hermes_kanban_hook(
     transition only when the status actually moved. Nothing here can fail the card write.
     """
     try:
+        if kind == "created":
+            # Workstream lineage (#175): a native created row names its creator/decompose parent. Own
+            # guard, so a lineage problem can never block the status path below.
+            _link_lineage(board, card_id, payload, inbox)
         data = _payload(payload)
         if kind == COMMENT_KIND:
             # The kernel's ``commented`` row carries the author and the body length, never the id.

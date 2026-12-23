@@ -346,6 +346,12 @@ class Inbox:
             profile TEXT, board TEXT, session_id TEXT, session_scope TEXT, bound_at REAL NOT NULL,
             PRIMARY KEY(kind, scope, ref))""")
         db.execute("CREATE INDEX IF NOT EXISTS ix_ws_nodes_ws ON ws_nodes(workstream_id)")
+        # Lineage audit (hermcp #175, S5): an inherited card names the native parent it joined through and
+        # how (creator or decompose). Explicit members keep both NULL; the columns are additive.
+        ws_cols = {r[1] for r in db.execute("PRAGMA table_info(ws_nodes)")}
+        for name in ("lineage_from", "lineage_via"):
+            if name not in ws_cols:
+                db.execute(f"ALTER TABLE ws_nodes ADD COLUMN {name} TEXT")
         db.execute("""CREATE TABLE IF NOT EXISTS ws_admissions (
             idem TEXT PRIMARY KEY, workstream_id TEXT NOT NULL, owner_key_id TEXT NOT NULL,
             profile TEXT NOT NULL, run_id TEXT, reserved_at REAL NOT NULL)""")
