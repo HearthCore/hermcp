@@ -215,13 +215,18 @@ def test_two_workstreams_named_by_sources_stay_unlinked(home, key_and_box):
     assert "t_C" not in _members(box)
 
 
-def test_a_non_member_decompose_root_does_not_block_a_member_creator(home, key_and_box):
+def test_unresolved_second_source_defers_inheritance(home, key_and_box):
     key, box = key_and_box
     _card(home, "t_A")
     _ws(box, key)
     _bind(box, key, "t_A")
     _card(home, "t_C")
     _ingest_created(box, home, "t_C", {"creator_task_id": "t_A", "from_decompose_of": "t_loose"})
+    assert "t_C" not in _members(box)
+    # Once both exact sources resolve to the same workstream the late walk links it.
+    _card(home, "t_loose")
+    _bind(box, key, "t_loose")
+    assert KL.reconcile_bound_card(box, BOARD, "t_loose")["linked"] == 1
     assert _members(box)["t_C"]["workstream_id"] == WS
 
 
@@ -322,6 +327,52 @@ def test_inherited_member_is_projected_like_any_direct_member(home, key_and_box)
     KE.hermes_kanban_hook(board=BOARD, card_id="t_B", kind="status", event_id=900001,
                           payload={"status": "running"}, status="running", previous_status="todo", inbox=box)
     assert _typed_updates(box) == before + 1
+
+
+def test_late_membership_replays_retained_source_once(home, key_and_box):
+    key, box = key_and_box
+    _card(home, "t_A")
+    _ws(box, key)
+    _card(home, "t_B")
+    _created(home, "t_B", {"creator_task_id": "t_A"})
+    KE.hermes_kanban_hook(board=BOARD, card_id="t_B", kind="status", event_id=900002,
+                          payload={"status": "running"}, status="running", previous_status="todo", inbox=box)
+    assert _typed_updates(box) == 0
+    _bind(box, key, "t_A")
+    assert KL.reconcile_bound_card(box, BOARD, "t_A")["linked"] == 1
+    assert _typed_updates(box) == 1
+    assert KL.reconcile_bound_card(box, BOARD, "t_A")["linked"] == 0
+    assert _typed_updates(box) == 1
+
+
+def test_two_sources_that_bind_to_different_workstreams_in_any_order_never_link(home, key_and_box):
+    key, box = key_and_box
+    _card(home, "t_A")
+    _card(home, "t_R")
+    _ws(box, key, "ws-one-1")
+    _ws(box, key, "ws-two-1")
+    _bind(box, key, "t_A", ws_id="ws-one-1")
+    _card(home, "t_C")
+    _ingest_created(box, home, "t_C", {"creator_task_id": "t_A", "from_decompose_of": "t_R"})
+    assert "t_C" not in _members(box)
+    _bind(box, key, "t_R", ws_id="ws-two-1")
+    assert KL.reconcile_bound_card(box, BOARD, "t_R")["linked"] == 0
+    assert "t_C" not in _members(box)
+
+
+def test_exact_candidates_and_truncation(home, key_and_box, monkeypatch):
+    key, box = key_and_box
+    monkeypatch.setattr(KL, "MAX_CANDIDATES", 1)
+    _card(home, "t_A")
+    _ws(box, key)
+    _bind(box, key, "t_A")
+    for child in ("t_noise", "t_B", "t_C"):
+        _card(home, child)
+    _created(home, "t_noise", {"parents": ["t_A"]})
+    _created(home, "t_B", {"creator_task_id": "t_A"})
+    _created(home, "t_C", {"creator_task_id": "t_A"})
+    assert KL.reconcile_bound_card(box, BOARD, "t_A") == {"linked": 1, "truncated": True}
+    assert set(_members(box)) == {"t_A", "t_B"}
 
 
 def test_depth_and_node_bounds_stop_the_walk_and_report_truncation(home, key_and_box, monkeypatch):
