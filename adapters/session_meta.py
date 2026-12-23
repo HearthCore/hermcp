@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .common import profile_home
+from .served import served_info
 from ..settings import hermes_home, ignored_profiles
 
 FIELDS = ("session_id", "profile", "session_title", "started_by")
@@ -75,20 +76,28 @@ def gateway_session_id(value: Any) -> str | None:
     return value if isinstance(value, str) and GATEWAY_SESSION_ID.match(value) else None
 
 
-def candidate_profiles() -> list[str]:
-    """Profile homes a managed session id may live in: `default` first, then every profile directory not ignored.
+def candidate_scope(allowed: Iterable[str] | None = None, home: Path | None = None) -> tuple[list[str], str | None]:
+    """(profile homes a managed session id may live in, degraded reason or None). Decided BEFORE any database opens.
 
-    Deliberately the same home the rest of this module reads (`hermes_home()`): a list derived from a
-    different source than the databases it names could drift apart.
+    Eligible = the profiles the running gateway serves (`served_profiles`, trusted only while that gateway is
+    alive), minus the host ignore list (HERMCP_PROFILES_IGNORE), narrowed to `allowed` for a profile-restricted
+    key (None = unrestricted). `default` first. Inactive, parked or unannounced profile directories are never
+    candidates. Served state unknown -> no candidates, never a fallback to every directory on disk: the caller
+    reports the reason as degraded. `home` is the configured Hermes home (None = the environment's).
     """
-    names = ["default"]
-    try:
-        names += sorted(d.name for d in (hermes_home() / "profiles").iterdir()
-                        if d.is_dir() and not d.name.startswith("."))
-    except OSError:                    # no profiles directory: the default home is all there is
-        pass
+    info = served_info(home)
+    if info["status"] != "known":
+        return [], f"served profiles unknown: {info['reason']}"
     ignore = ignored_profiles()
-    return [n for n in names if n not in ignore]
+    keep = None if allowed is None else set(allowed)
+    names = dict.fromkeys(n for n in info["served"] if n not in ignore and (keep is None or n in keep))
+    ordered = sorted(names, key=lambda n: n != "default")
+    return ordered, None
+
+
+def candidate_profiles(allowed: Iterable[str] | None = None) -> list[str]:
+    """The candidate homes of :func:`candidate_scope` (the names only)."""
+    return candidate_scope(allowed)[0]
 
 
 def _boot_time() -> float | None:
@@ -271,14 +280,16 @@ class Resolver:
     between two calls: a title changed in the database is read again next time.
     """
 
-    def __init__(self, settings=None):
+    def __init__(self, settings=None, allowed: Iterable[str] | None = None):
         self.settings = settings
+        self._allowed = None if allowed is None else frozenset(allowed)   # profile-restricted key; None = all
         self._by_id: dict[tuple[str | None, str], dict[str, Any]] = {}
         self._by_key: dict[tuple[str | None, str], dict[str, Any] | None] = {}
         self._sid_profile: dict[str, str] = {}       # managed: session id -> the profile home holding it
         self._sid_missing: set[str] = set()           # ... and the ids no home knows (one pass, then done)
         self._lease: dict[tuple[str | None, str], dict[str, Any] | None] = {}
         self._candidates: list[str] | None = None
+        self._degraded: str | None = None
 
     # -- live reads ----------------------------------------------------------------------------------
     def prime(self, profile: str | None, session_ids: Iterable[str | None]) -> None:
@@ -317,8 +328,14 @@ class Resolver:
     def profiles(self) -> list[str]:
         """The profile homes a managed session id may live in (`default` first), read once per request."""
         if self._candidates is None:
-            self._candidates = candidate_profiles()
+            self._candidates, self._degraded = candidate_scope(self._allowed)
         return self._candidates
+
+    @property
+    def degraded(self) -> str | None:
+        """Why the managed-unit search is bounded (served state unknown), or None when it is complete."""
+        self.profiles()
+        return self._degraded
 
     def prime_managed(self, session_ids: Iterable[Any]) -> None:
         """Look up every managed session id of a list in ONE query per profile (the list case).

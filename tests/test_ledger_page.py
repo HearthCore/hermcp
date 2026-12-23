@@ -7,6 +7,7 @@ conversation-shaped ever leaves the process.
 from __future__ import annotations
 
 import json
+import tempfile
 import os
 import time
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from hermcp.app import create_app
 from hermcp.registry import Principal
 from hermcp.scopes import Scopes
 from hermcp.settings import load_settings
+from served_roster import serve_profiles
 
 NOW = time.time()
 
@@ -143,7 +145,10 @@ def make_principal(**sc):
 
 def make_settings(**env):
     # "key" is pinned: a local .env (this host runs AUTH=none) must not decide a test
-    base = {"HERMES_HOME": "/tmp/hermcp-ledger-test", "HERMCP_LEDGER_AUTH": "key"}
+    # #150: the session aggregate reads only the served roster, so the test home serves what the fake registry reports
+    home = tempfile.mkdtemp(prefix="hermcp-ledger-test-")
+    serve_profiles(home, ["default", "developer"])
+    base = {"HERMES_HOME": home, "HERMCP_LEDGER_AUTH": "key"}
     base.update(env)
     return load_settings(base)
 

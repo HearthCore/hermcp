@@ -138,6 +138,9 @@ def world(monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     make_db(home, "default", [("local-abc", "Deploy prüfen", "telegram", KEY_DEFAULT, 10.0, None)])
     make_db(home, "researcher", [("local-res", "Recherche zu Ledger", "email", KEY_RESEARCHER, 20.0, None)])
+    # #150: managed units are searched only in the profiles the running gateway serves (a live roster, not a disk scan)
+    (home / "gateway_state.json").write_text(json.dumps(
+        {"pid": os.getpid(), "gateway_state": "running", "served_profiles": ["default", "researcher", "media-agent"]}))
     yield home
     shutil.rmtree(home, ignore_errors=True)
 

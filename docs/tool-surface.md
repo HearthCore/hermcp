@@ -218,6 +218,8 @@ Two more fields say how much of that is proven:
   depend on the pid: a reused pid cannot point a row at the wrong session, it can only make `pid_verified`
   false.
 
+Which homes are searched for that id is decided before any `state.db` is opened (#150): only the profiles the running gateway serves (`served_profiles`, trusted only while that gateway process is alive), minus the host ignore list (`HERMCP_PROFILES_IGNORE`), and, for a profile-restricted key, only its own profiles. Parked or inactive profile directories and unannounced ones are never searched, and an ignored profile is never opened. If the served state is unknown (no `gateway_state.json`, stale pid) nothing is searched on disk: the managed units stay unresolved and `agents_live` adds `managed_resolution: {status: "degraded", reason}`. Ignored profiles are unknown to ordinary answers: a row whose session key names an ignored profile is dropped before any read, and neither its name nor a count of it appears (a key's own scope has its ignored names removed). Named tools (`sessions_*`, session detail, chat tools with `profile=…`) are exact-profile reads and remain the explicit way to reach a non-served profile's history; they are not part of the automatic fan-out.
+
 What the gateway does **not** give, and hermcp therefore cannot show: a language model or tool for a
 managed unit, an elapsed time per unit, and any per-unit detail for `kind=api` / `kind=deferred` (they are
 bare counters in the gateway's `active-work` answer). Those stay `null`.

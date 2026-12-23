@@ -28,7 +28,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from ..settings import hermes_home
+from ..settings import hermes_home, ignored_profiles
 from . import session_meta
 
 PROTOCOL = 1
@@ -166,19 +166,40 @@ def snapshot(allowed_profiles: set[str] | None = None, profile: str | None = Non
         return {"available": False, "source": "none", "complete": False, "count": None, "agents": [],
                 "reason": "gateway control socket not reachable (no gateway.sock, foreign owner, busy gateway or an "
                           "older Hermes); only the number `active_agents` in gateway is known"}
-    rows = [shape(e) for e in res["active_work"]]
+    raw = list(res["active_work"])
+    shaped = [shape(e) for e in raw]
+    # Ignored profiles are unknown to ordinary answers (#150): their rows are dropped by the structured profile
+    # identity the gateway row already carries, before any enrichment, store read or count. No name, no store.
+    ignored = ignored_profiles()
+    if allowed_profiles is not None:
+        allowed_profiles = set(allowed_profiles) - ignored    # a key's configured scope never echoes an ignored name
+    kept = [(e, row) for e, row in zip(raw, shaped) if row.get("profile") not in ignored]
+    ignored_dropped = len(shaped) - len(kept)
+    raw = [e for e, _ in kept]
+    rows = [row for _, row in kept]
+    meta = None
     if resolve:
-        meta = session_meta.Resolver(settings)
-        pairs = [(e if isinstance(e, dict) else {}, row) for e, row in zip(res["active_work"], rows)]
+        # ONE resolver for the whole answer: its candidate read (served ∩ key scope ∖ ignore) gates every store open
+        meta = session_meta.Resolver(settings, allowed=allowed_profiles)
+        eligible = set(meta.profiles())
+        pairs = [(e if isinstance(e, dict) else {}, row) for e, row in zip(raw, rows)]
         # one pass over the profile homes for the whole list: a managed unit names its session, not its profile
         meta.prime_managed([e.get("session") for e, row in pairs if row.get("kind") == "managed"])
         for e, row in pairs:
             if row.get("kind") == "managed":
                 meta.managed(row, session_id=e.get("session"), pid=row.get("pid"))
-            else:
-                meta.enrich(row, session_key=e.get("session") if isinstance(e.get("session"), str) else None,
-                            run_id=row.get("run_id"))
-    total = res.get("active_agents") if isinstance(res.get("active_agents"), int) else len(rows)
+                continue
+            key = e.get("session") if isinstance(e.get("session"), str) else None
+            # the profile this row would read: the gateway's own field, else the one its session key names
+            effective = row.get("profile") or session_meta.profile_from_session_key(key)
+            if effective is not None and effective not in eligible:
+                # inactive, parked, ignored or out of the key's scope: no store is opened, the standard fields stay empty
+                for name in session_meta.FIELDS:
+                    row.setdefault(name, None)
+                continue
+            meta.enrich(row, session_key=key, run_id=row.get("run_id"))
+    total = (max(0, res.get("active_agents") - ignored_dropped)
+             if isinstance(res.get("active_agents"), int) else len(rows))   # ignored work is not counted at all
     hidden = 0
     if allowed_profiles is not None:
         kept = [r for r in rows if r.get("profile") in allowed_profiles]
@@ -207,6 +228,10 @@ def snapshot(allowed_profiles: set[str] | None = None, profile: str | None = Non
         out["hidden"] = hidden
     if profile:
         out["profile"] = profile
+    if meta is not None and any(r.get("kind") == "managed" for r in rows):
+        reason = meta.degraded   # the same resolver: no second candidate read
+        if reason:   # bounded: managed units stay unresolved, nothing is searched on disk
+            out["managed_resolution"] = {"status": "degraded", "reason": reason}
     return out
 
 
