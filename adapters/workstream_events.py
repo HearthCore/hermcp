@@ -1,10 +1,10 @@
-"""Workstream updated events (#172, S4): one narrow, opt-in event per direct member transition.
+"""Workstream updated events (#172, S4): one narrow, opt-in event per member transition.
 
 A workstream (hermcp #169) is an explicit root one key owns; its members are the exact objects the
 caller bound at admission time (``ws_nodes``). This slice publishes ONE typed event name,
 ``hermes.workstream.updated``, under ONE exact selector kind (``workstream`` with the single key
-``workstream_id``). A subscriber subscribes once to a workstream and hears about its **direct**
-members only:
+``workstream_id``). A subscriber subscribes once to a workstream and hears about its **direct members**
+and verified native Kanban descendants (S5):
 
 * a run of the workstream reaching a terminal state (the watcher rows ``run_finished``,
   ``run_failed``, ``run_cancelled``, ``run_interrupted``, ``run_lost``);
@@ -13,8 +13,8 @@ members only:
 * the run-bound approval states ``requested``, ``decided``, ``cancelled`` and ``expired`` of a run
   that is a member, when the approval carries that run in its own ``run_id``.
 
-Nothing else: no descendants, no session-wide attribution, no title/time inference, no backfill of
-an event that was never observed.
+Nothing else: no session-wide attribution, no title/time inference, no backfill of an event that
+was never observed. Late inherited membership replays a bounded retained card-event backlog.
 
 Projection happens with the source transition, in the transaction that wrote the source row. The two
 call sites are :func:`project_run_terminal` (the watcher's terminal row, called by
@@ -237,7 +237,7 @@ def _schema() -> dict:
         "timestamp": text, "profile": text, "run_id": text, "board": text, "card_id": text, "approval_id": text,
     }
     return {
-        "description": ("A direct member of one workstream changed: a run reached a terminal state, a card "
+        "description": ("A member of one workstream changed: a run reached a terminal state, a card "
                         "changed status or gained a comment, or a run-bound approval changed state. "
                         "Identifiers and a fixed state only; never a title, a comment body, a command or output."),
         "inputSchema": {"type": "object", "properties": {"workstream_id": text},
@@ -277,7 +277,10 @@ def _source_state(name: str) -> tuple[str, str] | None:
 def _append(inbox, db, *, member_kind: str, status: str, fields: dict,
             source_id: str, observed_at: float) -> str | None:
     """File one workstream event for the member ``(NODE_KIND[member_kind], scope, ref)``, if it has one."""
-    node = _member(inbox, NODE_KIND[member_kind], *_scope_ref(member_kind, fields))
+    # Read in the writer transaction: late lineage reconciliation can have inserted the member
+    # in this transaction, and a separate connection would not see it yet.
+    node = db.execute("SELECT workstream_id FROM ws_nodes WHERE kind=? AND scope=? AND ref=?",
+                      (NODE_KIND[member_kind], *_scope_ref(member_kind, fields))).fetchone()
     if node is None:
         return None
     ws_id = node["workstream_id"]
@@ -289,6 +292,37 @@ def _append(inbox, db, *, member_kind: str, status: str, fields: dict,
     return inbox.append_typed_event(name=UPDATED, identity=f"{ws_id}/{member_kind}:{source_id}",
                                     observed_at=observed_at, selectors={KIND: {"workstream_id": ws_id}},
                                     payload=payload, db=db)
+
+
+def replay_card_events(inbox, db, *, board: str, card_id: str, ws_id: str) -> None:
+    """Project bounded, already-retained source events after an inherited member is bound.
+
+    The workstream start time is the lower bound. Stable source identities make replay idempotent;
+    the normal outbox delivery-time authorization still applies. No native history is invented.
+    """
+    import json
+
+    from . import kanban_events
+
+    workstream = db.execute("SELECT created_at FROM workstreams WHERE id=?", (ws_id,)).fetchone()
+    if workstream is None:
+        return
+    rows = db.execute(
+        "SELECT kind,event_identity,event_payload,ts FROM events WHERE origin='mcp_event' "
+        "AND kind IN (?,?) AND json_extract(event_payload,'$.board')=? "
+        "AND json_extract(event_payload,'$.card_id')=? ORDER BY id DESC LIMIT ?",
+        (kanban_events.STATUS_CHANGED, kanban_events.COMMENT_ADDED, board, card_id, CATCHUP),
+    ).fetchall()
+    for row in reversed(rows):
+        try:
+            observed_at = datetime.fromisoformat(row["ts"]).timestamp()
+            payload = json.loads(row["event_payload"])
+        except (TypeError, ValueError):
+            continue
+        if observed_at < workstream["created_at"] or not row["event_identity"]:
+            continue
+        project_typed(inbox, db, event_id=row["event_identity"], name=row["kind"],
+                      selectors={}, payload=payload, observed_at=observed_at)
 
 
 def _approval_run(db, payload: dict) -> tuple[str, str] | None:
