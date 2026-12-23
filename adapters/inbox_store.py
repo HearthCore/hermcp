@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterator
 from ..redact import redact_text
 from ..registry import ToolError
 from . import approval_events
+from . import workstream_events
 
 MAX_SOURCE, MAX_KIND, MAX_SUMMARY, MAX_REF = 64, 48, 500, 200
 SEVERITIES = ("info", "warning", "error", "critical")
@@ -671,6 +672,8 @@ class Inbox:
                 return None
             if kind in TERMINAL_KINDS:
                 self._enqueue_watch_terminal(db, run_id, time.time())
+                # Slice projection (hermcp #172): a run of a workstream reached its terminal state.
+                workstream_events.project_run_terminal(self, db, cur.lastrowid)
             self._rotate(db)
             row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
         return self._row(row) if row else None
@@ -725,6 +728,10 @@ class Inbox:
             if cur.rowcount:
                 self._enqueue_typed_event(conn, cur.lastrowid, time.time())
                 self._rotate(conn, typed=True)
+                # Slice projection of this very row (hermcp #172): in this transaction, so a workstream
+                # event exists exactly when the source event that describes it does.
+                workstream_events.project_typed(self, conn, event_id=event_id, name=name, selectors=selectors,
+                                                payload=payload, observed_at=observed_at)
 
         if db is None:
             with self._session() as conn:
@@ -1051,6 +1058,11 @@ class Inbox:
                  expires_at, now, now, selector_kind, keys_json, types_json))
             if run_id is not None:
                 self._enqueue_watch_terminal(db, run_id, now)
+            # A workstream subscription is created with its retained backlog, in this same transaction
+            # (hermcp #172); every other selector kind keeps its current behaviour.
+            workstream_events.enqueue_catchup(self, db, subscription_id=subscription_id,
+                                              selector_kind=selector_kind, selector_keys=selector_keys,
+                                              event_types=event_types, now=now)
         return subscription_id
 
     def get_subscription(self, subscription_id: str, *, owner_key_id: str, now: float | None = None,
@@ -1227,13 +1239,17 @@ class Inbox:
                                         (run_id, watch["profile"], watch["key_id"], now)).fetchone()
                 # An unsubscribed legacy inbox watch still expires silently. An authorized active
                 # events subscriber gets a scoped lost signal; never claim the actual run failed.
-                if terminal is None and active_sub is not None:
+                # The umbrella route counts too: the run is a direct member of a workstream its key owns
+                # and that key holds an active workstream subscription (hermcp #172).
+                if terminal is None and (active_sub is not None or self._umbrella_member(db, watch, now)):
                     ts = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    db.execute("INSERT INTO events(ts,source,kind,summary,ref,severity,pushed_by,run_id,session_id,"
-                               "profile,requester,origin,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                               (ts, "hermes", "run_lost", "Watch expired before a terminal state was observed.",
-                                run_id, "warning", "hermcp:watcher", run_id, watch["session_id"], watch["profile"],
-                                watch["key_name"], "watcher", f"{run_id}:run_lost"))
+                    lost = db.execute("INSERT INTO events(ts,source,kind,summary,ref,severity,pushed_by,run_id,session_id,"
+                                      "profile,requester,origin,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                      (ts, "hermes", "run_lost", "Watch expired before a terminal state was observed.",
+                                       run_id, "warning", "hermcp:watcher", run_id, watch["session_id"], watch["profile"],
+                                       watch["key_name"], "watcher", f"{run_id}:run_lost"))
+                    # Slice projection (hermcp #172): the watcher's own lost row, in this transaction.
+                    workstream_events.project_run_terminal(self, db, lost.lastrowid)
                 # If an actual terminal observation won the race, keep it rather than inventing a loss.
                 status = {"run_finished": "completed", "run_failed": "failed", "run_cancelled": "cancelled",
                           "run_lost": "lost", "run_interrupted": "interrupted"}[terminal["kind"]] if terminal else "expired"
@@ -1244,6 +1260,26 @@ class Inbox:
                 self._rotate(db)
             dropped = db.execute("DELETE FROM watches WHERE done=1 AND done_at<?", (now - 7 * 86400,)).rowcount
         return len(watches) + dropped
+
+    @staticmethod
+    def _umbrella_member(db: sqlite3.Connection, watch: sqlite3.Row, now: float) -> bool:
+        """Whether the watched run is a direct member of a workstream its key owns, with an active umbrella.
+
+        Read-only check used inside the expiry transaction. Membership (``ws_nodes``), the workstream
+        owner and expiry, and the umbrella subscription must all name the watch's own key, so nothing is
+        inferred from a title, a session or another key's subscription.
+        """
+        return db.execute(
+            """SELECT 1 FROM ws_nodes n JOIN workstreams w ON w.id=n.workstream_id
+                JOIN subscriptions s ON s.selector_kind='workstream'
+                     AND s.selector_keys=json_object('workstream_id', n.workstream_id)
+                WHERE n.kind='run' AND n.scope=? AND n.ref=? AND n.owner_key_id=?
+                  AND w.owner_key_id=? AND w.expires_at>=?
+                  AND s.owner_key_id=? AND s.expires_at>? AND s.unsubscribed_at IS NULL
+                  AND EXISTS (SELECT 1 FROM json_each(s.event_types) t WHERE t.value=?)
+                LIMIT 1""",
+            (watch["profile"], watch["run_id"], watch["key_id"], watch["key_id"], now,
+             watch["key_id"], now, workstream_events.UPDATED)).fetchone() is not None
 
     def active_watches(self) -> list[dict[str, Any]]:
         """Open watches, oldest first -- a pure read. Overdue rows are settled by `settle_watches()`."""
