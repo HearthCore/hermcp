@@ -1518,10 +1518,35 @@ class Inbox:
             db.execute("DELETE FROM ws_admissions WHERE idem=? AND workstream_id=? AND run_id IS NULL",
                        (idem, ws_id))
 
-    def ws_admitted(self, idem: str, run_id: str) -> None:
-        """Record which run the reservation admitted (audit only; membership is ws_bind)."""
+    def ws_admit(self, ws_id: str, key_id: str, idem: str, profile: str, run_id: str, replayed: bool) -> str:
+        """Decide, atomically, whether this gateway answer may bind to this workstream. Returns one of:
+
+        proven     replayed answer whose run_id is exactly the recorded admission of this reservation
+        recorded   fresh (non-replayed) answer: the run_id is recorded now, or already recorded as this run
+        unproven   replayed answer, but no run is recorded yet (NULL) or it differs: nothing is claimed
+        conflict   fresh answer, but the reservation already recorded a different run (key reused after TTL)
+        Only the reservation's own workstream, owner and profile can decide. Nothing else is read or inferred.
+        """
         with self._session() as db:
-            db.execute("UPDATE ws_admissions SET run_id=? WHERE idem=? AND run_id IS NULL", (run_id, idem))
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                row = db.execute("SELECT workstream_id, owner_key_id, profile, run_id FROM ws_admissions WHERE idem=?",
+                                 (idem,)).fetchone()
+                if row is None or row["workstream_id"] != ws_id or row["owner_key_id"] != key_id \
+                        or row["profile"] != profile:
+                    result = "unproven"
+                elif replayed:
+                    result = "proven" if row["run_id"] is not None and row["run_id"] == run_id else "unproven"
+                elif row["run_id"] is None:
+                    db.execute("UPDATE ws_admissions SET run_id=? WHERE idem=? AND run_id IS NULL", (run_id, idem))
+                    result = "recorded"
+                else:
+                    result = "recorded" if row["run_id"] == run_id else "conflict"
+                db.execute("COMMIT")
+            except Exception:
+                db.execute("ROLLBACK")
+                raise
+        return result
 
     def run_sessions(self, run_ids: list[str], key_id: str | None = None) -> dict[str, dict[str, Any]]:
         """{run_id: session_brief} for runs that were started under a registered session (others are absent).

@@ -167,6 +167,10 @@ def chat_rig(home, monkeypatch):
     def fake_start(ctx, body, key):
         if state["unconfirmed"]:
             state["unconfirmed"] -= 1
+            if state.get("unknown_admitted"):           # the gateway admitted it, but the caller never learned the run
+                rid = f"run_ws_{len(started) + 1}"
+                started.append(rid)
+                idem[key] = rid
             return None, "no answer from the gateway (timeout or connection lost)"
         if key in idem:
             return {"run_id": idem[key], "status": "queued"}, True
@@ -213,6 +217,81 @@ def test_same_stream_retry_of_the_same_request_key_stays_idempotent(chat_rig):
     assert len(_q(_ledger(chat_rig.app), "SELECT ref FROM ws_nodes")) == 1
 
 
+def _key(chat_rig, request_key):
+    from hermcp.tools.chat import idempotency_key
+    return idempotency_key(chat_rig.key_id, "default", request_key)
+
+
+def test_sequential_old_replay_is_never_claimed_and_leaves_no_bound_member(chat_rig):
+    """An old run admitted without this workstream: the replay answer is not a proof, twice over."""
+    chat_rig.idem[_key(chat_rig, "req-old-seq")] = "run_old_seq"
+    for _ in range(2):
+        ok, r = chat_rig.call("chat_send", message="m", request_key="req-old-seq", workstream="ws-alpha-1")
+        assert ok and r["workstream"]["bound"] is False
+        assert r["workstream"]["reason"] == "replayed_run_not_proven"
+    assert _q(_ledger(chat_rig.app), "SELECT ref FROM ws_nodes") == []
+
+
+def test_concurrent_old_replay_does_not_claim_while_first_caller_holds_the_reservation(chat_rig):
+    """The first caller reserved the key but has not recorded its answer yet (run_id NULL). A replay of an
+    old run must not claim it, and must not free the reservation that is not its own."""
+    box = chat.get_inbox(chat_rig.app.settings)
+    box.ws_open("ws-alpha-1", chat_rig.key_id, "alpha")
+    assert box.ws_reserve("ws-alpha-1", chat_rig.key_id, _key(chat_rig, "req-old-race"), "default") is True
+    chat_rig.idem[_key(chat_rig, "req-old-race")] = "run_old_race"
+    ok, r = chat_rig.call("chat_send", message="m", request_key="req-old-race", workstream="ws-alpha-1")
+    assert ok and r["workstream"]["bound"] is False and r["workstream"]["reason"] == "replayed_run_not_proven"
+    assert _q(_ledger(chat_rig.app), "SELECT ref FROM ws_nodes") == []
+    rows = _q(_ledger(chat_rig.app), "SELECT workstream_id, run_id FROM ws_admissions WHERE idem=?",
+              (_key(chat_rig, "req-old-race"),))
+    assert rows == [{"workstream_id": "ws-alpha-1", "run_id": None}]       # still the first caller's reservation
+
+
+def test_unknown_acceptance_then_replay_with_null_record_is_unproven(chat_rig):
+    """The gateway admitted the run but the caller got no answer; the record stays NULL, so a replay proves nothing."""
+    chat_rig.state["unconfirmed"] = 1
+    chat_rig.state["unknown_admitted"] = True
+    ok, first = chat_rig.call("chat_send", message="m", request_key="req-unk-1", workstream="ws-alpha-1")
+    assert ok and first["status"] == "start_unconfirmed"
+    ok, retry = chat_rig.call("chat_send", message="m", request_key="req-unk-1", workstream="ws-alpha-1")
+    assert ok and retry["replayed"] is True
+    assert retry["workstream"]["bound"] is False and retry["workstream"]["reason"] == "replayed_run_not_proven"
+    assert _q(_ledger(chat_rig.app), "SELECT ref FROM ws_nodes") == []
+
+
+def test_legit_fresh_admission_then_exact_replay_binds_the_same_run(chat_rig):
+    ok, fresh = chat_rig.call("chat_send", message="m", request_key="req-fresh-1", workstream="ws-alpha-1")
+    assert ok and fresh["workstream"]["bound"] is True and fresh["workstream"]["new"] is True
+    ok, replay = chat_rig.call("chat_send", message="m", request_key="req-fresh-1", workstream="ws-alpha-1")
+    assert ok and replay["replayed"] is True and replay["run_id"] == fresh["run_id"]
+    assert replay["workstream"]["bound"] is True and replay["workstream"]["new"] is False
+    assert _q(_ledger(chat_rig.app), "SELECT ref FROM ws_nodes") == [{"ref": fresh["run_id"]}]
+
+
+def test_key_reused_after_gateway_ttl_conflicts_and_binds_nothing_new(chat_rig):
+    ok, first = chat_rig.call("chat_send", message="m", request_key="req-ttl-1", workstream="ws-alpha-1")
+    assert ok and first["workstream"]["bound"] is True
+    del chat_rig.idem[_key(chat_rig, "req-ttl-1")]          # gateway forgot the key: the next answer is fresh
+    ok, again = chat_rig.call("chat_send", message="m", request_key="req-ttl-1", workstream="ws-alpha-1")
+    assert ok and again.get("replayed") is not True
+    assert again["run_id"] != first["run_id"]
+    assert again["workstream"]["bound"] is False and again["workstream"]["reason"] == "request_key_reused_run_differs"
+    assert _q(_ledger(chat_rig.app), "SELECT ref FROM ws_nodes") == [{"ref": first["run_id"]}]
+
+
+def test_exact_match_decides_the_replay_not_the_mere_existence_of_a_reservation(tmp_path):
+    box = Inbox(tmp_path / "inbox.db")
+    box.ws_open("ws-alpha-1", "key_a", "alpha")
+    assert box.ws_reserve("ws-alpha-1", "key_a", "idem-x", "default") is True
+    assert box.ws_admit("ws-alpha-1", "key_a", "idem-x", "default", "run_B", True) == "unproven"    # NULL record
+    assert box.ws_admit("ws-alpha-1", "key_a", "idem-x", "default", "run_A", False) == "recorded"   # fresh records A
+    assert box.ws_admit("ws-alpha-1", "key_a", "idem-x", "default", "run_B", True) == "unproven"    # other run
+    assert box.ws_admit("ws-alpha-1", "key_a", "idem-x", "default", "run_A", True) == "proven"      # exact replay
+    assert box.ws_admit("ws-alpha-1", "key_a", "idem-x", "default", "run_B", False) == "conflict"   # TTL-style fresh
+    assert box.ws_admit("ws-alpha-1", "key_a", "idem-x", "researcher", "run_A", True) == "unproven" # other profile
+    assert box.ws_admit("ws-beta-1", "key_a", "idem-x", "default", "run_A", True) == "unproven"     # other stream
+
+
 def test_start_unconfirmed_then_same_stream_retry_binds_the_admitted_run(chat_rig):
     chat_rig.state["unconfirmed"] = 1
     ok, first = chat_rig.call("chat_send", message="m", request_key="req-ws-0002", workstream="ws-alpha-1")
@@ -230,11 +309,11 @@ def test_replayed_key_admitted_without_workstream_is_not_claimed(chat_rig):
     assert ok, r
     assert r["run_id"] == "run_old_9" and r["replayed"] is True
     assert r["workstream"]["bound"] is False
-    assert r["workstream"]["reason"] == "replayed_not_admitted_with_workstream"
+    assert r["workstream"]["reason"] == "replayed_run_not_proven"
     assert _q(_ledger(chat_rig.app), "SELECT ref FROM ws_nodes") == []
     # the refusal leaves no reservation: a later retry is still not an implicit claim
     ok, again = chat_rig.call("chat_send", message="m", request_key="req-ws-old", workstream="ws-alpha-1")
-    assert again["workstream"]["reason"] == "replayed_not_admitted_with_workstream"
+    assert again["workstream"]["reason"] == "replayed_run_not_proven"
     assert _q(_ledger(chat_rig.app), "SELECT ref FROM ws_nodes") == []
 
 

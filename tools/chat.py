@@ -352,16 +352,19 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
     out = {**base, "run_id": run_id, "status": str(run.get("status") or "queued"),
            **({"replayed": True} if replayed else {})}
     if workstream:
-        if replayed and reserved_new:
-            # The gateway answered with a run admitted before this workstream asked for it: no implicit claim.
-            box_ws.ws_release(workstream, idem)
-            out["workstream"] = {"id": workstream, "session_scope": scope, "bound": False, "run_id": run_id,
-                                 "reason": "replayed_not_admitted_with_workstream",
-                                 "note": "this request_key was admitted before without this workstream; the run was "
-                                         "not linked. Use a new request_key for a new message."}
-        else:
-            box_ws.ws_admitted(idem, run_id)
+        # Only the exact recorded admission of this reservation may bind; a replayed answer is never trusted by itself.
+        verdict = box_ws.ws_admit(workstream, ctx.principal.id, idem, ctx.profile, run_id, bool(replayed))
+        if verdict in ("proven", "recorded"):
             out["workstream"] = _bind_run(box_ws, workstream, ctx, run_id, session_id, scope)
+        else:
+            if verdict == "unproven" and reserved_new:
+                box_ws.ws_release(workstream, idem)     # our own empty reservation: nothing was proven, free it
+            reason = ("request_key_reused_run_differs" if verdict == "conflict"
+                      else "replayed_run_not_proven")
+            out["workstream"] = {"id": workstream, "session_scope": scope, "bound": False, "run_id": run_id,
+                                 "reason": reason,
+                                 "note": "the gateway answer is not the admission recorded for this workstream, so the run "
+                                         "was not linked. Nothing was claimed; use a new request_key for a new message."}
     notes: list[str] = []
     try:
         out["watch"] = _register_watch(ctx, run_id, session_id, client_session)

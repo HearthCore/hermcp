@@ -475,11 +475,19 @@ and no existing run, card, session or approval is linked automatically.
 - `session_scope`: `continued` when `session_id` (or `named_chat`) names an existing session, otherwise `new`. Sessions
   are never members and never exclusive; the admitted run carries the membership.
 - `chat_send`: a reservation is written before the gateway is called (`ws_admissions`, keyed by the hermcp request
-  idempotency key). The run is linked only after the gateway admitted it. A same-stream retry links the same run
-  once. A replayed `request_key` whose run was admitted without this workstream is NOT claimed: the answer says
-  `replayed_not_admitted_with_workstream`, nothing is linked, and the reservation is released. A key reserved by
-  another workstream answers `conflict`. `start_unconfirmed` (no `run_id`) keeps the reservation, so the retry with the
-  same stream and `request_key` can link it. `mode=steer` is refused with a workstream.
+  idempotency key, with a `run_id` that stays NULL until an answer is recorded). A binding happens only on an exact
+  match, decided in one transaction (`ws_admit`):
+  - fresh answer (not replayed): its `run_id` is recorded if the record is empty, or accepted if it already equals
+    that run. A different recorded run answers `conflict` (`request_key_reused_run_differs`, the key was reused after
+    the gateway forgot it): nothing new is bound.
+  - replayed answer: bound only when the recorded `run_id` is exactly this run for this owner, profile and workstream.
+    A NULL record (another caller is still in flight, or the earlier acceptance was unknown) or a different run answers
+    `replayed_run_not_proven`: nothing is claimed. A reservation this call created and that stays NULL is released;
+    one held by another caller is left alone.
+  - a key reserved by another workstream, owner or profile answers `conflict` before the gateway is called.
+  A same-stream retry links the same run once. `start_unconfirmed` (no `run_id`) keeps the reservation. A replayed
+  answer whose acceptance was unknown to the caller stays unproven until a new `request_key` is used.
+  `mode=steer` is refused with a workstream.
 - Member identity is `(kind, scope, ref)`: a run's scope is its profile, a card's scope is its canonical board. The same
   run id under two profiles, or the same card id on two boards, are two members.
 - `session_scope`: `continued` when `session_id` (or `named_chat`) names an existing session, otherwise `new`. Sessions
