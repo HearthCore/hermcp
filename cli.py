@@ -306,6 +306,13 @@ def _serve(args) -> int:
         s.port = args.port
     if s.host not in ("127.0.0.1", "localhost", "::1"):
         print(f"WARNING: binding {s.host} — expose only behind TLS/reverse proxy", file=sys.stderr)
+    # Authoritative policy for the opt-in turn emitter (#149): the settings this process really serves with,
+    # published before it serves. A failure does not stop serving; the emitter then fails closed.
+    try:
+        from .emitter_policy import publish as _publish_policy
+        _publish_policy(s)
+    except Exception as exc:  # noqa: BLE001
+        print(f"note: turn-emitter policy not published ({type(exc).__name__})", file=sys.stderr)
     from copy import deepcopy
     from .oidc_flow import RedactOIDCCallback
     log_config = deepcopy(uvicorn.config.LOGGING_CONFIG)

@@ -5,9 +5,11 @@ Source of truth is the existing Inbox/Ledger. The producer appends through
 the observation time and the outbox fan-out are the ledger's, not a second store's.
 
 What a turn is here: the turn Hermes actually finished and showed in a session, whoever started it.
-The hook is ``post_llm_call`` (``agent/turn_finalizer.py``), which fires once per turn after the tool
-loop -- for a typed message, for an API request, and for a turn a native Kanban return woke
-(``turn_origin() == "kanban_wake"``). The run watcher is deliberately not used: it only knows runs
+The hook is ``on_session_end`` (``agent/turn_finalizer.py``, with the early-return/exception fallback in
+``agent/turn_observer_lifecycle.py``). It fires once per turn with ``session_id``, ``turn_id`` and the
+``completed`` / ``failed`` / ``interrupted`` flags -- for a typed message, for an API request, and for a
+turn a native Kanban return woke. ``post_llm_call`` is not used: it skips interrupted turns and carries
+no status. The run watcher is deliberately not used: it only knows runs
 that a ``chat_send`` started, and a follow-up turn started by a Kanban notification is exactly the
 case this slice has to cover.
 
@@ -231,26 +233,51 @@ def _profile_name() -> str | None:
         return None
 
 
-def _turn_status(kwargs: dict) -> str:
-    """Terminal status of a finished turn from the hook payload, without inventing one."""
-    for name in ("turn_status", "status"):
-        value = kwargs.get(name)
-        if isinstance(value, str) and value in TURN_STATUS:
-            return value
-    return "completed"  # post_llm_call only fires for a turn that produced a final response
+def turn_end_identity(kwargs: dict) -> tuple[str, str] | None:
+    """The exact ``(session_id, turn_id)`` of a finished turn, or None when the call names no turn.
 
-
-def handle_post_llm_call(**kwargs) -> None:
-    """``post_llm_call`` observer: append one settled-turn event for the turn that just finished.
-
-    Fail-open and cheap: no settings, no store or no identity means no event, never an exception into
-    the agent loop. Automatic turns (``turn_origin()`` such as ``kanban_wake``) are handled exactly
-    like typed ones -- the hook is the same fire site for both.
+    Lifecycle calls without a turn (the CLI and TUI shutdown paths) and subagent turns settle no
+    session turn that a subscriber should see, so they yield None.
     """
+    session_id, turn_id = kwargs.get("session_id"), kwargs.get("turn_id")
+    if not (isinstance(session_id, str) and session_id and isinstance(turn_id, str) and turn_id):
+        return None
+    if kwargs.get("platform") == "subagent":
+        return None
+    return session_id, turn_id
+
+
+def turn_end_status(kwargs: dict) -> str | None:
+    """Terminal status by precedence interrupted > failed > completed; None when no flag is set.
+
+    A turn that set none of the three flags (an early return that never finished) is not settled.
+    """
+    if kwargs.get("interrupted") is True:
+        return "interrupted"
+    if kwargs.get("failed") is True:
+        return "failed"
+    if kwargs.get("completed") is True:
+        return "completed"
+    return None
+
+
+def emit_turn_end(inbox, profile: str, kwargs: dict, *, settled_at: float | None = None) -> str | None:
+    """Append one settled turn from an ``on_session_end`` call. Metadata only: no summary, no text."""
+    identity = turn_end_identity(kwargs)
+    status = turn_end_status(kwargs) if identity else None
+    if identity is None or status is None:
+        return None
+    session_id, turn_id = identity
+    task_id = kwargs.get("task_id")
+    run_id = task_id if isinstance(task_id, str) and task_id else turn_id
+    return emit_settled_turn(inbox, profile=profile, session_id=session_id, run_id=run_id, turn_id=turn_id,
+                             status=status, settled_at=settled_at, summary="")
+
+
+def handle_turn_end(**kwargs) -> None:
+    """``on_session_end`` observer for the full plugin: append one settled-turn event. Fail-open."""
     try:
-        session_id = kwargs.get("session_id")
-        turn_id = kwargs.get("turn_id")
-        if not isinstance(session_id, str) or not isinstance(turn_id, str):
+        if turn_end_identity(kwargs) is None or turn_end_status(kwargs) is None:
             return
         profile = _profile_name()
         if profile is None:
@@ -258,24 +285,22 @@ def handle_post_llm_call(**kwargs) -> None:
         settings = _hook_settings()
         if settings is None:
             return
-        # A run id is the turn's task when Hermes names one; otherwise the turn id identifies it.
-        task_id = kwargs.get("task_id")
-        run_id = task_id if isinstance(task_id, str) and task_id else turn_id
-        emit_settled_turn(get_inbox(settings), profile=profile, session_id=session_id, run_id=run_id,
-                          turn_id=turn_id, status=_turn_status(kwargs))
-    except Exception:  # noqa: BLE001 - an observer never breaks the turn it observes
-        log.warning("session turn event not appended", exc_info=True)
+        emit_turn_end(get_inbox(settings), profile, kwargs)
+    except Exception as exc:  # noqa: BLE001 - an observer never breaks the turn it observes
+        log.warning("session turn event not appended (%s)", type(exc).__name__)
 
 
 def register_hooks(ctx) -> bool:
-    """Attach the one visible-turn observer. Returns True when the hook is registered."""
+    """Attach the one turn-end observer. Returns True when the hook is registered."""
     try:
-        ctx.register_hook("post_llm_call", handle_post_llm_call)
+        ctx.register_hook("on_session_end", handle_turn_end)
         return True
     except Exception:  # noqa: BLE001
         log.exception("session turn hook not registered")
         return False
 
 
-__all__ = ["SESSION_TURN_SETTLED", "TURN_STATUS", "emit_settled_turn", "handle_post_llm_call",
-           "register_hooks", "registrations", "validate_payload", "validate_session_selector"]
+__all__ = ["SESSION_TURN_SETTLED", "TURN_STATUS", "emit_settled_turn", "emit_turn_end", "handle_turn_end",
+           "register_hooks", "registrations", "turn_end_identity", "turn_end_status", "validate_payload",
+           "validate_session_selector"]
+
