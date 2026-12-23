@@ -38,12 +38,12 @@ states that delegate and branch children share `parent_session_id` but are not c
 ## Slice in this PR (S6a): proven lineage reader
 
 * `adapters/session_lineage.py`: `resolve(db_path, member_session_id) -> Lineage`.
-  * Read-only connection (`mode=ro`); writes nothing.
+  * Read-only connection (`mode=ro`) with one consistent SQLite read snapshot; writes nothing.
   * Forward compression chain from the member, one continuation per segment (two = ambiguous = fail closed).
   * Marked delegate children of every segment, in deterministic order (`started_at, id`).
   * Bounds: `MAX_HOPS` segments, `MAX_CHILDREN` children per session (more = `truncated`), cycle detection.
   * Statuses: `ok`, `missing`, `unreadable`, `ambiguous`, `truncated`. Only `ok` carries ids.
-* `tests/test_session_lineage.py`: 20 tests on synthetic state.db fixtures:
+* `tests/test_session_lineage.py`: focused tests on synthetic state.db fixtures:
   positive delegate, delegate of a rotated segment, compression to tip, root-delegate marker inherited by a
   continuation; negative marker naming another parent, plain child, branch/reset children, `/new` after a
   reset, tool-sourced child, two continuations (ambiguous), self-parent cycle, unknown id, blank id,
