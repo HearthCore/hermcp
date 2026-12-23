@@ -17,11 +17,10 @@ from pathlib import Path
 
 import pytest
 
-from hermcp.adapters import active_work as AW
 from hermcp.adapters import session_meta as SM
 from hermcp.adapters.common import ignored_error
 from hermcp.registry import ToolError
-from test_session_meta import FakeGateway, agents, make_db, snapshot_of
+from test_session_meta import make_db, snapshot_of
 
 SID_SERVED = "local-" + "c1" * 32     # lives in served profile `researcher`
 SID_PARKED = "local-" + "d1" * 32     # lives in a profile the gateway does not serve (parked)

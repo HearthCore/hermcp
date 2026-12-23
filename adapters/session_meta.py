@@ -38,7 +38,7 @@ from typing import Any, Iterable
 
 from .common import profile_home
 from .served import served_info
-from ..settings import hermes_home, ignored_profiles
+from ..settings import ignored_profiles
 
 FIELDS = ("session_id", "profile", "session_title", "started_by")
 
