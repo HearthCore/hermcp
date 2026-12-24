@@ -258,6 +258,9 @@ Use the bundled [setup skill](skills/setup/SKILL.md) as `hermcp:setup` from a He
 
 Copy this prompt into your authorized infrastructure or coding agent:
 
+<details>
+<summary><strong>Copy the agent-guided installation prompt</strong> — setup, scoped key, reverse proxy and verification</summary>
+
 ```text
 Install and configure H.E.R.MCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation.
 
@@ -277,6 +280,8 @@ Provide a concise verified handover and rollback steps.
 
 Do not log or publish secrets.
 ```
+
+</details>
 
 [Setup skill](skills/setup/SKILL.md) · [Extended reference](docs/README-extended.md) · [Development agent instructions](AGENTS.md)
 
