@@ -12,7 +12,7 @@
   <img src="docs/architecture.svg" alt="MCP clients connect through a TLS edge to HermCP and its scoped Hermes control surface" width="900">
 </p>
 
-[Get started](#get-started) · [Connect an AI client](#connect-an-ai-client) · [Live collaboration](#live-collaboration) · [Ledger UI](#ledger-the-control-room) · [Documentation](#documentation) · [Release history](CHANGELOG.md)
+[Get started](#get-started) · [Connect an AI client](#connect-an-ai-client) · [Live collaboration](#live-collaboration) · [Documentation](#documentation) · [Release history](CHANGELOG.md)
 
 ## Why HermCP?
 
@@ -71,25 +71,6 @@ For example, a ChatGPT Dot might delegate a read-only incident investigation to 
 | Status | `ledger` and `gateway` provide compact summaries; detailed read paths are available on demand. |
 
 **Current boundary:** workstream session-lineage foundations are present, but complete delegated-session continuity remains an open enhancement ([#177](https://github.com/HearthCore/hermcp/issues/177)). Dot audio inside Hermes is a separate proposed project ([#180](https://github.com/HearthCore/hermcp/issues/180)); the live call in the ChatGPT app is not a feature supplied by HermCP.
-
-## Ledger: the control room
-
-The optional read-only Ledger page answers a simple question: *what is happening and what needs my attention?* Navigate from open work to exact sessions, runs, cron executions, approvals and gateway status. Its data and the MCP attention tools share the same underlying authority.
-
-![Existing Ledger overview showing gateway, sessions and open work](docs/img/ledger-start.png)
-
-<details>
-<summary>Explore the Ledger session view and detail pop-up</summary>
-
-![Existing Ledger session detail view](docs/img/ledger-session.png)
-
-![Existing Ledger detail pop-up](docs/img/ledger-popup.png)
-
-These existing screenshots illustrate the Ledger layout; see the [release review checklist](docs/release-0.2.0.md) for updated, sanitized captures planned before a final release.
-
-</details>
-
-Enable and configure the page separately; its view must be exposed only to the intended audience. [Ledger configuration and screenshots](docs/ledger.md).
 
 ## Get started
 
@@ -328,7 +309,7 @@ Start with the guide that fits what you need.
 | Connect a client safely | [OAuth / OIDC](docs/oauth.md) · [Keys and scopes](docs/keys-and-scopes.md) |
 | Work with agents, sessions and Kanban | [Inbox and runs](docs/inbox-and-runs.md) · [Client sessions](docs/client-sessions.md) · [Approvals](docs/approvals.md) |
 | Subscribe to native events | [MCP Events contract](docs/mcp-events-slices.md) · [Inbox and runs](docs/inbox-and-runs.md) |
-| Understand the Ledger | [Ledger guide](docs/ledger.md) |
+| Understand the Ledger | [Tool surface and Ledger digest](docs/tool-surface.md) · [Optional experimental web UI](#ledger-web-ui-optional-experimental) |
 | Discover exact tools | [Tool surface](docs/tool-surface.md) · [Schemas](docs/tools.html) |
 | Find every technical detail | [Extended README and documentation index](docs/README-extended.md) |
 | Develop and contribute | [Development](docs/development.md) · [Design contract](docs/DESIGN.md) · [Contributing](CONTRIBUTING.md) |
@@ -343,6 +324,29 @@ Start with the guide that fits what you need.
 - [ ] Dot Voice Panel feasibility first ([#180](https://github.com/HearthCore/hermcp/issues/180))
 
 See [CHANGELOG.md](CHANGELOG.md) for dated development milestones and the [release review checklist](docs/release-0.2.0.md) for pending acceptance.
+
+## Experimental UI & extras
+
+### Ledger web UI (optional, experimental)
+
+The underlying Ledger and its MCP tools are part of HermCP's core collaboration surface. The **separate browser-based Ledger UI** is an older optional preview, not a production-ready frontend or a prerequisite for using HermCP.
+
+<details>
+<summary><strong>Explore the existing Ledger UI preview</strong></summary>
+
+The read-only page provides a visual overview of work, sessions, runs, cron executions, approvals and gateway status.
+
+![Existing Ledger overview showing gateway, sessions and open work](docs/img/ledger-start.png)
+
+![Existing Ledger session detail view](docs/img/ledger-session.png)
+
+![Existing Ledger detail pop-up](docs/img/ledger-popup.png)
+
+These screenshots show the existing UI, not a redesigned or production-ready interface. If you enable it, protect access and expose it only to the intended audience. [Ledger UI configuration and limitations](docs/ledger.md).
+
+</details>
+
+A future Hermes Desktop/Webapp integration could offer a protected Ledger tab, or present the same scoped data in the host application's native design. This is a direction for future exploration, not a shipped feature or a dependency of the current MCP release. See the [Desktop/Dot integration roadmap (#180)](https://github.com/HearthCore/hermcp/issues/180).
 
 ## Contributing and license
 
