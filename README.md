@@ -258,7 +258,25 @@ Use the bundled [setup skill](skills/setup/SKILL.md) as `hermcp:setup` from a He
 
 Copy this prompt into your authorized infrastructure or coding agent:
 
-> Install and configure H.E.R.MCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation. Load hermcp:setup if installed, or read skills/setup/SKILL.md directly from the source checkout. Follow its linked operational documentation. Discover the actual Hermes home, virtualenv, service manager, gateway and reverse proxy; do not assume paths or replace working services. Guide me through the installation and help me choose a least-privilege first key for my intended agents and toolsets (start read-only if unsure), show commands that print credentials for me to run privately, and verify health and a real scoped MCP connection. If remote access is requested, prefer a path-routed /mcp endpoint on the existing Hermes HTTPS hostname, with required OAuth routes, trusted proxy configuration and no exposure of unrelated services. Ask before changing live proxy rules, permissions, restarting the gateway or enabling optional OAuth/OIDC features. Provide a concise verified handover and rollback steps. Do not log or publish secrets.
+```text
+Install and configure H.E.R.MCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation.
+
+Load hermcp:setup if installed, or read skills/setup/SKILL.md directly from the source checkout.
+
+Follow its linked operational documentation.
+
+Discover the actual Hermes home, virtualenv, service manager, gateway and reverse proxy; do not assume paths or replace working services.
+
+Guide me through the installation and help me choose a least-privilege first key for my intended agents and toolsets (start read-only if unsure), show commands that print credentials for me to run privately, and verify health and a real scoped MCP connection.
+
+If remote access is requested, prefer a path-routed /mcp endpoint on the existing Hermes HTTPS hostname, with required OAuth routes, trusted proxy configuration and no exposure of unrelated services.
+
+Ask before changing live proxy rules, permissions, restarting the gateway or enabling optional OAuth/OIDC features.
+
+Provide a concise verified handover and rollback steps.
+
+Do not log or publish secrets.
+```
 
 [Setup skill](skills/setup/SKILL.md) · [Extended reference](docs/README-extended.md) · [Development agent instructions](AGENTS.md)
 
