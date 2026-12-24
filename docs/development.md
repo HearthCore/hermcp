@@ -46,10 +46,10 @@ applied these rules to every test, and new tests follow them:
   temp `keys.json`, a fake api_server on an ephemeral port) instead of replacing the stdlib call the
   code happens to use today. A test that breaks when `select.poll` becomes `selectors` without any
   change in behaviour is a maintenance cost, not a guard.
-- **No host state.** `tests/conftest.py` blanks every `HERMCP_*` and the host variables hermcp
+- **No host state.** `tests/conftest.py` blanks every `HERMCP_*` and the host variables H.E.R.MCP
   reads (`HERMES_API_URL`, `HERMES_PROFILE`, `HERMES_PLATFORM*`, `HERMES_SESSION*`,
   `INVOCATION_ID`), points the plugin `.env` at a file that does not exist, gives every test an
-  empty `HERMES_HOME`, an api_server URL that refuses at once and an hermcp port nothing serves.
+  empty `HERMES_HOME`, an api_server URL that refuses at once and an H.E.R.MCP port nothing serves.
   `tests/test_settings_isolation.py` scans the product code so a new variable cannot slip past.
   A test that needs a value sets it itself; a test that needs a server starts a fake one.
 - **Only committed files.** A test that checks the repository's own files lists them with
@@ -73,7 +73,8 @@ applied these rules to every test, and new tests follow them:
 Layout:
 
 ```
-plugin.yaml      # Hermes plugin manifest (registers the CLI only, never a server)
+plugin.yaml      # Hermes plugin manifest (CLI, setup skill and gateway observers; not the server)
+skills/setup/    # Native installation skill, also readable from any source checkout
 cli.py           # serve / keys / oauth / docs / status / stop / install-service / doctor / selftest / profile-keys
 oauth.py         # OAuth 2.1 provider on the MCP SDK auth module, paste-key consent page
 bridge.py        # in-gateway approvals bridge (AF_UNIX, 0600) + client

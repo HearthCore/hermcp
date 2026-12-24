@@ -16,6 +16,7 @@ PLUGIN_DIR = Path(__file__).resolve().parents[1]
 
 CHILD = r"""
 import importlib.util, json, os, sys
+from pathlib import Path
 plugin_dir, module_name = sys.argv[1], sys.argv[2]
 assert importlib.util.find_spec("hermcp") is None
 from hermes_cli.plugins import PluginManager
@@ -26,6 +27,16 @@ manifest = PluginManifest(name="hermcp", key="hermcp", source="user", path=plugi
 manager = PluginManager()
 module = manager._load_directory_module(manifest, module_name=module_name or None)
 module.register(PluginContext(manifest, manager))
+
+# Verify the installed plugin makes the same bundled guide discoverable through
+# Hermes' real skill registry, even under the namespaced loader.
+skill = manager.find_plugin_skill("hermcp:setup")
+assert skill is not None, "setup skill was not registered"
+assert skill.resolve() == Path(plugin_dir).resolve() / "skills" / "setup" / "SKILL.md"
+assert "name: setup" in skill.read_text(encoding="utf-8")
+assert "setup" in manager.list_plugin_skills("hermcp")
+assert any(entry["name"] == "hermcp:setup" and entry["description"]
+           for entry in manager.list_plugin_skill_metadata())
 
 manager.invoke_hook("on_session_end", session_id="run_session1", task_id="run_task1", turn_id="turn1",
                     completed=True, platform="api_server")

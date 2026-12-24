@@ -1,16 +1,16 @@
 # Dashboard control: test plan for an MCP client (dry-run first)
 
-Audience: Claude (or any MCP client) connected to hermcp with an **admin** key. Every step 0 to 9 only reads or plans:
+Audience: Claude (or any MCP client) connected to H.E.R.MCP with an **admin** key. Every step 0 to 9 only reads or plans:
 nothing in them restarts anything. Step 10 is a real restart and is **OPTIONAL and needs the operator's explicit approval**.
 
 Rules for the whole run:
 
 - Stop at the first abort criterion and report it with the tool answer (no retries that change state).
-- Do not call `gateway_restart`. Do not restart hermcp. Do not touch any config.
+- Do not call `gateway_restart`. Do not restart H.E.R.MCP. Do not touch any config.
 - Record the baseline in step 0; every later "unchanged" check compares against that, not against a number in this
   document (PIDs change over time).
 - The tools are `dashboard_status` (read) and `dashboard_restart` (admin). Call them directly or through
-  `hermes_call` with `name` and `args`. If `dashboard_status` is unknown (`unknown_tool`), the running hermcp does not have
+  `hermes_call` with `name` and `args`. If `dashboard_status` is unknown (`unknown_tool`), the running H.E.R.MCP does not have
   this branch yet: abort and report "branch not deployed".
 
 Expected values below are what the reference host reports (unit `hermes-dashboard.service`, system scope, port 9119).
@@ -58,7 +58,7 @@ environment variable / token shows up in the answer.
 Call `dashboard_restart` with `{"dry_run": true, "confirm": true}`.
 
 Expected: `applied: false`, `dry_run: true`, `mode: "systemd"`, `plan.commands == ["systemctl restart hermes-dashboard.service"]`,
-`plan.side_effects` lists that only this unit is restarted and the gateway and hermcp are not touched, `plan.after`
+`plan.side_effects` lists that only this unit is restarted and the gateway and H.E.R.MCP are not touched, `plan.after`
 (verification) and `plan.fallback` (`reset-failed` then `start`) present.
 Abort if: `applied` is true.
 
@@ -97,8 +97,8 @@ Expected: `ok: false`, `error.code == "invalid_arguments"`.
 
 ## Step 8: override cases as dry_run (no change to production config)
 
-The override keys live in hermcp's own environment/`.env`/JSON, so testing them on the production hermcp would mean a config
-change and a hermcp restart. Use the **second instance** from the section "Isolated second instance" below instead, or the
+The override keys live in H.E.R.MCP's own environment/`.env`/JSON, so testing them on the production H.E.R.MCP would mean a config
+change and a H.E.R.MCP restart. Use the **second instance** from the section "Isolated second instance" below instead, or the
 automated pytest cases (`tests/test_dashboard.py`, section "config override"). Expected results per override:
 
 | override env of the test instance | `dashboard_status` | `dashboard_restart` `{"dry_run": true, "confirm": true}` |
@@ -128,14 +128,14 @@ automatic dry-run pass.
 3. Call `dashboard_status`: `pid` equals `new_pid`, `unit.state: active`.
 4. Call `gateway` with `{"debug": true}`: `pid` equals the step 0 value (the gateway must not have been touched).
 5. If the answer is `error.code == "restart_failed"`: do not repeat. Report `error.verify`, `error.steps`,
-   `error.manual`. hermcp already tried `reset-failed` + `start` once.
+   `error.manual`. H.E.R.MCP already tried `reset-failed` + `start` once.
 
 Abort if: `gateway.pid` changed, or the dashboard is down after the call.
 
 ## Isolated second instance (no production risk, nothing restarted)
 
 Runs the branch on another port with a throw-away `HERMES_HOME` (own key store, own audit log, own inbox). It never touches
-the production hermcp, its keys or its data; it only reads the dashboard's state. The helper script
+the production H.E.R.MCP, its keys or its data; it only reads the dashboard's state. The helper script
 `scripts/dashboard_testplan_check.py` performs steps 1 to 5 against any URL.
 
 ```bash

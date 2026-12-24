@@ -65,7 +65,7 @@ leftovers are neither listed nor counted as `adapters_stale`. The views carry on
 (`stale_platforms_hidden`), and `debug=true` lists the raw entries again under `stale_platforms` (`stale`,
 `stale_reason`, `updated_at`) and per profile under `adapters_stale`. Platforms disabled in config
 (`gateway.platforms.<n>.enabled: false` or `<n>`, `<n>-platform`, `platforms/<n>` in `plugins.disabled`) are
-flagged `config_disabled`, never as a problem. The file is read-only for hermcp.
+flagged `config_disabled`, never as a problem. The file is read-only for H.E.R.MCP.
 
 `profiles_list` separates profiles by what the running gateway actually serves (`served_profiles` in
 `gateway_state.json`, read-only, trusted only while the gateway pid is alive). Each profile has
@@ -79,7 +79,7 @@ and the list of reachable profiles, instead of the api_server's raw 404. `sessio
 and `profile_active`.
 
 **Hiding profiles host-wide.** `HERMCP_PROFILES_IGNORE=name1,name2` (env or the plugin's `.env`) takes
-profiles out of hermcp for every key, for example worker profiles that only run a platform plugin and are
+profiles out of H.E.R.MCP for every key, for example worker profiles that only run a platform plugin and are
 driven by the main agent. They disappear from `doctor`, `profile-keys status|setup`, `profiles_list`,
 `ledger` and the status tools, and every profile-targeted tool (`chat_send`, `config_get`,
 `sessions_list`, `profiles_show`, ...) rejects them with code `profile_ignored` (not `profile_not_active`).
@@ -128,7 +128,7 @@ alone; the terms line defines client session and ledger.
 
 ### Output redaction
 
-Every tool result is redacted by hermcp before it leaves the service (`hermcp/redact.py`, applied in
+Every tool result is redacted by H.E.R.MCP before it leaves the service (`hermcp/redact.py`, applied in
 `Registry.invoke`; it only changes the output, never stored data). One central function (`redact`, `redact_text`)
 serves every tool, error, audit record and log line. Two styles, same detection:
 
@@ -174,7 +174,7 @@ Every tool that lists single work items names the same four fields, in addition 
 | `session_id` | the Hermes conversation (`state.db` `sessions.id`) — an id, never a chat identity |
 | `profile` | the profile the session belongs to |
 | `session_title` | the session's title |
-| `started_by` | the client or external agent that started it (a hermcp key such as `claude-ai-cloud`, otherwise the door: `telegram`, `cli`, `api_server`, `cron`, ...) |
+| `started_by` | the client or external agent that started it (a H.E.R.MCP key such as `claude-ai-cloud`, otherwise the door: `telegram`, `cli`, `api_server`, `cron`, ...) |
 
 They are standard, no opt-in parameter; a value nobody knows is `null`, never missing, so the shape of a
 row does not change with the data. `gateway` and the other count/overview answers stay as short as
@@ -196,7 +196,7 @@ profile scope, not by who started the work.
 #### Managed units
 
 A managed unit (`kind=managed`: a kanban or admission worker) is started by Hermes itself, so the gateway
-names no chat key for it — only the **id of the session it runs** (`local-<hex>`) and its pid. hermcp turns
+names no chat key for it — only the **id of the session it runs** (`local-<hex>`) and its pid. H.E.R.MCP turns
 that id into the same four fields:
 
 | field | for a managed unit |
@@ -220,7 +220,7 @@ Two more fields say how much of that is proven:
 
 Which homes are searched for that id is decided before any `state.db` is opened (#150): only the profiles the running gateway serves (`served_profiles`, trusted only while that gateway process is alive), minus the host ignore list (`HERMCP_PROFILES_IGNORE`), and, for a profile-restricted key, only its own profiles. Parked or inactive profile directories and unannounced ones are never searched, and an ignored profile is never opened. If the served state is unknown (no `gateway_state.json`, stale pid) nothing is searched on disk: the managed units stay unresolved and `agents_live` adds `managed_resolution: {status: "degraded", reason}`. Ignored profiles are unknown to ordinary answers: a row whose session key names an ignored profile is dropped before any read, and neither its name nor a count of it appears (a key's own scope has its ignored names removed). Named tools (`sessions_*`, session detail, chat tools with `profile=…`) are exact-profile reads and remain the explicit way to reach a non-served profile's history; they are not part of the automatic fan-out.
 
-What the gateway does **not** give, and hermcp therefore cannot show: a language model or tool for a
+What the gateway does **not** give, and H.E.R.MCP therefore cannot show: a language model or tool for a
 managed unit, an elapsed time per unit, and any per-unit detail for `kind=api` / `kind=deferred` (they are
 bare counters in the gateway's `active-work` answer). Those stay `null`.
 
@@ -296,7 +296,7 @@ path per run and remove the heuristic. This plugin deliberately does not patch H
   [Model per run](inbox-and-runs.md#model-per-run-model-provider-model_options) (a request, not a guarantee: read
   `runtime` in `chat_run_status`; refused with `mode=steer`).
   `client_session` (optional) is a handle your session picks for itself (Claude Code and Cowork can use their own
-  session id; chat or voice any stable label). hermcp stores it with the run and in the audit log, next to a `client`
+  session id; chat or voice any stable label). H.E.R.MCP stores it with the run and in the audit log, next to a `client`
   label derived from the request headers (`x-anthropic-client`, else the User-Agent), and `runs_active` shows both.
   Attribution only, never access control, and unrelated to the Hermes `session_id`.
   `named_chat` (optional) sends into the profile's native named chat with that exact label instead of starting a new
@@ -312,7 +312,7 @@ path per run and remove the heuristic. This plugin deliberately does not patch H
   Telegram / e-mail / webhook / API, cron jobs, delegations, managed kanban/admission workers) with `kind`, `profile`,
   `source`, `session_id`, `session_title`, `started_by`, `elapsed_s`, `idle_s`,
   `model`, `current_tool`, `restart_safe` for cron, plus totals (`by_kind`, `by_profile`, `unlisted`). `ledger`
-  gives `agents_running`, the number of live units the key may see. hermcp asks the gateway's local control socket (`gateway.sock`, verb
+  gives `agents_running`, the number of live units the key may see. H.E.R.MCP asks the gateway's local control socket (`gateway.sock`, verb
   `active-work`, read-only, 2 s timeout); without it the answer is `available: false` and the plain count stays in
   `gateway` (from the state file's `active_agents`). Session keys (chat identities) are never returned, only the platform and a short `session_ref`.
   Profile-restricted keys see only rows of their own profiles.
@@ -323,7 +323,7 @@ path per run and remove the heuristic. This plugin deliberately does not patch H
   `hermcp_restart` shows the agent counts in its plan too (they are not touched by it).
 - `dashboard_status` — read. How the Hermes web dashboard runs: detection stages (which hit, which did not and why),
   mode, unit or PID, port, start command without secrets, HTTP status codes of `/` and `/api/status`, memory and CPU.
-- `dashboard_restart` — admin, needs `confirm=true`. Restarts the dashboard only (never the gateway or hermcp); without
+- `dashboard_restart` — admin, needs `confirm=true`. Restarts the dashboard only (never the gateway or H.E.R.MCP); without
   `confirm` or with `dry_run` it returns the plan (`applied: false`). See [Dashboard control](dashboard-control.md).
 - `provider_auth_start` / `_continue` / `_status` / `_cancel` — **remote OAuth for
   providers**. Starts `hermes auth add <provider> --type oauth --no-browser` on a PTY,

@@ -1,4 +1,4 @@
-# HermCP MCP Events: shared slice contract
+# H.E.R.MCP MCP Events: shared slice contract
 
 Status: integration contract for issues #130, #131 and #132. This document defines additive event slices on top of the #125 MCP Events implementation; it does not advertise or enable the new events by itself.
 
@@ -54,7 +54,7 @@ The kernel offers **no complete observer** for card status transitions and comme
 
 The integration owner therefore owns `kanban_events_hook.py`, a **bounded, cursor-based ingestion adapter** over `task_events`, handing each new row to the slice's producer (`adapters.kanban_events.hermes_kanban_hook`). It introduces no second loop, thread, database or store:
 
-- it is invoked from the **existing** Run Watcher tick (`RunWatcher.tick`), the one observation loop hermcp already runs, and does nothing when that loop is not running;
+- it is invoked from the **existing** Run Watcher tick (`RunWatcher.tick`), the one observation loop H.E.R.MCP already runs, and does nothing when that loop is not running;
 - its cursor is one `kanban_ingest` row per board in the **existing** ledger database, so a restart resumes where it stopped;
 - every board read is read-only, bounded (`BATCH` rows per board per tick) and never touches the kernel or its write lock, so a ledger problem can never fail a card write.
 

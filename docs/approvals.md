@@ -1,4 +1,4 @@
-# Approvals out-of-process for hermcp
+# Approvals out-of-process for H.E.R.MCP
 
 Research artifact for the `hermcp` MCP server. Question under test: can a **separate process**
 list pending approval requests of running Hermes sessions and answer them, without patching
@@ -180,7 +180,7 @@ profile- and key-scoped, not global.
 
 ### (a) Via the api_server run/approval HTTP contract — **YES, but only for runs it owns**
 
-Full list/answer lifecycle works for a run that the hermcp process (or its client) **started
+Full list/answer lifecycle works for a run that the H.E.R.MCP process (or its client) **started
 itself** via `POST /v1/runs`: poll status → `waiting_for_approval` + `approval` payload, or SSE
 `approval.request`, then `POST /v1/runs/{id}/approval` with `choice` (+ `request_id`).
 
@@ -201,12 +201,12 @@ not by polling a file/table.
 
 ### (c) Not possible out-of-process for arbitrary gateway sessions — closest workarounds
 
-1. **hermcp as run owner (recommended, no patch).** hermcp submits work through `POST /v1/runs`
+1. **H.E.R.MCP as run owner (recommended, no patch).** H.E.R.MCP submits work through `POST /v1/runs`
    and answers via `POST /v1/runs/{id}/approval`. Clean, supported, profile-scoped via
    `/p/<profile>/` + that profile's `API_SERVER_KEY`.
 2. **Answer in the chat itself.** The Telegram adapter already exposes `/approve` / `/deny`
    (slash commands) that call the same `resolve_gateway_approval`. Alice steering "his own
-   profile's agent" from a phone can approve/deny directly in the chat — no hermcp, no patch.
+   profile's agent" from a phone can approve/deny directly in the chat — no H.E.R.MCP, no patch.
 3. **In-process bridge (an extension, not core).** To let a separate process answer an
    *existing* non-run session, the gateway would need an in-process surface that wraps
    `list_gateway_approvals` / `resolve_gateway_approval` (or `PendingControls.snapshot`/`respond`)
@@ -232,17 +232,17 @@ Backend = **(a)** (run owner) everywhere; anything touching a non-run chat sessi
 | `approvals_list` | `run_id` | (a) `GET /v1/runs/{run_id}` | surfaces `waiting_for_approval` + `approval` payload |
 | `approvals_events` | `run_id` | (a) `GET /v1/runs/{run_id}/events` (SSE) | filter `approval.request` |
 | `approvals_answer` | `run_id`, `choice`, `request_id?` | (a) `POST /v1/runs/{run_id}/approval` | `choice ∈ {once, session, always, deny}` |
-| `approvals_pending` | `profile?` | (a) iterate hermcp's own tracked `run_id`s and poll status | cross-session list is impossible out-of-process |
+| `approvals_pending` | `profile?` | (a) iterate H.E.R.MCP's own tracked `run_id`s and poll status | cross-session list is impossible out-of-process |
 
 ### Safety rules (remote approval == remote shell execution)
 
 1. **Default `once`, never escalate silently.** A remote "approve" must map to `once` by
    default. `session`/`always` require explicit, separate opt-in — they widen the trust window.
-2. **Per-key scope flag.** Each hermcp API key carries a capability scope; the `approvals`
+2. **Per-key scope flag.** Each H.E.R.MCP API key carries a capability scope; the `approvals`
    toolset exists only for keys granted an `approvals` scope. No wildcard scope.
 3. **Profile pinning.** A key is bound to exactly one profile (via `/p/<profile>/` + that
    profile's own `API_SERVER_KEY`). The api_server already enforces run ownership by
-   idempotency scope — hermcp must not weaken it with a shared key across profiles.
+   idempotency scope — H.E.R.MCP must not weaken it with a shared key across profiles.
 4. **Audit log.** Persist every approve/deny: `run_id`, `request_id`, `choice`, `profile`,
    actor (key identity), timestamp. Mirror the api_server's own `approval.responded` event /
    `_mark_run_event` trail.
@@ -258,7 +258,7 @@ executes a command inside that profile's agent context.
 ## 5. Open questions / risks
 
 - **unattended_mode default-deny:** api_server runs are "unattended", so their flagged commands
-  default to **deny** (`approvals.unattended_mode`). For hermcp runs to actually raise
+  default to **deny** (`approvals.unattended_mode`). For H.E.R.MCP runs to actually raise
   answerable approval prompts, the target profile needs `approvals.unattended_mode: approve` (or
   an equivalent gate config). This is a config decision, not a code change — but without it
   `approvals_list` will rarely see a prompt.
@@ -266,7 +266,7 @@ executes a command inside that profile's agent context.
   same gateway process but hold separate approval queues keyed by different session keys. An
   approval raised in Telegram is in `_gateway_queues[<chat_key>]`, unreachable by `run_id`.
 - **Clarify vs command approvals:** clarify prompts share the `approve` permission and the
-  `PendingControls`/`session_admissions` machinery. Decide explicitly whether hermcp should
+  `PendingControls`/`session_admissions` machinery. Decide explicitly whether H.E.R.MCP should
   expose `clarify` answering too.
 - **Room grants** are the cross-principal answer path but only for hosted rooms / API runs.
 
@@ -275,7 +275,7 @@ executes a command inside that profile's agent context.
 ## 6. Multiplex vs separate gateways (the shipped bridge)
 
 The bridge (`bridge.py`) supports both gateway layouts; nothing about them is configurable in
-hermcp, they are detected per call (`bridge.resolve()`).
+H.E.R.MCP, they are detected per call (`bridge.resolve()`).
 
 | | separate gateway | multiplex gateway |
 |---|---|---|
@@ -371,12 +371,12 @@ protection for good, every grant lands in the audit log with the key name, the r
 
 - **Run-scoped** (works out of the box): `chat_send` starts a run via the Hermes api_server
   (`POST /v1/runs`); when it reports `waiting_for_approval`, answer with `chat_run_approval`.
-  `request_id` is mandatory and hermcp first reads the run: only the request the RUN reports as
+  `request_id` is mandatory and H.E.R.MCP first reads the run: only the request the RUN reports as
   pending is accepted (anything else, e.g. an id copied from an inbox text, is refused with
   `approval_not_pending`; a 409 from the gateway maps to the same code).
-  Only runs hermcp itself started can be answered this way.
+  Only runs H.E.R.MCP itself started can be answered this way.
 - **Cross-session** (Telegram chats, other API runs): Hermes keeps pending approvals only in
-  the gateway process memory, so a separate process cannot see them. hermcp therefore also ships
+  the gateway process memory, so a separate process cannot see them. H.E.R.MCP therefore also ships
   an **agent half**: `register(ctx)` runs inside the gateway and publishes the pending queue on a
   `0600` AF_UNIX socket (`$HERMES_HOME/plugin-data/hermcp/approvals.sock`, peer uid checked).
   In separate-gateway mode there is one socket per profile home, so profile pinning is structural;
@@ -388,7 +388,7 @@ protection for good, every grant lands in the audit log with the key name, the r
   allows). Every list/answer is audited both by the tool layer and by the bridge.
 
   Enabling it: `hermes plugins enable hermcp` (adds `hermcp` to `plugins.enabled`) and **restart
-  the gateway** — the owner performs that restart; hermcp never restarts it for you. The bridge
+  the gateway** — the owner performs that restart; H.E.R.MCP never restarts it for you. The bridge
   starts on its own once the gateway reports `running` in `gateway_state.json` (a short watcher in the gateway
   process, at most 10 minutes), and also with the first inbound message. It never opens a socket in a CLI or TUI
   process. `approvals_bridge_status` tells you if it is up.

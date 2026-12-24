@@ -1,220 +1,405 @@
-# hermcp — H.E.R.MCP
+# H.E.R.MCP — keep your Hermes agent within reach
 
 [![CI](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml/badge.svg)](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](#requirements)
+[![Version](https://img.shields.io/badge/version-0.2.0-green.svg)](CHANGELOG.md)
 
-> **Unofficial community project.** hermcp is not affiliated with, endorsed by, or maintained by
-> Nous Research. "Hermes Agent" is a product of Nous Research; this plugin only talks to an
-> installed Hermes via its public CLI, Python modules and API server.
+**H.E.R.MCP (Hermes Environment Remote MCP)** connects your personal or specialist Hermes agents to MCP clients, without giving those clients direct shell access to the host. Ask from ChatGPT, your Dot, Claude, Codex or another compatible client; Hermes does the authorized work on your own infrastructure.
 
-**Hermes Environment Remote MCP.** A Hermes Agent plugin that exposes the whole Hermes
-control surface (models, config, sessions, cron, kanban, plugins, skills, profiles,
-providers, approvals, secrets) as a **remote MCP server** with per-key scopes.
-
-Point Claude.ai, Claude Desktop, Codex, Cursor or any MCP client at one URL and drive a
-Hermes install from there — including from a phone, including OAuth logins for providers.
+> **H.E.R.MCP 0.2.0.** The current interfaces and limitations are documented below. This is an independent community project, not affiliated with or endorsed by Nous Research or OpenAI.
 
 <p align="center">
-  <img src="docs/architecture.svg" alt="MCP clients reach Hermes through a TLS edge and hermcp, which scopes, redacts and audits every call" width="900">
+  <img src="docs/architecture.svg" alt="H.E.R.MCP architecture: client, optional TLS proxy, and self-hosted Hermes trust boundaries, scoped authorization, execution and native event return paths" width="900">
 </p>
 
+*Architecture: clients cross an optional HTTPS edge into the separately scoped H.E.R.MCP service. Bearer keys or OAuth (with optional Hermes OIDC sign-in) bind access to explicit permissions. Hermes remains the execution runtime; supported native events return through H.E.R.MCP to subscribed clients. The reverse proxy is not an authorization substitute.*
 
+[Get started](#get-started) · [Connect an AI client](#connect-an-ai-client) · [Live collaboration](#live-collaboration) · [Documentation](#documentation) · [Release history](CHANGELOG.md)
 
-> **Status: 0.1.0.** All four build phases are implemented and covered by tests.
->
+## Why H.E.R.MCP?
+
+**Keep your self-hosted agents. Choose how you work with them.** H.E.R.MCP is the controlled collaboration layer between your existing Hermes installation and the human or AI clients you already use. It connects a personal assistant, coding agent or another Hermes instance to real ongoing work without moving the execution environment or handing the client unrestricted host access.
+
+| What you want to do | How H.E.R.MCP helps |
+|---|---|
+| Coordinate ongoing work | Delegate through Bot Chats, runs and Kanban; follow the exact sessions and workstreams. |
+| Stay informed without constant polling | Start with the compact `ledger` digest; receive supported native events or query status on demand. |
+| Collaborate from the client you prefer | Connect any compatible MCP client, including OpenAI Dots, Claude or Codex; voice is supplied by the client. |
+| Keep control of access | Use scoped keys or OAuth, optional Hermes OIDC sign-in, explicit approval permissions and auditable results. |
+| Avoid a huge initial tool catalog | Discover and describe the relevant tools only when needed. |
+
+H.E.R.MCP is independently hosted alongside Hermes. Its authorization boundary stays in the service, even behind an HTTPS reverse proxy. See [deployment](docs/deployment.md), [key permissions](docs/keys-and-scopes.md) and [native events](docs/mcp-events-slices.md) for the details.
+
+The canonical product name is **H.E.R.MCP**; technical identifiers such as the repository, plugin, service and CLI remain lowercase `hermcp`.
+
+## Live collaboration
+
+H.E.R.MCP is a provider-independent collaboration layer between humans, conversational assistants and self-hosted Hermes agents. You can interact through a ChatGPT Dot, a Claude-based voice or chat assistant, another MCP-compatible agent, or even a separate Hermes installation connected as an MCP client.
+
+```mermaid
+flowchart LR
+    H["Human"]
+    H <--> D["OpenAI Dots"]
+    H <--> C["Claude.ai Voice"]
+    H <--> A["Other MCP agents<br/>Hermes · Codex · others"]
+    D <--> M["H.E.R.MCP<br/>Scoped requests & results"]
+    C <--> M
+    A <--> M
+    M <--> L["Ledger & Status"]
+    M <--> W["Workstreams"]
+    W --> B["Bot Chats"]
+    W --> R["Runs & Sessions"]
+    W --> J["Cron Jobs"]
+    W --> K["Kanban"]
+    B --> P["Approvals"]
+    R --> P
+    B -.-> E["Native Events<br/>Return Route via H.E.R.MCP"]
+    R -.-> E
+    J -.-> E
+    K -.-> E
+    P -.-> E
+    E -.-> D
+```
+
+The workstream grouping illustrates the collaboration model, not a claim that every work type is already a native workstream member. Dotted lines indicate the event return path where the event type and receiving client are supported. Cron-event live acceptance and further workstream lineage remain in progress. Approvals arise during execution and require an independently authorized decision.
+
+A human can collaborate with an assistant in a live conversation while the assistant coordinates work through H.E.R.MCP. The assistant can also continue coordinating independently within its authorization, or an external agent can initiate an authorized request without an active human conversation. Hermes remains the execution environment; voice and conversational interfaces are supplied by the participating clients.
+
+For example, a ChatGPT Dot might delegate a read-only incident investigation to a Hermes specialist, continue the conversation with its human, and receive a supported event when the work settles. A different MCP agent can use the same scoped dispatch, status and result interfaces. Events can resume work only when the receiving client supports the relevant extension; standard MCP reads and polling remain available. An event does not grant permission to execute a new action.
+
+| Capability | What it means in practice |
+|---|---|
+| Native run and session-turn events | Exact identities, bounded durable delivery, renewal and unsubscribe. See [events](docs/mcp-events-slices.md). |
+| Approvals | A waiting request and its decision history are tracked; only an authorized key can read or decide as scoped. See [approvals](docs/approvals.md). |
+| Kanban | Read, create, specify or decompose tasks; receive exact card updates; inspect bounded attachment metadata and text. |
+| Bot chats (named chats) | Reuse the native chat by name; the actual current session is resolved on each dispatch. |
+| Workstreams | Group explicitly linked runs and cards, subscribe to direct-member updates, and inherit verified native Kanban lineage. |
+| Status | `ledger` and `gateway` provide compact summaries; detailed read paths are available on demand. |
+
+**Current boundary:** workstream session-lineage foundations are present, but complete delegated-session continuity remains an open enhancement ([#177](https://github.com/HearthCore/hermcp/issues/177)). Dot audio inside Hermes is a separate proposed project ([#180](https://github.com/HearthCore/hermcp/issues/180)); the live call in the ChatGPT app is not a feature supplied by H.E.R.MCP.
+
+## Get started
+
+Start with **[local CLI setup](#1-local-cli-setup)** and **[choose your key permissions](#2-choose-your-key-permissions)**. For remote connectors, follow **[reverse proxy setup](#3-remote-access-on-your-existing-hermes-hostname)**. Prefer an assistant to guide you? Use **[agent-guided setup](#4-agent-guided-setup)**.
+
+### 1. Local CLI setup
+
+**Requirements:** a working Linux Hermes Agent installation with its own supported Python environment and the dependencies shipped by Hermes (including Starlette, Uvicorn and MCP). The project has historically documented Python 3.11+; the current CI uses upstream Hermes' supported Python 3.14 environment. Do not install a second Hermes runtime.
+
+Run as the account that owns the existing Hermes installation:
+
+```bash
+git clone https://github.com/HearthCore/hermcp.git ~/.hermes/plugins/hermcp
+cd ~/.hermes/plugins/hermcp
+hermes plugins enable hermcp
+hermes hermcp --help
+
+# Inspect the systemd units before installing them.
+hermes hermcp install-service --dry-run
+
+# Run with the rights needed for your chosen systemd manager.
+hermes hermcp install-service
+systemctl enable --now hermcp
+
+# First connector key: deliberately read-only and profile-bound.
+hermes hermcp keys create --name example-readonly --access read \
+  --toolsets status,sessions --profiles default
+hermes hermcp keys list
+hermes hermcp doctor
+curl -i http://127.0.0.1:9230/health
+```
+
+The cloned directory must be named `hermcp`. On a loopback-only setup, a runtime `.env` is optional. The first key is displayed once; store it privately, never in the README or a conversation.
+
+**What to expect (illustrative, not captured production output):**
+
+| Command | Successful result |
+|---|---|
+| `keys create` | A newly issued `hmcp_<id>_<secret>` — copy securely, once. |
+| `keys list` | The key's ID/name, access and allowed toolsets/profiles; not the secret. |
+| `doctor` | Installation checks; investigate any hard failures before continuing. |
+| `curl -i …/health` | HTTP 200 when the service is responding. |
+
+Local endpoint: `http://127.0.0.1:9230/mcp`. The client must be able to reach it; a hosted client cannot access your host's loopback directly. Run `hermes hermcp selftest --skip-slow` for the documented read-only consistency checks.
+
+The gateway's own approval bridge may require an owner-authorized gateway restart after enabling the plugin. Read the [full installation guide](docs/install.md) for user/system service managers, custom paths, auto-restart, migrations and rollback.
+
+### 2. Choose your key permissions
+
+Give every connected client its own scoped key. Choose the permissions for its actual job rather than granting global admin access by default.
+
+#### Example: Project Orchestrator
+
+An assistant coordinating development (e.g. a Dot, Claude or another MCP agent) needs to talk to Hermes specialists, dispatch and track tasks, inspect results and handle authorized approvals. It does not need to administer the host or modify credentials.
+
+| Toolsets | Purpose |
+|---|---|
+| `status`, `profiles` | Understand current work and find available agents. |
+| `chat`, `sessions` | Delegate to specialists, reuse Bot Chats and read results. |
+| `kanban`, `inbox` | Coordinate tasks, follow progress and receive feedback. |
+| `approvals` | Discover and handle authorized approval requests. |
+
+```bash
+hermes hermcp keys create --name project-orchestrator --access write \
+  --profiles '*' \
+  --toolsets status,profiles,chat,sessions,kanban,inbox,approvals \
+  --approvals --deny-tools profiles_describe,sessions_archive
+```
+
+This example deliberately allows all profiles for cross-agent coordination and native Kanban triage. Narrow the profile scope for smaller teams; some global operations then become unavailable. The deny-list blocks selected profile/session modifications. No admin, secret-writing, dangerous-action, inbox-push or permanent-approval opt-ins are granted.
+
+<details>
+<summary><strong>When would an orchestrator need more toolsets?</strong></summary>
+
+| Additional toolsets | When to consider them |
+|---|---|
+| `cron` | Scheduling, monitoring and operating routine jobs. Write scope also permits job changes; grant this only when needed. |
+| `plugins`, `mcp`, `skills`, `tools`, `config` | Maintaining the Hermes installation and its integrations, rather than coordinating project work. |
+| `ops`, `models`, `providers`, `config` | Infrastructure troubleshooting, model routing and gateway/provider management. Some operations require admin. |
+| `admin`, `memory` | Specific key/audit administration or memory management mandates, not a normal orchestrator requirement. |
+
+Delegation uses the chat and Kanban tools, not a separate delegation toolset. Choose additional access deliberately and use explicit denials for individual tools when a toolset is too broad. External services such as a Git hosting provider still require their own authorized connections.
+
+</details>
+
+#### Other key profile ideas
+
+| Key profile | Access | Scope |
+|---|---|---|
+| **Global admin** | Admin | All agents and toolsets; trusted owners only |
+| **Read-only monitoring** | Read | Status, sessions, cron and Kanban; expires after 30 days |
+| **Specific agent** | Write | One agent's chat, Kanban, sessions and status |
+
+<details>
+<summary><strong>CLI examples for these profiles</strong></summary>
+
+```bash
+# Global administrator
+hermes hermcp keys create --name owner-admin --access admin \
+  --profiles '*' --toolsets '*'
+
+# Read-only monitoring
+hermes hermcp keys create --name monitoring --access read \
+  --toolsets status,sessions,cron,kanban --expires 30d
+
+# One strictly bound agent (replace researcher with your agent)
+hermes hermcp keys create --name researcher-assistant --access write \
+  --profile researcher --toolsets chat,kanban,sessions,status
+```
+
+</details>
+
+#### Customize and manage any key
+
+| Option | Controls |
+|---|---|
+| `--access` | `read` / `write` / `admin` |
+| `--profile` / `--profiles` | One strictly bound agent / allowed agent list |
+| `--toolsets` | Allowed toolsets; omitted toolsets are excluded |
+| `--deny-tools` | Explicitly blocked individual tools (overrides the allowlist) |
+| `--expires` | Optional expiry, e.g. `30d` |
+
+> Even global admin does not automatically grant approval access, secret writes, dangerous actions, inbox event injection or permanent approval decisions. These require explicit opt-ins; permanent decisions also require admin access. OAuth inherits the selected key's scopes.
+
+<details>
+<summary><strong>Optional privileges and managing existing keys</strong></summary>
+
+| Flag | Additional permission |
+|---|---|
+| `--approvals` | Scoped approval access; the access tier controls decisions |
+| `--secrets-write` | Write-only secret tools |
+| `--allow-dangerous` | Explicitly sensitive or irreversible tools |
+| `--inbox-push` | Deliver events into the inbox |
+| `--approvals-always` | Permanent approval decisions; requires admin |
+
+```bash
+hermes hermcp keys list
+hermes hermcp keys show project-orchestrator
+hermes hermcp keys scopes project-orchestrator \
+  --access read --toolsets status,sessions --no-approvals
+hermes hermcp keys policy
+```
+
+Scope changes keep the existing token valid. Lists passed to `keys scopes` replace their respective previous lists. Check effective scopes before connecting; rotate or revoke credentials when needed.
+
+</details>
+
+[Full key and scope reference](docs/keys-and-scopes.md) · [Profile-bound policy](docs/profile-bound-keys.md) · [CLI reference](docs/cli.md)
+
+### 3. Remote access on your existing Hermes hostname
+
+Use your existing trusted HTTPS reverse proxy. Where you already publish Hermes Webapp, **prefer the same hostname** with a separate path-routed MCP backend. You do not need a new domain or a second Hermes instance.
+
+```mermaid
+flowchart LR
+    Client["MCP client"] --> Edge["https://hermes.example.com"]
+    Edge -->|"/mcp + OAuth routes"| H["H.E.R.MCP :9230"]
+    Edge -->|"/ and Webapp routes"| W["Hermes Webapp"]
+    H --> G["Existing Hermes gateway"]
+```
+
+In `~/.hermes/plugins/hermcp/.env` (mode 0600), adapt the following values to your setup:
+
+```dotenv
+HERMCP_PUBLIC_URL=https://hermes.example.com/mcp
+HERMCP_ALLOWED_HOSTS=hermes.example.com,127.0.0.1,localhost
+HERMCP_HOST=127.0.0.1
+HERMCP_PORT=9230
+HERMCP_TRUSTED_PROXIES=<exact-trusted-proxy-IP>
+```
+
+The proxy must be able to reach the listener (same host or a secure/private route; adapt the bind address only when necessary). Route `/mcp` and, for OAuth, `/.well-known`, `/authorize`, `/token`, `/revoke` and optional `/register` to H.E.R.MCP. Keep other Webapp paths unchanged. Preserve Host, scheme and authorization headers; trust only the actual proxy and keep H.E.R.MCP authentication active. Avoid an interactive proxy login on the MCP protocol routes that would intercept the connector's OAuth or bearer request. Expose the optional Ledger only with its intended access protection.
+
+Use `HERMCP_OAUTH_DCR=1` only if registration is needed; OIDC remains optional and separately configured. The [deployment guide](docs/deployment.md) explains path routing, TLS, trusted proxies and verification, with a Pangolin/Traefik example. [OAuth/OIDC configuration](docs/oauth.md) covers exact callbacks and identity mapping.
+
+### 4. Agent-guided setup
+
+Use the bundled [setup skill](skills/setup/SKILL.md) as `hermcp:setup` from a Hermes installation with the plugin enabled, or read the same file directly from any source checkout before installation. The agent can discover and guide setup on a separate authorized target host. On older Hermes versions without plugin skill registration, the file remains available directly.
+
+Start an interactive agent from your source checkout (adjust the path and choose your installed CLI):
+
+```bash
+cd ~/.hermes/plugins/hermcp  # or your own source checkout
+PROMPT='Read skills/setup/SKILL.md and guide me through a secure H.E.R.MCP setup.'
+
+codex "$PROMPT"               # or choose one of the alternatives below
+# claude "$PROMPT"
+# hermes chat -q "$PROMPT"
+# Already installed and enabled in Hermes:
+# hermes chat --skills hermcp:setup -q "$PROMPT"
+```
+
+[Codex CLI](https://developers.openai.com/codex/cli/reference) · [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) · [Hermes CLI](https://github.com/NousResearch/hermes-agent/blob/main/hermes_cli/_parser.py)
+
+For a more detailed starting brief, expand and copy the prompt below:
+
+<details>
+<summary><h4 align="center">Copy the agent-guided installation prompt</h4></summary>
+
+```text
+Install and configure H.E.R.MCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation.
+
+Load hermcp:setup if installed, or read skills/setup/SKILL.md directly from the source checkout.
+
+Follow its linked operational documentation.
+
+Discover the actual Hermes home, virtualenv, service manager, gateway and reverse proxy; do not assume paths or replace working services.
+
+Guide me through the installation and help me choose a least-privilege first key for my intended agents and toolsets (start read-only if unsure), show commands that print credentials for me to run privately, and verify health and a real scoped MCP connection.
+
+If remote access is requested, prefer a path-routed /mcp endpoint on the existing Hermes HTTPS hostname, with required OAuth routes, trusted proxy configuration and no exposure of unrelated services.
+
+Ask before changing live proxy rules, permissions, restarting the gateway or enabling optional OAuth/OIDC features.
+
+Provide a concise verified handover and rollback steps.
+
+Do not log or publish secrets.
+```
+
+</details>
+
+[Setup skill](skills/setup/SKILL.md) · [Extended reference](docs/README-extended.md) · [Development agent instructions](AGENTS.md)
+
+## Connect an AI client
+
+The server runs Streamable HTTP MCP at `/mcp`. Use a securely published URL such as `https://mcp.example.com/mcp`, or `http://127.0.0.1:9230/mcp` locally.
+
+| Client / use case | Connection |
+|---|---|
+| ChatGPT private connector or Dot | OAuth 2.1 using supported MCP connector setup. Optional Dynamic Client Registration (DCR) and OIDC sign-in as described below. Native MCP Events when supported by the client. |
+| Claude.ai / Claude Desktop | OAuth connector or supported bearer configuration; see the integration guide. |
+| Codex / Cursor / scripts | Streamable HTTP with a scoped bearer key, or supported OAuth client flow. |
+| Claude Code | [Optional SessionStart plugin](claude-plugin/README.md) that reads the compact Ledger context. |
+
+**Three distinct authentication concepts**
+
+1. **Bearer key:** a scoped H.E.R.MCP key sent in the Authorization header.
+2. **OAuth 2.1:** authorization-code flow with PKCE and consent; optional dynamic registration, refresh and revocation. A connector inherits a scoped H.E.R.MCP key, not administrator rights.
+3. **Optional OIDC sign-in:** use the configured native Hermes self-hosted identity provider during the connector consent flow. Verified issuer/subject identities are explicitly mapped to an existing scoped key. OIDC is not itself an MCP bearer token, and the old key-paste consent and direct bearer paths still work.
+
+[OAuth / DCR / OIDC setup](docs/oauth.md) · [Key policy and scopes](docs/keys-and-scopes.md) · [Reverse proxy](docs/deployment.md)
+
+## Tool surface and security
+
 > <!-- tool-counts:readme-status -->
 > Today's catalog is **150 tools** — 146 in 18 toolsets plus 4 meta tools — of which
 > **46 are advertised in `tools/list`** (a key sees only what its scopes and opt-in flags allow);
 > the rest is reachable through `hermes_search_tools` → `hermes_describe_tool` → `hermes_call`.
 > <!-- /tool-counts:readme-status -->
->
-> Known gaps are listed in [Roadmap](#roadmap).
 
-## Why
-
-Hermes already has a CLI (~380 leaf commands) and a dashboard API. Neither is an MCP
-surface, and neither is built for scoped third-party access: a dashboard session cookie is
-all-or-nothing, and shelling into the CLI means `SSH` and full trust.
-
-hermcp wraps the same capabilities as **tools with explicit scopes**, so you can hand
-someone a key that only speaks to one profile, only reads sessions, or only manages kanban —
-and see everything they did in an audit log.
-
-## What is confirmed working
-
-Everything in this list is exercised by tests and/or by `hermes hermcp doctor` and `hermes hermcp
-selftest` against a live install. Each row links to the section that documents it.
-
-| Feature | What you get | Where |
-|---|---|---|
-| <!-- tool-counts:readme-features-tools -->150 tools, 18 toolsets<!-- /tool-counts:readme-features-tools --> | Full Hermes control surface behind one `/mcp` endpoint; <!-- tool-counts:readme-features-advertised -->46 advertised<!-- /tool-counts:readme-features-advertised -->, the rest through `hermes_search_tools` | [Tool surface](docs/tool-surface.md) |
-| Trusted proxies | `HERMCP_TRUSTED_PROXIES`: forwarding headers (`X-Forwarded-For`/`Forwarded`/`X-Real-IP`/`-Proto`/`-Host`) are believed only from a configured proxy, read right to left; otherwise ignored entirely | [Reverse proxy](docs/deployment.md#trusted-proxies--the-only-place-forwarding-headers-are-believed) |
-| Per-key scopes | `access` + `toolsets` + `profiles` + explicit flags (`approvals`, `secrets_write`, `dangerous`, `inbox_push`, `approvals_always`); hidden tools never appear in `tools/list` | [Keys and scopes](docs/keys-and-scopes.md) |
-| Profile-bound keys | A key limited to one profile; global/admin tools and every indirect path (kanban, sessions, cron, skills, logs, approvals, inbox) closed | [Profile-bound keys](docs/profile-bound-keys.md) |
-| Key lifecycle | `keys create / list / policy / show / revoke / rotate / rename / scopes`; rename and scope changes keep the token valid | [CLI](docs/cli.md) |
-| OAuth 2.1 for Claude.ai | PKCE S256, exact redirect allowlist, hashed opaque tokens, paste-an-`hmcp_`-key consent page | [Claude.ai connector](docs/oauth.md) |
-| Run-scoped approvals | Answer the approval of a run hermcp started (`chat_run_approval`) | [Approvals](docs/approvals.md) |
-| Cross-session approvals | An in-gateway agent half publishes Telegram/CLI approvals on a loopback socket | [Approvals](docs/approvals.md) |
-| Approval hooks | `pre_approval_request` / `post_approval_response` become **one** inbox row of kind `approval` whose state moves `waiting` → `approved` / `denied` / `expired`, with the decision protocol | [Approval hooks](docs/inbox-and-runs.md#approval-hooks-telegram-and-cli-approvals-in-the-inbox) |
-| Starting and steering runs | `chat_send` (idempotent via `request_key`), `chat_run_steer`, `chat_run_cancel`, `chat_session_queue` | [Starting runs](docs/inbox-and-runs.md#starting-runs-chat_send) |
-| Client sessions | Session cards, `client_session` handles, run attribution, foreign-run guard, `recover_from`, claim of unclaimed runs, situation report | [Client sessions](docs/client-sessions.md) |
-| Cron ledger | `cron_runs` (lean metadata from `executions.db`) and `cron_run_output` (full saved output by run id, paged, redacted); session attribution, scope filtering, untrusted marking | [Cron ledger](docs/tool-surface.md#cron-ledger) |
-| Event inbox + run watcher | Status-only mailbox with per-consumer read state; the watcher turns run status into `needs_approval` / `run_finished` / `run_failed` / `run_cancelled` / `run_lost` / `run_interrupted` | [Event inbox](docs/inbox-and-runs.md) |
-| One attention classification | `inbox_attention` shares one decision with the Ledger page: waiting approvals, open failures, interruptions, settled failures (with `settled_reason` / `superseded_by`), decided approvals with their decision protocol | [Ledger](docs/ledger.md#eine-wahrheit-für-seite-und-tools) |
-| Per-profile api_server keys | `profile-keys status / setup / rotate`, never printing a key | [Per-profile api_server keys](docs/profile-keys.md) |
-| Output redaction | Every result and audit line redacted centrally; write tools return changes, never values | [Output redaction](docs/tool-surface.md#output-redaction) |
-| Single instance + lifecycle | `flock`-guarded single server, `status`, `stop`, `install-service`, self-restart, auto-restart after a Hermes update | [Single instance](docs/install.md#single-instance) |
-| Dashboard control | `dashboard_status` / `dashboard_restart` find and restart exactly the running dashboard | [Dashboard control](docs/dashboard-control.md) |
-| Ledger page (opt-in) | Read-only situation page on hermcp's own port, terminal-styled and with a real navigation: `~/attention` (KPI strip, open approvals, open failures, gateway), `~/sessions`, `~/runs` (incl. settled failures and the approval history with its decision protocol), `~/cron`, `~/gateway`, and `/ledger/session/<id>` for one session wide; the attention panel collapses to a single `✓ zero active interruptions` line when nothing is open, and every entry offers "✦ Ask Claude" — a plain link that opens Claude with a prepared question (ids only, details read via the tools). The view lives in the URL (`?peek=kind:id`, filters, page, expanded lists), so every state is a shareable link and back/forward works. Every row opens a small detail pop-up; no write path anywhere, deep links into the Desktop/Web app, own stylesheet and fonts (no external request). Growing lists on the start page show a server-side window (default 10, `HERMCP_LEDGER_*_LIMIT`) with “Mehr anzeigen” | [Ledger](docs/ledger.md) |
-| Audit | Append-only JSONL with key id, tool, profile, duration, outcome | [Keys and scopes](docs/keys-and-scopes.md) |
-
-## Requirements
-
-- Hermes Agent installed with its virtualenv (examples below use `/usr/local/lib/hermes-agent/venv`; adjust to your install)
-- Python ≥ 3.11 (the Hermes venv is used; nothing is installed into it)
-- A reverse proxy with TLS for anything beyond loopback (the reference setup uses Pangolin/Traefik; any TLS proxy works)
-- No third-party Python dependencies: the code uses **stdlib + what Hermes already ships**
-  (`starlette`, `uvicorn`, `mcp`)
-
-## Install
-
-Five steps. On a local install the `.env` is optional — the defaults are `127.0.0.1:9230`
-and an api_server on `127.0.0.1:8642`.
-
-```bash
-# 1. clone it (the folder name must be `hermcp`)
-git clone https://github.com/HearthCore/hermcp.git ~/.hermes/plugins/hermcp
-cd ~/.hermes/plugins/hermcp
-
-# 2. enable the plugin — this registers the `hermes hermcp` command
-hermes plugins enable hermcp
-
-# 3. create the runtime env if you need one (mode 0600); see docs/install.md for the values
-cp .env.example .env 2>/dev/null || true
-
-# 4. run it as a service (must live outside the gateway's process tree)
-hermes hermcp install-service
-systemctl enable --now hermcp
-
-# 5. first key + smoke test
-hermes hermcp keys create --name admin-key --access admin   # prints hmcp_<id>_<secret> ONCE
-hermes hermcp doctor
-curl -fsS http://127.0.0.1:9230/health
-```
-
-Point a client at `http://127.0.0.1:9230/mcp` (locally) or `https://<host>/mcp` (behind a TLS
-proxy) with `Authorization: Bearer hmcp_<...>`. Read-only first is the sane default:
-
-```bash
-hermes hermcp keys create --name readme-readonly --access read \
-  --toolsets status,sessions --profiles default
-```
-
-Full detail — `.env` values, the two systemd managers, the polkit rule, auto-restart after a
-Hermes update and the single-instance lock — is in **[docs/install.md](docs/install.md)**.
-
-## Setup with an agent
-
-Start your coding agent (Claude Code, Codex, Cursor, ...) inside this folder and say
-"set up hermcp": it loads [`AGENTS.md`](AGENTS.md) and walks you through preflight, install,
-keys, client setup and verification. Claude Code reads it via `CLAUDE.md`, which only points there.
-Secrets stay with you — the agent is instructed to hand you every command that prints a key.
-The AGENTS.md flow has been run step by step with GitHub Copilot CLI (per the author's report, including
-with unclear user input); any agent that loads `AGENTS.md` should work.
-
-## The `hermes hermcp` CLI
-
-`hermes plugins enable hermcp` registers one sub-command. Day to day that is four calls:
-
-```bash
-hermes hermcp keys list                       # who has which scopes
-hermes hermcp keys show alice-researcher      # what one key may do
-hermes hermcp keys scopes alice-r2 --toolsets status,sessions --no-approvals
-hermes hermcp doctor                          # after any config change
-```
-
-Everything else — `serve`, `status`, `stop`, `install-service`, `selftest`, `docs`, `oauth`,
-`profile-keys`, the full `keys` family and the exit-code contract — is in
-**[docs/cli.md](docs/cli.md)**.
-
-## Tool surface
+| Catalog | Discovery |
+|---|---|
+| <!-- tool-counts:readme-features-tools -->150 tools, 18 toolsets<!-- /tool-counts:readme-features-tools --> | <!-- tool-counts:readme-features-advertised -->46 advertised<!-- /tool-counts:readme-features-advertised --> directly; the rest through scoped discovery. |
 
 <!-- tool-counts:readme-surface -->
 **150 tools — 146 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly.**
-<!-- /tool-counts:readme-surface --> Models (and especially voice modes) degrade
-with huge tool lists, so the long tail is reachable through three meta tools:
+<!-- /tool-counts:readme-surface -->
 
-```
-hermes_search_tools(query) -> hermes_describe_tool(name) -> hermes_call(name, args)
-```
+The recommended workflow starts with `ledger`, then follows the suggested next tool. Use `hermes_search_tools` → `hermes_describe_tool` → `hermes_call` for capabilities not advertised directly. The live key's authorization, not the global catalog count, is the ceiling.
 
-`hermes_call` re-runs the full scope check, so it cannot reach a tool the key may not use.
-`ledger` is the level-0 entry point; every mutating tool accepts `dry_run: true`.
+- Scope access by profile, toolset, read/write/admin tier and explicit sensitive permissions.
+- Use dry runs where applicable before a mutation and read back its actual result. An accepted run is not proof of a started run.
+- Per-key budgets, centralized redaction and audit records apply across the relevant surfaces.
+- Only explicitly trusted reverse proxies may supply forwarding headers. Keep secrets out of logs, Git and connector prompts.
+- A broad admin key is effectively privileged infrastructure access. Treat it accordingly.
 
-Browse the whole surface — every schema and the exact `initialize` instructions — in
-**[docs/tools.html](docs/tools.html)**, generated from the live registry on every server start.
-The prose version (toolsets, notable tools, list defaults, cron routing, output redaction) is
-**[docs/tool-surface.md](docs/tool-surface.md)**.
-
-## Security model
-
-What this protects against: a leaked or scoped key doing more than its scope; a tool call
-reaching an unintended profile; silent credential exposure (write-only secrets, redacted
-audit, hashed key storage); DNS-rebinding and Host-header confusion; brute force on tokens
-(per-IP failed-auth limiter).
-
-What it does **not** do: protect against an admin-scoped key. `access: admin` with
-`toolsets: *` is effectively shell on the Hermes install — treat such keys like SSH root
-keys, and rotate them.
+[Tool surface](docs/tool-surface.md) · [Full schema catalog](docs/tools.html) · [Profile-bound keys](docs/profile-bound-keys.md) · [Security policy](SECURITY.md)
 
 ## Documentation
 
-| Document | What it holds |
+Start with the guide that fits what you need.
+
+| I want to… | Read |
 |---|---|
-| [docs/install.md](docs/install.md) | `.env`, the systemd managers, service units, auto-restart, single instance |
-| [docs/cli.md](docs/cli.md) | every command and the exit-code contract |
-| [docs/keys-and-scopes.md](docs/keys-and-scopes.md) | scopes, admin keys, worked examples |
-| [docs/tool-surface.md](docs/tool-surface.md) | catalog, meta tools, server instructions, redaction |
-| [docs/tools.html](docs/tools.html) | generated catalog with every schema |
-| [docs/inbox-and-runs.md](docs/inbox-and-runs.md) | inbox, run watcher, approval hooks, `chat_send`/steer/cancel |
-| [docs/client-sessions.md](docs/client-sessions.md) | `client_session` ledger, recovery, claims |
-| [docs/approvals.md](docs/approvals.md) | how approvals work inside Hermes, run-scoped and cross-session |
-| [docs/provenance.md](docs/provenance.md) | `_meta`, freshness and the selftest |
-| [docs/profile-bound-keys.md](docs/profile-bound-keys.md) | what a profile-bound key may call |
-| [docs/profile-keys.md](docs/profile-keys.md) | per-profile `API_SERVER_KEY` resolution |
-| [docs/oauth.md](docs/oauth.md) | OAuth 2.1 for Claude.ai connectors |
-| [docs/deployment.md](docs/deployment.md) | reverse-proxy route (Pangolin/Traefik), env values |
-| [docs/dashboard-control.md](docs/dashboard-control.md) | `dashboard_status` / `dashboard_restart` |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | known symptoms |
-| [docs/development.md](docs/development.md) | tests, repo layout, environment traps |
-| [docs/DESIGN.md](docs/DESIGN.md) | design contract (architecture, hard constraints) |
-| [docs/cli-parity.md](docs/cli-parity.md) · [docs/CLI_INVENTORY.md](docs/CLI_INVENTORY.md) | CLI to tool parity table, command inventory |
-| [AGENTS.md](AGENTS.md) | agent-guided setup: start your coding agent here |
+| Install, upgrade or operate the server | [Installation](docs/install.md) · [CLI](docs/cli.md) · [Deployment](docs/deployment.md) |
+| Connect a client safely | [OAuth / OIDC](docs/oauth.md) · [Keys and scopes](docs/keys-and-scopes.md) |
+| Work with agents, sessions and Kanban | [Inbox and runs](docs/inbox-and-runs.md) · [Client sessions](docs/client-sessions.md) · [Approvals](docs/approvals.md) |
+| Subscribe to native events | [MCP Events contract](docs/mcp-events-slices.md) · [Inbox and runs](docs/inbox-and-runs.md) |
+| Understand the Ledger | [Tool surface and Ledger digest](docs/tool-surface.md) · [Optional experimental web UI](#ledger-web-ui-optional-experimental) |
+| Discover exact tools | [Tool surface](docs/tool-surface.md) · [Schemas](docs/tools.html) |
+| Find every technical detail | [Extended README and documentation index](docs/README-extended.md) |
+| Develop and contribute | [Development](docs/development.md) · [Design contract](docs/DESIGN.md) · [Contributing](CONTRIBUTING.md) |
+
+## Upgrading from 0.1.x
+
+The status interface is smaller: `hermes_status` is replaced by `ledger`; `hermes_health`, `status_gateway` and `status_version` are replaced by `gateway` ([#152](https://github.com/HearthCore/hermcp/issues/152), [#153](https://github.com/HearthCore/hermcp/issues/153)). There are no aliases. Update callers, re-check explicit denies and refresh the client's tool discovery; existing key scopes and OAuth authorization remain separate from the advertised surface. Review the [deployment and rollback guide](docs/deployment.md) before upgrading an existing installation. No gateway restart should be taken for granted.
 
 ## Roadmap
 
-- [x] Key store, scopes, audit, meta tools, <!-- tool-counts:readme-roadmap -->146 tools across 18 toolsets<!-- /tool-counts:readme-roadmap -->
-- [x] Single-instance lock, systemd migration path, status/stop/install-service
-- [x] Remote provider OAuth (device code / paste-back), write-only secrets
-- [x] OAuth 2.1 authorization server for Claude.ai custom connectors (persistent hashed tokens)
-- [x] In-gateway agent half: cross-session approval bridge over a loopback socket
-- [x] Run-scoped approvals (`/v1/runs` contract), `dangerous` scope, memory, audit tools
-- [ ] Not yet exposed (deliberately): `debug share`, `backup`, `import`, `uninstall`, `gateway
-      migrate/uninstall`, `profile purge-identity` — they would need the `dangerous` scope
-- [ ] Clarify prompts (`PendingControls`) are not bridged, only command approvals
-- [ ] Two or three levels instead of many commands: the default becomes a short list of the last five
-      to ten entries (configurable through a plugin option), and whoever wants more goes into the
-      detail view. Briefly recent "relevant noise" should stay visible for a while — deliberately not
-      built yet, the slim attention-only default is the first step.
-- [ ] Live verification of the agent half inside a real gateway (needs the gateway restart)
-- [ ] `hermes plugins install` from this repo
+- [x] Scoped access, audit and <!-- tool-counts:readme-roadmap -->146 tools across 18 toolsets<!-- /tool-counts:readme-roadmap -->
+- [x] Native MCP Events, OAuth/DCR and optional Hermes OIDC, named-chat routing
+- [x] Compact Ledger and Gateway summaries; workstream foundations and text attachments
+- [ ] Complete session/delegation continuity and remaining tool-surface streamlining ([#177](https://github.com/HearthCore/hermcp/issues/177), [#151](https://github.com/HearthCore/hermcp/issues/151))
+- [ ] Further image-attachment and group-chat exploration ([#178](https://github.com/HearthCore/hermcp/issues/178), [#147](https://github.com/HearthCore/hermcp/issues/147))
+- [ ] Dot Voice Panel feasibility first ([#180](https://github.com/HearthCore/hermcp/issues/180))
 
-## Contributing and security
+See [CHANGELOG.md](CHANGELOG.md) for dated development milestones and the [release review checklist](docs/release-0.2.0.md) for pending acceptance.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Report
-vulnerabilities privately via GitHub's *Report a vulnerability* button, see [SECURITY.md](SECURITY.md).
+## Experimental UI & extras
 
-## License
+### Ledger web UI (optional, experimental)
 
-MIT — see [LICENSE](LICENSE).
+The underlying Ledger and its MCP tools are part of H.E.R.MCP's core collaboration surface. The **separate browser-based Ledger UI** is an older optional preview, not a production-ready frontend or a prerequisite for using H.E.R.MCP.
+
+<details>
+<summary><strong>Explore the existing Ledger UI preview</strong></summary>
+
+The read-only page provides a visual overview of work, sessions, runs, cron executions, approvals and gateway status.
+
+![Existing Ledger overview showing gateway, sessions and open work](docs/img/ledger-start.png)
+
+![Existing Ledger session detail view](docs/img/ledger-session.png)
+
+![Existing Ledger detail pop-up](docs/img/ledger-popup.png)
+
+These screenshots show the existing UI, not a redesigned or production-ready interface. If you enable it, protect access and expose it only to the intended audience. [Ledger UI configuration and limitations](docs/ledger.md).
+
+</details>
+
+A future Hermes Desktop/Webapp integration could offer a protected Ledger tab, or present the same scoped data in the host application's native design. This is a direction for future exploration, not a shipped feature or a dependency of the current MCP release. See the [Desktop/Dot integration roadmap (#180)](https://github.com/HearthCore/hermcp/issues/180).
+
+## Contributing and license
+
+[Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Report vulnerabilities privately](SECURITY.md)
+
+MIT — [LICENSE](LICENSE).

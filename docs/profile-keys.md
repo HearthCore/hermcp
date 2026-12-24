@@ -1,6 +1,6 @@
 # Per-profile api_server keys
 
-hermcp's chat tools talk to Hermes' api_server. The api_server authorizes `/p/<profile>/...` against
+H.E.R.MCP's chat tools talk to Hermes' api_server. The api_server authorizes `/p/<profile>/...` against
 **that profile's own** `API_SERVER_KEY` (`gateway/platforms/api_server.py::_expected_api_key`), read
 live from `$HERMES_HOME/profiles/<profile>/.env` — the `default` profile reads `$HERMES_HOME/.env`.
 The value must be at least 16 characters. The file is re-read per request, so **no gateway restart is
@@ -8,7 +8,7 @@ needed** after an edit.
 
 A single shared key is therefore only accepted for the one profile whose `.env` carries it. Every
 other profile answers `401 {"error":{"message":"Invalid gateway API key (API_SERVER_KEY)"}}`, which
-hermcp surfaces as `api_auth` — the classic "`chat_send` works for `default` and fails for everybody
+H.E.R.MCP surfaces as `api_auth` — the classic "`chat_send` works for `default` and fails for everybody
 else" symptom.
 
 `profile-keys` (this module's CLI) is the supported way to give every profile its own key, to see
@@ -21,9 +21,9 @@ exactly these three places, highest first:
 
 | # | Source | Where it lives | Notes |
 |---|---|---|---|
-| 1 | `override` | env var `HERMCP_API_KEY_<PROFILE>` — process environment first, then hermcp's own `.env` | profile name upper-cased, every non-alphanumeric character becomes `_`: `media-agent` → `HERMCP_API_KEY_MEDIA_AGENT` |
-| 2 | `profile .env` | `API_SERVER_KEY` in the profile's `.env` | mtime-cached, so an edit applies on the next call without restarting hermcp |
-| 3 | `global` | `HERMES_API_KEY` (hermcp's config/env, else `HERMES_API_KEY` in `$HERMES_HOME/.env`) | legacy single-key setups |
+| 1 | `override` | env var `HERMCP_API_KEY_<PROFILE>` — process environment first, then H.E.R.MCP's own `.env` | profile name upper-cased, every non-alphanumeric character becomes `_`: `media-agent` → `HERMCP_API_KEY_MEDIA_AGENT` |
+| 2 | `profile .env` | `API_SERVER_KEY` in the profile's `.env` | mtime-cached, so an edit applies on the next call without restarting H.E.R.MCP |
+| 3 | `global` | `HERMES_API_KEY` (H.E.R.MCP's config/env, else `HERMES_API_KEY` in `$HERMES_HOME/.env`) | legacy single-key setups |
 
 There is no fourth fallback: a key belonging to profile A is never sent for profile B. An override is
 the escape hatch for setups where the profile `.env` must stay untouched (containers, read-only
@@ -79,7 +79,7 @@ env -u PYTHONPATH "$PY" -m hermcp profile-keys setup               # interactive
 
 `setup` writes `API_SERVER_KEY` **only** into profile `.env` files that are missing a key or share
 one with another profile. After each write it re-probes that profile, so the last line tells you
-whether the api_server accepted the new key. No gateway restart, no `systemctl` call, no hermcp
+whether the api_server accepted the new key. No gateway restart, no `systemctl` call, no H.E.R.MCP
 restart.
 
 ### Verify
@@ -139,6 +139,6 @@ For an agent working from `AGENTS.md`:
 | `status` shows `MISSING key` | no `API_SERVER_KEY` in that profile's `.env`; the global `HERMES_API_KEY` is not accepted for named profiles. `profile-keys setup`. |
 | `status` probe `401` although the key is present | the api_server compares against the profile `.env` you edited — check `HERMES_HOME` (rows print the exact path), and that the value is ≥ 16 characters. |
 | Everything 401, `probe unreachable` | the api_server is not running/`HERMES_API_URL` is wrong. `doctor` reports reachability separately. |
-| A profile needs a key but its `.env` must not be touched | set `HERMCP_API_KEY_<PROFILE>` in hermcp's `.env` (source `override`). An override counts as "present", so `setup` will not target that profile — confirm with `profile-keys status` that the probe returns 200. |
+| A profile needs a key but its `.env` must not be touched | set `HERMCP_API_KEY_<PROFILE>` in H.E.R.MCP's `.env` (source `override`). An override counts as "present", so `setup` will not target that profile — confirm with `profile-keys status` that the probe returns 200. |
 | `setup` exits 2 | non-interactive without `--generate`/`--copy-from`. |
 | `rotate` exits 2 | missing `--yes` (a rotation rewrites a profile `.env`). |

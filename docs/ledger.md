@@ -1,6 +1,6 @@
-# hermcp Ledger — read-only situation page (opt-in)
+# H.E.R.MCP Ledger — read-only situation page (opt-in)
 
-One page that answers "what is going on right now" for this Hermes install, served by hermcp
+One page that answers "what is going on right now" for this Hermes install, served by H.E.R.MCP
 itself on the same port. It is **opt-in and off by default**: without `HERMCP_LEDGER=1` the routes
 do not exist (they 404).
 
@@ -40,7 +40,7 @@ oder in diesem Browser ausgeblendete Zeilen), erscheint das Panel unverändert. 
 Unterbrechungsblock, der sein eigenes Panel (`panel-interrupted`) hat. Die Kopfzähler bleiben in
 beiden Fällen identisch zu `ledger`.
 
-Fonts and stylesheet come from hermcp itself (`/ledger/assets/app.css`,
+Fonts and stylesheet come from H.E.R.MCP itself (`/ledger/assets/app.css`,
 `/ledger/assets/fonts/…`): JetBrains Mono and Sora as latin `woff2` subsets under the SIL Open Font
 License (see `ledger_assets/fonts/OFL.txt`, ~65 KB together). **No external request** — the page is
 meant for a LAN and must not call out to a font CDN. Without the files the CSS falls back to
@@ -66,7 +66,7 @@ Open `http://<hermcp-host>:9230/ledger`.
 
 | `HERMCP_LEDGER_AUTH` | What it does |
 |---|---|
-| `key` (default) | the page needs a hermcp key: `/ledger?key=hmcp_…` is answered with a 303 to `/ledger` and an HttpOnly cookie, so the key never stays in the URL or the history. The JSON endpoints also accept a normal `Authorization: Bearer` header. |
+| `key` (default) | the page needs a H.E.R.MCP key: `/ledger?key=hmcp_…` is answered with a 303 to `/ledger` and an HttpOnly cookie, so the key never stays in the URL or the history. The JSON endpoints also accept a normal `Authorization: Bearer` header. |
 | `none` | no key and no cookie at all — but only for **private/loopback clients**. |
 
 `none` is for the trusted case: a read-only page on a port that is already only reachable from your
@@ -97,7 +97,7 @@ A request is served only when the client address is loopback, RFC1918 (`10/8`, `
 * a public client address;
 * **any** request carrying `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `CF-Connecting-IP` or
   `True-Client-IP`. Behind a reverse proxy the client address is the proxy's, and without a
-  configured trusted proxy hermcp cannot tell a private client from a public one — so it refuses
+  configured trusted proxy H.E.R.MCP cannot tell a private client from a public one — so it refuses
   instead of opening. Adding a trusted-proxy allowlist is deliberately left for later;
 * a request whose client address is unknown.
 
@@ -110,7 +110,7 @@ request that arrives through such a proxy is treated as authenticated by it — 
 SSO sits. Direct requests from public addresses stay refused.
 
 The trade is explicit: **whoever turns off the proxy's auth for the `/ledger` route publishes it.**
-hermcp cannot distinguish an authenticated from an unauthenticated proxy request; it trusts the
+H.E.R.MCP cannot distinguish an authenticated from an unauthenticated proxy request; it trusts the
 proxy for that decision. Keep the trusted list to exact proxy addresses (not subnets), keep the
 route behind the proxy's auth, and see
 [deployment.md](deployment.md#trusted-proxies--the-only-place-forwarding-headers-are-believed).
@@ -139,7 +139,7 @@ unset — **the new name always wins**:
 
 ### Outlook: OIDC instead of a key in the browser
 
-The key mode exists because hermcp has no user model yet: the alternative today would be a key
+The key mode exists because H.E.R.MCP has no user model yet: the alternative today would be a key
 stored in a browser. The intended direction is per-user OIDC for the page (sign-in against the
 existing identity provider, a principal per user, scopes from groups) so `AUTH=key` can go away for
 humans and `AUTH=none` stays what it is: a private-network convenience. Not implemented yet.
@@ -282,7 +282,7 @@ Link zu schreiben.
 **Was im Link stehen darf** (und was nicht): nur IDs, Art, Status, Zeiten, Profil/Oberfläche und
 höchstens ein auf 120 Zeichen gekürzter, maskierter Befehlsanfang. Keine Nachrichteninhalte, keine
 Tool-Outputs, keine Secrets, Keys oder Tokens. Die Gesamtlänge der URL ist auf ~1800 Zeichen begrenzt
-(der Befehlsanfang ist vorher schon kurz); reicht der Platz nicht, kürzt hermcp den Prompt am Ende und
+(der Befehlsanfang ist vorher schon kurz); reicht der Platz nicht, kürzt H.E.R.MCP den Prompt am Ende und
 markiert das mit `…`. Ist das Haupt-Template leer, wird der Button gar nicht gerendert.
 
 ## Die Session-Vollansicht
@@ -469,7 +469,7 @@ seam, not of the buttons. There is no approve, start, stop, retry or config path
 | Sub-pages (sessions/runs/cron/approvals) | `sessions_list`, `inbox_list` classified with `attention.classify`, `cron_runs`, `approval_detail` |
 | `/ledger/gateway` | `gateway`, `profiles_list`, `keys_list` (only with an admin view) |
 | Sessions per reachable profile: profile, title, starting client (`started_by`), platform, derived status, last activity, session id, model, link | `profiles_list`, `sessions_list` |
-| Clients and sessions: sessions grouped by client with kind, purpose, state, last seen and open runs | hermcp's own session cards and run watches (same data as `clients_overview`) |
+| Clients and sessions: sessions grouped by client with kind, purpose, state, last seen and open runs | H.E.R.MCP's own session cards and run watches (same data as `clients_overview`) |
 | Cron ledger of the last `HERMCP_LEDGER_WINDOW_HOURS` (default 24): job, status, start, duration, delivery outcome, session id, link for agent runs | `cron_runs` |
 | Attention: waiting approvals, open failures, open interruptions (settled failures and decided approvals stay in the tools only) | `inbox_attention` (the shared classification), `cron_runs status=error` |
 | Cron job configuration (toggle on the page) | `cron_list include=all` |
@@ -484,7 +484,7 @@ The block "Clients und Sessions" answers *which client serves which session, and
 session, grouped by client (Cowork, ClaudeAI, Claude Code, ...) with kind, purpose, a state (**aktiv** = seen within
 15 minutes or has open runs, otherwise **ruhig**), when it was last seen, its open runs by profile and the
 handle. Runs started without a session are only counted ("offene Runs ohne Session"); sessions that were
-taken over are counted, not listed. It is built from hermcp's own session cards and run watches, never from
+taken over are counted, not listed. It is built from H.E.R.MCP's own session cards and run watches, never from
 Hermes state, and cards stay labels, not permissions.
 
 Whose sessions are listed: with a key, an admin key sees every key's sessions and any other key its own; with
@@ -534,7 +534,7 @@ Why those shapes:
 | `HERMCP_LEDGER_DESKTOP_URL` | empty | Template für den „In Desktop-App"-Button, z. B. `https://app.example.dev/?profile={profile}#/{session_id}`. Nur `http(s)`, nur mit `{session_id}`; leer = aus der bestehenden Link-Konfiguration |
 | `HERMCP_LEDGER_WEB_URL` | empty | Template für den „In Web-App"-Button, z. B. `https://hermes.example.dev/chat?profile={profile}&resume={session_id}`. Leer = `dashboard.public_url` im Dashboard-Modus, sonst kein Button |
 | `HERMCP_LEDGER_ASK_CLAUDE_URL` | `https://claude.ai/new?q={prompt}` | Template für „✦ Ask Claude". Musst `{prompt}` enthalten; `{prompt}` wird URL-encoded eingesetzt. Nur `http(s)://` und `claude://`. Leer oder ohne `{prompt}` = Button ausgeblendet |
-| `HERMCP_LEDGER_ASK_CLAUDE_DESKTOP_URL` | empty | Zweites Template für den Desktop-Weg, z. B. `claude://claude.ai/new?q={prompt}`. **Kein Default** — das Schema unterscheidet sich je Installation, hermcp rät es nicht. Nur gesetzt erscheint der Desktop-Button |
+| `HERMCP_LEDGER_ASK_CLAUDE_DESKTOP_URL` | empty | Zweites Template für den Desktop-Weg, z. B. `claude://claude.ai/new?q={prompt}`. **Kein Default** — das Schema unterscheidet sich je Installation, H.E.R.MCP rät es nicht. Nur gesetzt erscheint der Desktop-Button |
 | `HERMCP_LEDGER_VIEW_KEY` | empty | key **ID** (never the token) whose view the page renders — scopes, profile/toolset filters, `deny_tools`, read state. Empty = the read-only page principal. An unknown/disabled/expired ID shows an error instead of widening the view; see the warning above |
 
 ## Privacy
@@ -553,7 +553,7 @@ Why those shapes:
   `redact_text` and is truncated; if that scrubbing is unavailable the text is dropped rather than
   shown raw.
 - The payload is redacted once more by the registry on its way out, exactly like a tool result.
-- The page is `noindex, nofollow` and is only reachable where hermcp itself is reachable — it adds
+- The page is `noindex, nofollow` and is only reachable where H.E.R.MCP itself is reachable — it adds
   no port, no proxy rule and no public route.
 
 ## Cost

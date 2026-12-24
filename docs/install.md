@@ -1,4 +1,4 @@
-# Installing hermcp
+# Installing H.E.R.MCP
 
 Everything the five-step install holds: the runtime `.env`, the systemd managers, the service units, auto-restart after a Hermes update and the single-instance lock.
 
@@ -32,7 +32,7 @@ see [The `hermes hermcp` CLI](cli.md)).
 
 Enabling the plugin also arms the **agent half** in the gateway (the approvals socket and the
 approval hooks). That part only comes alive on the gateway's next start — the owner restarts it;
-hermcp never restarts the gateway for you.
+H.E.R.MCP never restarts the gateway for you.
 
 ### 3. Create the runtime env
 
@@ -53,7 +53,7 @@ HERMES_API_URL=http://127.0.0.1:8642
 Local-only installs need none of the proxy lines: with no `.env` at all the defaults are
 `HERMCP_HOST=127.0.0.1`, `HERMCP_PORT=9230` and `HERMES_API_URL=http://127.0.0.1:8642`.
 
-`HERMCP_ENV_FILE` (process environment only, never read from the file itself) points hermcp at a
+`HERMCP_ENV_FILE` (process environment only, never read from the file itself) points H.E.R.MCP at a
 different `.env` than the one next to the package — for a second instance with its own settings, or
 for a run that must not see the install's file. The test suite uses it to point at an empty temp
 directory, so a host that serves the Ledger cannot change what the default-behaviour tests see.
@@ -65,13 +65,13 @@ Two independent settings (env or `.env`, both default to `system`, so existing i
 | Variable | Which unit | Used by |
 |---|---|---|
 | `HERMCP_SYSTEMD_SCOPE=system\|user` | the Hermes gateway unit (`hermes-gateway.service`) | `gateway_restart`, `ops_gateway_logs` |
-| `HERMCP_SELF_SYSTEMD_SCOPE=system\|user` | hermcp itself (`hermcp.service`) | the payload of `hermcp_restart` |
+| `HERMCP_SELF_SYSTEMD_SCOPE=system\|user` | H.E.R.MCP itself (`hermcp.service`) | the payload of `hermcp_restart` |
 
 The self-restart is a transient systemd timer that runs `systemctl restart hermcp.service` after a few seconds, outside
-hermcp's own cgroup. The timer lives in the **user manager as soon as either variable is `user`** (a user manager
+H.E.R.MCP's own cgroup. The timer lives in the **user manager as soon as either variable is `user`** (a user manager
 exists, and a transient timer there needs no authorization), otherwise in the system manager.
 
-| Gateway unit | hermcp unit | `HERMCP_SYSTEMD_SCOPE` | `HERMCP_SELF_SYSTEMD_SCOPE` | Gateway restart / logs | Self-restart timer | Self-restart payload | Rights the account needs |
+| Gateway unit | H.E.R.MCP unit | `HERMCP_SYSTEMD_SCOPE` | `HERMCP_SELF_SYSTEMD_SCOPE` | Gateway restart / logs | Self-restart timer | Self-restart payload | Rights the account needs |
 |---|---|---|---|---|---|---|---|
 | system | system | `system` (default) | `system` (default) | `systemctl restart ...` / `journalctl -u ...` | `systemd-run` (system manager) | `systemctl restart hermcp.service` | permission to restart both units in the system manager |
 | user (`Linger=yes`) | system | `user` | `system` | `systemctl --user restart ...` / `journalctl --user -u ...` | `systemd-run --user` | `systemctl restart hermcp.service` (system manager) | permission to restart `hermcp.service` in the system manager; none for the gateway or the timer |
@@ -83,10 +83,10 @@ An invalid value is reported by `hermes hermcp doctor` as a `[FAIL] systemd scop
 switches anything off: it falls back to `system`. The plan returned by `dry_run` names the exact command and the scopes
 in use (`systemd_scope`, and for `hermcp_restart` also `timer_scope`).
 
-**User-manager calls:** `XDG_RUNTIME_DIR` is set at run time to `/run/user/<uid>` of the hermcp process if it is
+**User-manager calls:** `XDG_RUNTIME_DIR` is set at run time to `/run/user/<uid>` of the H.E.R.MCP process if it is
 missing, so no uid is written into a unit file and the shipped units stay generic.
 
-**Rights in the system manager.** hermcp never grants itself anything. If the account that runs hermcp is not root
+**Rights in the system manager.** H.E.R.MCP never grants itself anything. If the account that runs H.E.R.MCP is not root
 and a restart goes through the system manager, grant exactly that, for example with a polkit rule pinned to the
 unit and the verb (generic example, adapt the unit and the account):
 
@@ -109,7 +109,7 @@ the unit or the verb.
 transient timer with `systemd-run` — and that is a *different* right than restarting a unit. A non-root account
 therefore also needs the right to create transient timers in the system manager; a polkit rule for `restart
 hermcp.service` alone does not cover it, and `systemd-run` fails with "Interactive authentication required".
-Either run hermcp as root, widen the rule to the transient units, or put both scopes on `user` (see the table
+Either run H.E.R.MCP as root, widen the rule to the transient units, or put both scopes on `user` (see the table
 above), where no authorization is needed.
 
 ### 4. Run it as a service
@@ -130,7 +130,7 @@ To try it without systemd: `hermes hermcp serve --port 9230` — exactly one ins
 
 #### Auto-restart after Hermes updates (the `hermcp-restart.path` unit above)
 
-hermcp keeps its Python modules in memory, so after a Hermes update it answers from old code until it
+H.E.R.MCP keeps its Python modules in memory, so after a Hermes update it answers from old code until it
 restarts (`_meta.hermcp_older_than_hermes_build` tells you). `install-service` therefore also installs two
 small units, `hermcp-restart.path` and `hermcp-restart.service`, **on by default**:
 
@@ -141,7 +141,7 @@ small units, `hermcp-restart.path` and `hermcp-restart.service`, **on by default
 The checkout is not hardcoded. It comes from `HERMCP_HERMES_AGENT_DIR`, else the reference path
 `/usr/local/lib/hermes-agent` if it exists, else it is detected from the `hermes` executable (where its
 interpreter imports `hermes_cli` from, or the `<checkout>/venv/bin/hermes` layout). If no stamp is found, for
-example because Hermes runs in a container hermcp cannot see, the units are skipped with a hint.
+example because Hermes runs in a container H.E.R.MCP cannot see, the units are skipped with a hint.
 
 | Flag | Effect |
 |---|---|
@@ -171,7 +171,7 @@ hermes hermcp keys create --name readme-readonly --access read \
   --toolsets status,sessions --profiles default
 ```
 
-`hermes hermcp selftest --skip-slow` then compares hermcp's answers against fresh-process
+`hermes hermcp selftest --skip-slow` then compares H.E.R.MCP's answers against fresh-process
 references; it is read-only and exits 1 on any FAIL.
 
 ---
