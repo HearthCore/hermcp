@@ -73,7 +73,8 @@ applied these rules to every test, and new tests follow them:
 Layout:
 
 ```
-plugin.yaml      # Hermes plugin manifest (registers the CLI only, never a server)
+plugin.yaml      # Hermes plugin manifest (CLI, setup skill and gateway observers; not the server)
+skills/setup/    # Native installation skill, also readable from any source checkout
 cli.py           # serve / keys / oauth / docs / status / stop / install-service / doctor / selftest / profile-keys
 oauth.py         # OAuth 2.1 provider on the MCP SDK auth module, paste-key consent page
 bridge.py        # in-gateway approvals bridge (AF_UNIX, 0600) + client

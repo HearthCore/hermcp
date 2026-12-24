@@ -254,11 +254,13 @@ Use `HERMCP_OAUTH_DCR=1` only if registration is needed; OIDC remains optional a
 
 ### 4. Agent-guided setup
 
-Open a coding assistant in the Hermes environment, or copy this prompt into your authorized infrastructure agent:
+Use the bundled [setup skill](skills/setup/SKILL.md) as `hermcp:setup` from a Hermes installation with the plugin enabled, or read the same file directly from any source checkout before installation. The agent can discover and guide setup on a separate authorized target host. On older Hermes versions without plugin skill registration, the file remains available directly.
 
-> Install and configure H.E.R.MCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation. First read AGENTS.md, README.md, docs/install.md, docs/deployment.md and docs/oauth.md. Discover the actual Hermes home, virtualenv, service manager, gateway and reverse proxy; do not assume paths or replace working services. Guide me through the installation and help me choose a least-privilege first key for my intended agents and toolsets (start read-only if unsure), show commands that print credentials for me to run privately, and verify health and a real scoped MCP connection. If remote access is requested, prefer a path-routed /mcp endpoint on the existing Hermes HTTPS hostname, with required OAuth routes, trusted proxy configuration and no exposure of unrelated services. Ask before changing live proxy rules, permissions, restarting the gateway or enabling optional OAuth/OIDC features. Provide a concise verified handover and rollback steps. Do not log or publish secrets.
+Copy this prompt into your authorized infrastructure or coding agent:
 
-[Extended setup reference](docs/README-extended.md) · [AGENTS.md](AGENTS.md)
+> Install and configure H.E.R.MCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation. Load hermcp:setup if installed, or read skills/setup/SKILL.md directly from the source checkout. Follow its linked operational documentation. Discover the actual Hermes home, virtualenv, service manager, gateway and reverse proxy; do not assume paths or replace working services. Guide me through the installation and help me choose a least-privilege first key for my intended agents and toolsets (start read-only if unsure), show commands that print credentials for me to run privately, and verify health and a real scoped MCP connection. If remote access is requested, prefer a path-routed /mcp endpoint on the existing Hermes HTTPS hostname, with required OAuth routes, trusted proxy configuration and no exposure of unrelated services. Ask before changing live proxy rules, permissions, restarting the gateway or enabling optional OAuth/OIDC features. Provide a concise verified handover and rollback steps. Do not log or publish secrets.
+
+[Setup skill](skills/setup/SKILL.md) · [Extended reference](docs/README-extended.md) · [Development agent instructions](AGENTS.md)
 
 ## Connect an AI client
 

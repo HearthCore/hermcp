@@ -1,7 +1,7 @@
 """hermcp — H.E.R.MCP: remote MCP server for the Hermes control surface.
 
-Hermes loads this package as a plugin (``register``) that only adds the ``hermes hermcp`` CLI
-command. The server itself runs as its own process: ``python -m hermcp serve``.
+Hermes loads this package as a plugin (``register``) that registers the ``hermes hermcp`` CLI,
+a setup skill and gateway observers. The server runs separately: ``python -m hermcp serve``.
 """
 __version__ = "0.2.0-rc.1"
 
@@ -78,6 +78,15 @@ def _ensure_gateway_watcher() -> None:
 
 
 def register(ctx) -> None:
+    # Native plugin skills are available to active Hermes profiles without copying files
+    # into the user's skills directory. Older hosts retain the direct-file setup route.
+    register_skill = getattr(ctx, "register_skill", None)
+    if callable(register_skill):
+        try:
+            register_skill("setup", Path(__file__).resolve().parent / "skills" / "setup" / "SKILL.md")
+        except Exception:  # noqa: BLE001 - a skill must never break the gateway
+            import logging
+            logging.getLogger("hermcp").exception("setup skill not registered")
     # Approval hooks: observers only (Hermes ignores their return values), they mirror pending/resolved
     # approvals into the inbox so an agent notices from any session. Answering stays with approvals_pending.
     try:
