@@ -220,9 +220,9 @@ keys, and rotate them.
 | [docs/cli-parity.md](../docs/cli-parity.md) · [docs/CLI_INVENTORY.md](../docs/CLI_INVENTORY.md) | CLI to tool parity table, command inventory |
 | [AGENTS.md](../AGENTS.md) | agent-guided setup: start your coding agent here |
 
-## Historical roadmap (superseded)
+## Roadmap
 
-For current priorities see the [0.2.0 roadmap](../README.md#roadmap). This checklist records the earlier design, not outstanding release gates.
+For current priorities see the [main README roadmap](../README.md#roadmap).
 
 - [x] Key store, scopes, audit, meta tools, <!-- tool-counts:readme-roadmap -->146 tools across 18 toolsets<!-- /tool-counts:readme-roadmap -->
 - [x] Single-instance lock, systemd migration path, status/stop/install-service
@@ -237,7 +237,6 @@ For current priorities see the [0.2.0 roadmap](../README.md#roadmap). This check
       to ten entries (configurable through a plugin option), and whoever wants more goes into the
       detail view. Briefly recent "relevant noise" should stay visible for a while — deliberately not
       built yet, the slim attention-only default is the first step.
-The agent-half gateway integration is already verified in live use. A separate `hermes plugins install` route is not required for this release; the supported checkout-and-enable setup remains documented in the [current installation guide](install.md). Both items are retired from the active roadmap.
 
 ## Contributing and security
 
