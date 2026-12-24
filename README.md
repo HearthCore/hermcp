@@ -32,19 +32,30 @@ HermCP is a provider-independent collaboration layer between humans, conversatio
 
 ```mermaid
 flowchart LR
-    subgraph P["Collaboration participants"]
-        direction TB
-        H["Human"]
-        A["Conversational assistant / MCP agent<br/>Dot · Claude · other agents"]
-        B["Another Hermes installation"]
-        H <-->|"Conversation and decisions"| A
-    end
-    M["HermCP<br/>Scoped MCP access<br/>Events · approvals"]
-    E["Target Hermes environment<br/>Agents · sessions<br/>Kanban · workstreams"]
-    A <-->|"MCP"| M
-    B <-->|"MCP"| M
-    M <-->|"Execution and status"| E
+    H["Human"]
+    H <--> D["OpenAI Dots"]
+    H <--> C["Claude.ai Voice"]
+    H <--> A["Other MCP agents<br/>Hermes · Codex · others"]
+    D <--> M["H.E.R.MCP<br/>Scoped requests & results"]
+    C <--> M
+    A <--> M
+    M <--> L["Ledger & Status"]
+    M <--> W["Workstreams"]
+    W --> B["Bot Chats"]
+    W --> R["Runs & Sessions"]
+    W --> J["Cron Jobs"]
+    W --> K["Kanban"]
+    B --> P["Approvals"]
+    R --> P
+    B -.-> E["Native Events<br/>Return Route via HermCP"]
+    R -.-> E
+    J -.-> E
+    K -.-> E
+    P -.-> E
+    E -.-> D
 ```
+
+The workstream grouping illustrates the collaboration model, not a claim that every work type is already a native workstream member. Dotted lines indicate the event return path where the event type and receiving client are supported. Cron-event live acceptance and further workstream lineage remain in progress. Approvals arise during execution and require an independently authorized decision.
 
 A human can collaborate with an assistant in a live conversation while the assistant coordinates work through HermCP. The assistant can also continue coordinating independently within its authorization, or an external agent can initiate an authorized request without an active human conversation. Hermes remains the execution environment; voice and conversational interfaces are supplied by the participating clients.
 
@@ -55,7 +66,7 @@ For example, a ChatGPT Dot might delegate a read-only incident investigation to 
 | Native run and session-turn events | Exact identities, bounded durable delivery, renewal and unsubscribe. See [events](docs/mcp-events-slices.md). |
 | Approvals | A waiting request and its decision history are tracked; only an authorized key can read or decide as scoped. See [approvals](docs/approvals.md). |
 | Kanban | Read, create, specify or decompose tasks; receive exact card updates; inspect bounded attachment metadata and text. |
-| Named chats | Reuse the native chat by name; the actual current session is resolved on each dispatch. |
+| Bot chats (named chats) | Reuse the native chat by name; the actual current session is resolved on each dispatch. |
 | Workstreams | Group explicitly linked runs and cards, subscribe to direct-member updates, and inherit verified native Kanban lineage. |
 | Status | `ledger` and `gateway` provide compact summaries; detailed read paths are available on demand. |
 
