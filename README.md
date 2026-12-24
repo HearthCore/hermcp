@@ -28,26 +28,22 @@ Your self-hosted Hermes installation can run long-lived work, manage profiles, u
 
 ## Live collaboration
 
-A ChatGPT Dot can be your conversational assistant while Hermes remains the self-hosted execution environment. Native MCP Events are particularly useful here: the Dot can authorize and watch a specific task, return to its own conversation, and receive a supported event when work settles. The receiving client then reads the result using its normal scoped tools. The event is **not** permission to execute a new action.
+HermCP is a provider-independent collaboration layer between humans, conversational assistants and self-hosted Hermes agents. You can interact through a ChatGPT Dot, a Claude-based voice or chat assistant, another MCP-compatible agent, or even a separate Hermes installation connected as an MCP client.
 
 ```mermaid
-sequenceDiagram
-    participant H as Human
-    participant D as ChatGPT Dot
-    participant M as HermCP
-    participant A as Hermes agent
-    H->>D: Ask for a bounded task
-    D->>M: Inspect ledger and dispatch
-    M->>A: Start or target an authorized session
-    M-->>D: Actual run/session identity
-    D->>M: Subscribe to exact supported events
-    A-->>M: Record terminal event in Ledger
-    M-->>D: Signed event notification
-    D->>M: Read authorized result by ID
-    D-->>H: Report outcome or ask for approval
+flowchart TB
+    H["Human"]
+    A["Conversational AI / MCP agent<br/>ChatGPT Dot · Claude · other voice or chat agents<br/>another Hermes installation"]
+    M["HermCP<br/>Scoped MCP access · events · approvals"]
+    E["Target Hermes environment<br/>Personal and specialist agents · sessions · Kanban · workstreams"]
+    H <-->|"Conversation and decisions"| A
+    A <-->|"Scoped requests, results and supported event notifications"| M
+    M <-->|"Authorized execution, coordination and status"| E
 ```
 
-An example is asking your Dot to review a service incident, delegate a read-only investigation to a Hermes specialist, and return with the findings. In the meantime you can continue talking to your Dot. Event delivery depends on the client supporting the MCP Events extension; regular MCP reads and polling remain available.
+A human can collaborate with an assistant in a live conversation while the assistant coordinates work through HermCP. The assistant can also continue coordinating independently within its authorization, or an external agent can initiate an authorized request without an active human conversation. Hermes remains the execution environment; voice and conversational interfaces are supplied by the participating clients.
+
+For example, a ChatGPT Dot might delegate a read-only incident investigation to a Hermes specialist, continue the conversation with its human, and receive a supported event when the work settles. A different MCP agent can use the same scoped dispatch, status and result interfaces. Events can resume work only when the receiving client supports the relevant extension; standard MCP reads and polling remain available. An event does not grant permission to execute a new action.
 
 | Capability | What it means in practice |
 |---|---|
