@@ -256,10 +256,25 @@ Use `HERMCP_OAUTH_DCR=1` only if registration is needed; OIDC remains optional a
 
 Use the bundled [setup skill](skills/setup/SKILL.md) as `hermcp:setup` from a Hermes installation with the plugin enabled, or read the same file directly from any source checkout before installation. The agent can discover and guide setup on a separate authorized target host. On older Hermes versions without plugin skill registration, the file remains available directly.
 
-Copy this prompt into your authorized infrastructure or coding agent:
+Start an interactive agent from your source checkout (adjust the path and choose your installed CLI):
+
+```bash
+cd ~/.hermes/plugins/hermcp  # or your own source checkout
+PROMPT='Read skills/setup/SKILL.md and guide me through a secure H.E.R.MCP setup.'
+
+codex "$PROMPT"               # or choose one of the alternatives below
+# claude "$PROMPT"
+# hermes chat -q "$PROMPT"
+# Already installed and enabled in Hermes:
+# hermes chat --skills hermcp:setup -q "$PROMPT"
+```
+
+[Codex CLI](https://developers.openai.com/codex/cli/reference) · [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) · [Hermes CLI](https://github.com/NousResearch/hermes-agent/blob/main/hermes_cli/_parser.py)
+
+For a more detailed starting brief, expand and copy the prompt below:
 
 <details>
-<summary><strong>Copy the agent-guided installation prompt</strong> — setup, scoped key, reverse proxy and verification</summary>
+<summary><h4 align="center">Copy the agent-guided installation prompt</h4></summary>
 
 ```text
 Install and configure H.E.R.MCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation.
