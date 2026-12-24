@@ -93,7 +93,7 @@ Enable and configure the page separately; its view must be exposed only to the i
 
 ## Get started
 
-Choose one of three paths: **[local CLI setup](#1-local-cli-setup)**, **[remote access with your reverse proxy](#2-remote-access-on-your-existing-hermes-hostname)**, or **[agent-guided setup](#3-agent-guided-setup)**.
+Start with **[local CLI setup](#1-local-cli-setup)** and **[choose your key permissions](#2-choose-your-key-permissions)**. For remote connectors, follow **[reverse proxy setup](#3-remote-access-on-your-existing-hermes-hostname)**. Prefer an assistant to guide you? Use **[agent-guided setup](#4-agent-guided-setup)**.
 
 ### 1. Local CLI setup
 
@@ -137,7 +137,68 @@ Local endpoint: `http://127.0.0.1:9230/mcp`. The client must be able to reach it
 
 The gateway's own approval bridge may require an owner-authorized gateway restart after enabling the plugin. Read the [full installation guide](docs/install.md) for user/system service managers, custom paths, auto-restart, migrations and rollback.
 
-### 2. Remote access on your existing Hermes hostname
+### 2. Choose your key permissions
+
+You can create your first key with exactly the access you need. Start with one of these examples; you do not need to create all four keys. Replace example profile names with your own Hermes profiles.
+
+| Permission | What it controls |
+|---|---|
+| `--access read\|write\|admin` | Read-only access, day-to-day operations, or administration. |
+| `--profiles default,researcher` | Allow specific agent profiles (or `--profile researcher` for one strictly bound profile). |
+| `--toolsets chat,status,sessions` | Allow specific toolsets; omitted toolsets are excluded. |
+| `--deny-tools name1,name2` | Exclude individual tools even when their toolset is allowed. |
+| `--expires 30d` | Optional expiry; credentials are issued once and can be rotated or revoked. |
+
+**A. Global administrator** — for trusted owners only, not the default for external connectors:
+
+```bash
+hermes hermcp keys create --name owner-admin --access admin \
+  --profiles '*' --toolsets '*'
+```
+
+Even a global admin does not automatically receive approval, secret-writing, dangerous-action or event-injection privileges. Grant those individually only when required.
+
+**B. Read-only monitoring** — inspect activity, sessions, cron jobs and Kanban without mutation:
+
+```bash
+hermes hermcp keys create --name monitoring --access read \
+  --toolsets status,sessions,cron,kanban --expires 30d
+```
+
+**C. Specific agents** — let a connector message a researcher and coordinate its tasks, but not other profiles:
+
+```bash
+hermes hermcp keys create --name researcher-assistant --access write \
+  --profile researcher --toolsets chat,kanban,sessions,status
+```
+
+For multiple allowed agents, use `--profiles researcher,developer` instead of `--profile`.
+
+**D. Exclude specific toolsets and tools** — allow chat and session work, but no cron, configuration or secret toolsets, and explicitly forbid stopping runs or archiving sessions:
+
+```bash
+hermes hermcp keys create --name restricted-operator --access write \
+  --profiles default,researcher --toolsets chat,sessions,status \
+  --deny-tools chat_run_stop,sessions_archive
+```
+
+**Additional privileges are explicit opt-ins.** `--approvals` enables scoped approval access (the access tier still controls whether the key can answer); `--secrets-write`, `--allow-dangerous`, `--inbox-push` and `--approvals-always` cover separate sensitive capabilities. Leave them disabled unless the use case requires them. Permanent approval decisions also require admin access.
+
+Review and change the permissions later without creating a new secret:
+
+```bash
+hermes hermcp keys list
+hermes hermcp keys show restricted-operator
+hermes hermcp keys scopes restricted-operator \
+  --access read --toolsets status,sessions --no-approvals
+hermes hermcp keys policy
+```
+
+`keys scopes` updates the existing key in place. Toolset and deny-tool lists replace their respective previous lists when supplied. Check the effective scopes before connecting a client. OAuth consent inherits the selected key's scopes rather than bypassing them.
+
+[Full permission and key lifecycle reference](docs/keys-and-scopes.md) · [Profile-bound policy](docs/profile-bound-keys.md) · [CLI reference](docs/cli.md)
+
+### 3. Remote access on your existing Hermes hostname
 
 Use your existing trusted HTTPS reverse proxy. Where you already publish Hermes Webapp, **prefer the same hostname** with a separate path-routed MCP backend. You do not need a new domain or a second Hermes instance.
 
@@ -163,11 +224,11 @@ The proxy must be able to reach the listener (same host or a secure/private rout
 
 Use `HERMCP_OAUTH_DCR=1` only if registration is needed; OIDC remains optional and separately configured. The [deployment guide](docs/deployment.md) explains path routing, TLS, trusted proxies and verification, with a Pangolin/Traefik example. [OAuth/OIDC configuration](docs/oauth.md) covers exact callbacks and identity mapping.
 
-### 3. Agent-guided setup
+### 4. Agent-guided setup
 
 Open a coding assistant in the Hermes environment, or copy this prompt into your authorized infrastructure agent:
 
-> Install and configure HermCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation. First read AGENTS.md, README.md, docs/install.md, docs/deployment.md and docs/oauth.md. Discover the actual Hermes home, virtualenv, service manager, gateway and reverse proxy; do not assume paths or replace working services. Guide me through the installation with a narrow read-only first key, show commands that print credentials for me to run privately, and verify health and a real scoped MCP connection. If remote access is requested, prefer a path-routed /mcp endpoint on the existing Hermes HTTPS hostname, with required OAuth routes, trusted proxy configuration and no exposure of unrelated services. Ask before changing live proxy rules, permissions, restarting the gateway or enabling optional OAuth/OIDC features. Provide a concise verified handover and rollback steps. Do not log or publish secrets.
+> Install and configure HermCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation. First read AGENTS.md, README.md, docs/install.md, docs/deployment.md and docs/oauth.md. Discover the actual Hermes home, virtualenv, service manager, gateway and reverse proxy; do not assume paths or replace working services. Guide me through the installation and help me choose a least-privilege first key for my intended agents and toolsets (start read-only if unsure), show commands that print credentials for me to run privately, and verify health and a real scoped MCP connection. If remote access is requested, prefer a path-routed /mcp endpoint on the existing Hermes HTTPS hostname, with required OAuth routes, trusted proxy configuration and no exposure of unrelated services. Ask before changing live proxy rules, permissions, restarting the gateway or enabling optional OAuth/OIDC features. Provide a concise verified handover and rollback steps. Do not log or publish secrets.
 
 [Extended setup reference](docs/README-extended.md) · [AGENTS.md](AGENTS.md)
 
