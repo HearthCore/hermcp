@@ -1,9 +1,6 @@
-# H.E.R.MCP (Claude-Code-Plugin)
+# H.E.R.MCP for Claude Code
 
-SessionStart-Hook: beim Start einer Claude-Code-Session holt er einmal
-`ledger` vom H.E.R.MCP und legt eine kompakte Zusammenfassung als Kontext ab
-(Verdict, laufende Runs des Key-Profils, Aufmerksamkeitszahlen, nächster Schritt).
-Nur lesend, keine Secrets im Plugin.
+The SessionStart hook fetches `ledger` from H.E.R.MCP once when a Claude Code session starts and adds a compact summary to the session context: verdict, running runs within the key's allowed profiles, attention counts and the suggested next step. The hook is read-only and stores no secrets in the plugin.
 
 ## Installation
 
@@ -12,31 +9,30 @@ Nur lesend, keine Secrets im Plugin.
 /plugin install hermcp@hermcp
 ```
 
-Danach `/reload-plugins` oder eine neue Session starten.
+Then run `/reload-plugins` or start a new session.
 
-## Konfiguration (nur Umgebungsvariablen)
+## Configuration (environment variables only)
 
 ```bash
-export HERMCP_API_KEY='hmcp_...'               # read-Key, Toolsets status (und inbox)
-export HERMCP_URL='https://<dein-host>/mcp'    # optional, Standard: http://127.0.0.1:9230/mcp
+export HERMCP_API_KEY='hmcp_...'              # Read-only key, status (and inbox) toolsets
+export HERMCP_URL='https://<your-host>/mcp'   # Optional; default: http://127.0.0.1:9230/mcp
 ```
 
-Den Key legst du lokal an, er gehört nicht ins Repo oder in Plugin-Dateien:
+Create the key locally; never commit it to the repository or plugin files:
 
 ```bash
 hermes hermcp keys create --name claude-hermcp-status --access read --toolsets status,inbox --expires 30d
 ```
 
-Ohne `HERMCP_API_KEY` tut der Hook nichts. Bei Fehlern (H.E.R.MCP nicht erreichbar,
-Timeout, unerwartete Antwort) gibt er nichts aus und endet mit Exit 0.
+Without `HERMCP_API_KEY`, the hook does nothing. If H.E.R.MCP is unreachable, the request times out or the response is unexpected, the hook produces no output and exits with status 0.
 
-## Testen
+## Testing
 
-1. Ohne Key: `HERMCP_API_KEY= python3 claude-plugin/scripts/session_start.py; echo $?` → keine Ausgabe, `0`.
-2. Mit Key: `python3 claude-plugin/scripts/session_start.py` → eine JSON-Zeile mit `hookSpecificOutput.additionalContext`.
-3. Neue Session starten und fragen: „Was steht im hermcp-Status?“
+1. Without a key: `HERMCP_API_KEY= python3 claude-plugin/scripts/session_start.py; echo $?` → no hook output, exit status `0`.
+2. With a key: `python3 claude-plugin/scripts/session_start.py` → one JSON line containing `hookSpecificOutput.additionalContext`.
+3. Start a new session and ask: “What is the H.E.R.MCP status?”
 
-## Hinweise
+## Notes
 
-- Der Hook nutzt das MCP-Protokoll direkt (Streamable HTTP, nur Python-Standardbibliothek).
-- Das Plugin ist ein Entwurf (0.1.0). Die Ausgabe kann sich noch ändern.
+- The hook uses the MCP protocol directly (Streamable HTTP, Python standard library only).
+- The plugin is a draft (0.1.0). Its output may still change.
