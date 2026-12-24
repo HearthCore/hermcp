@@ -31,14 +31,19 @@ Your self-hosted Hermes installation can run long-lived work, manage profiles, u
 HermCP is a provider-independent collaboration layer between humans, conversational assistants and self-hosted Hermes agents. You can interact through a ChatGPT Dot, a Claude-based voice or chat assistant, another MCP-compatible agent, or even a separate Hermes installation connected as an MCP client.
 
 ```mermaid
-flowchart TB
-    H["Human"]
-    A["Conversational AI / MCP agent<br/>ChatGPT Dot · Claude · other voice or chat agents<br/>another Hermes installation"]
-    M["HermCP<br/>Scoped MCP access · events · approvals"]
-    E["Target Hermes environment<br/>Personal and specialist agents · sessions · Kanban · workstreams"]
-    H <-->|"Conversation and decisions"| A
-    A <-->|"Scoped requests, results and supported event notifications"| M
-    M <-->|"Authorized execution, coordination and status"| E
+flowchart LR
+    subgraph P["Collaboration participants"]
+        direction TB
+        H["Human"]
+        A["Conversational assistant / MCP agent<br/>Dot · Claude · other agents"]
+        B["Another Hermes installation"]
+        H <-->|"Conversation and decisions"| A
+    end
+    M["HermCP<br/>Scoped MCP access<br/>Events · approvals"]
+    E["Target Hermes environment<br/>Agents · sessions<br/>Kanban · workstreams"]
+    A <-->|"MCP"| M
+    B <-->|"MCP"| M
+    M <-->|"Execution and status"| E
 ```
 
 A human can collaborate with an assistant in a live conversation while the assistant coordinates work through HermCP. The assistant can also continue coordinating independently within its authorization, or an external agent can initiate an authorized request without an active human conversation. Hermes remains the execution environment; voice and conversational interfaces are supplied by the participating clients.
