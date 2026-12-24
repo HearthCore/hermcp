@@ -139,40 +139,70 @@ The gateway's own approval bridge may require an owner-authorized gateway restar
 
 ### 2. Choose your key permissions
 
-Choose one starting point for your connector. You only need one key; tailor it to your intended access.
+Give every connected client its own scoped key. Choose the permissions for its actual job rather than granting global admin access by default.
+
+#### Example: Project Orchestrator
+
+An assistant coordinating development (e.g. a Dot, Claude or another MCP agent) needs to talk to Hermes specialists, dispatch and track tasks, inspect results and handle authorized approvals. It does not need to administer the host or modify credentials.
+
+| Toolsets | Purpose |
+|---|---|
+| `status`, `profiles` | Understand current work and find available agents. |
+| `chat`, `sessions` | Delegate to specialists, reuse Bot Chats and read results. |
+| `kanban`, `inbox` | Coordinate tasks, follow progress and receive feedback. |
+| `approvals` | Discover and handle authorized approval requests. |
+
+```bash
+hermes hermcp keys create --name project-orchestrator --access write \
+  --profiles '*' \
+  --toolsets status,profiles,chat,sessions,kanban,inbox,approvals \
+  --approvals --deny-tools profiles_describe,sessions_archive
+```
+
+This example deliberately allows all profiles for cross-agent coordination and native Kanban triage. Narrow the profile scope for smaller teams; some global operations then become unavailable. The deny-list blocks selected profile/session modifications. No admin, secret-writing, dangerous-action, inbox-push or permanent-approval opt-ins are granted.
+
+<details>
+<summary><strong>When would an orchestrator need more toolsets?</strong></summary>
+
+| Additional toolsets | When to consider them |
+|---|---|
+| `cron` | Scheduling, monitoring and operating routine jobs. Write scope also permits job changes; grant this only when needed. |
+| `plugins`, `mcp`, `skills`, `tools`, `config` | Maintaining the Hermes installation and its integrations, rather than coordinating project work. |
+| `ops`, `models`, `providers`, `config` | Infrastructure troubleshooting, model routing and gateway/provider management. Some operations require admin. |
+| `admin`, `memory` | Specific key/audit administration or memory management mandates, not a normal orchestrator requirement. |
+
+Delegation uses the chat and Kanban tools, not a separate delegation toolset. Choose additional access deliberately and use explicit denials for individual tools when a toolset is too broad. External services such as a Git hosting provider still require their own authorized connections.
+
+</details>
+
+#### Other key profile ideas
 
 | Key profile | Access | Scope |
 |---|---|---|
 | **Global admin** | Admin | All agents and toolsets; trusted owners only |
 | **Read-only monitoring** | Read | Status, sessions, cron and Kanban; expires after 30 days |
 | **Specific agent** | Write | One agent's chat, Kanban, sessions and status |
-| **Restricted operator** | Write | Selected agents and toolsets; individual tools denied |
 
 <details>
-<summary><strong>CLI examples for all four key profiles</strong></summary>
+<summary><strong>CLI examples for these profiles</strong></summary>
 
 ```bash
-# A. Global administrator
+# Global administrator
 hermes hermcp keys create --name owner-admin --access admin \
   --profiles '*' --toolsets '*'
 
-# B. Read-only monitoring
+# Read-only monitoring
 hermes hermcp keys create --name monitoring --access read \
   --toolsets status,sessions,cron,kanban --expires 30d
 
-# C. One strictly bound agent (replace researcher with your agent)
+# One strictly bound agent (replace researcher with your agent)
 hermes hermcp keys create --name researcher-assistant --access write \
   --profile researcher --toolsets chat,kanban,sessions,status
-
-# D. Scoped operator, excluding unwanted toolsets and individual tools
-hermes hermcp keys create --name restricted-operator --access write \
-  --profiles default,researcher --toolsets chat,sessions,status \
-  --deny-tools chat_run_stop,sessions_archive
 ```
 
 </details>
 
-**Customize your permissions**
+#### Customize and manage any key
 
 | Option | Controls |
 |---|---|
@@ -197,8 +227,8 @@ hermes hermcp keys create --name restricted-operator --access write \
 
 ```bash
 hermes hermcp keys list
-hermes hermcp keys show restricted-operator
-hermes hermcp keys scopes restricted-operator \
+hermes hermcp keys show project-orchestrator
+hermes hermcp keys scopes project-orchestrator \
   --access read --toolsets status,sessions --no-approvals
 hermes hermcp keys policy
 ```
