@@ -139,52 +139,61 @@ The gateway's own approval bridge may require an owner-authorized gateway restar
 
 ### 2. Choose your key permissions
 
-You can create your first key with exactly the access you need. Start with one of these examples; you do not need to create all four keys. Replace example profile names with your own Hermes profiles.
+Choose one starting point for your connector. You only need one key; tailor it to your intended access.
 
-| Permission | What it controls |
-|---|---|
-| `--access read\|write\|admin` | Read-only access, day-to-day operations, or administration. |
-| `--profiles default,researcher` | Allow specific agent profiles (or `--profile researcher` for one strictly bound profile). |
-| `--toolsets chat,status,sessions` | Allow specific toolsets; omitted toolsets are excluded. |
-| `--deny-tools name1,name2` | Exclude individual tools even when their toolset is allowed. |
-| `--expires 30d` | Optional expiry; credentials are issued once and can be rotated or revoked. |
+| Key profile | Access | Scope |
+|---|---|---|
+| **Global admin** | Admin | All agents and toolsets; trusted owners only |
+| **Read-only monitoring** | Read | Status, sessions, cron and Kanban; expires after 30 days |
+| **Specific agent** | Write | One agent's chat, Kanban, sessions and status |
+| **Restricted operator** | Write | Selected agents and toolsets; individual tools denied |
 
-**A. Global administrator** — for trusted owners only, not the default for external connectors:
+<details>
+<summary><strong>CLI examples for all four key profiles</strong></summary>
 
 ```bash
+# A. Global administrator
 hermes hermcp keys create --name owner-admin --access admin \
   --profiles '*' --toolsets '*'
-```
 
-Even a global admin does not automatically receive approval, secret-writing, dangerous-action or event-injection privileges. Grant those individually only when required.
-
-**B. Read-only monitoring** — inspect activity, sessions, cron jobs and Kanban without mutation:
-
-```bash
+# B. Read-only monitoring
 hermes hermcp keys create --name monitoring --access read \
   --toolsets status,sessions,cron,kanban --expires 30d
-```
 
-**C. Specific agents** — let a connector message a researcher and coordinate its tasks, but not other profiles:
-
-```bash
+# C. One strictly bound agent (replace researcher with your agent)
 hermes hermcp keys create --name researcher-assistant --access write \
   --profile researcher --toolsets chat,kanban,sessions,status
-```
 
-For multiple allowed agents, use `--profiles researcher,developer` instead of `--profile`.
-
-**D. Exclude specific toolsets and tools** — allow chat and session work, but no cron, configuration or secret toolsets, and explicitly forbid stopping runs or archiving sessions:
-
-```bash
+# D. Scoped operator, excluding unwanted toolsets and individual tools
 hermes hermcp keys create --name restricted-operator --access write \
   --profiles default,researcher --toolsets chat,sessions,status \
   --deny-tools chat_run_stop,sessions_archive
 ```
 
-**Additional privileges are explicit opt-ins.** `--approvals` enables scoped approval access (the access tier still controls whether the key can answer); `--secrets-write`, `--allow-dangerous`, `--inbox-push` and `--approvals-always` cover separate sensitive capabilities. Leave them disabled unless the use case requires them. Permanent approval decisions also require admin access.
+</details>
 
-Review and change the permissions later without creating a new secret:
+**Customize your permissions**
+
+| Option | Controls |
+|---|---|
+| `--access` | `read` / `write` / `admin` |
+| `--profile` / `--profiles` | One strictly bound agent / allowed agent list |
+| `--toolsets` | Allowed toolsets; omitted toolsets are excluded |
+| `--deny-tools` | Explicitly blocked individual tools (overrides the allowlist) |
+| `--expires` | Optional expiry, e.g. `30d` |
+
+> Even global admin does not automatically grant approval access, secret writes, dangerous actions, inbox event injection or permanent approval decisions. These require explicit opt-ins; permanent decisions also require admin access. OAuth inherits the selected key's scopes.
+
+<details>
+<summary><strong>Optional privileges and managing existing keys</strong></summary>
+
+| Flag | Additional permission |
+|---|---|
+| `--approvals` | Scoped approval access; the access tier controls decisions |
+| `--secrets-write` | Write-only secret tools |
+| `--allow-dangerous` | Explicitly sensitive or irreversible tools |
+| `--inbox-push` | Deliver events into the inbox |
+| `--approvals-always` | Permanent approval decisions; requires admin |
 
 ```bash
 hermes hermcp keys list
@@ -194,9 +203,11 @@ hermes hermcp keys scopes restricted-operator \
 hermes hermcp keys policy
 ```
 
-`keys scopes` updates the existing key in place. Toolset and deny-tool lists replace their respective previous lists when supplied. Check the effective scopes before connecting a client. OAuth consent inherits the selected key's scopes rather than bypassing them.
+Scope changes keep the existing token valid. Lists passed to `keys scopes` replace their respective previous lists. Check effective scopes before connecting; rotate or revoke credentials when needed.
 
-[Full permission and key lifecycle reference](docs/keys-and-scopes.md) · [Profile-bound policy](docs/profile-bound-keys.md) · [CLI reference](docs/cli.md)
+</details>
+
+[Full key and scope reference](docs/keys-and-scopes.md) · [Profile-bound policy](docs/profile-bound-keys.md) · [CLI reference](docs/cli.md)
 
 ### 3. Remote access on your existing Hermes hostname
 
