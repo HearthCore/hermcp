@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml/badge.svg)](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release candidate](https://img.shields.io/badge/preview-0.2.0--rc.1-orange.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.2.0-green.svg)](CHANGELOG.md)
 
 **H.E.R.MCP (Hermes Environment Remote MCP)** connects your personal or specialist Hermes agents to MCP clients, without giving those clients direct shell access to the host. Ask from ChatGPT, your Dot, Claude, Codex or another compatible client; Hermes does the authorized work on your own infrastructure.
 
-> **0.2.0 release candidate — documentation preview.** This is a proposed version, not a published release. The project's current interfaces and limitations are documented below. H.E.R.MCP is an independent community project, not affiliated with or endorsed by Nous Research or OpenAI.
+> **H.E.R.MCP 0.2.0.** The current interfaces and limitations are documented below. This is an independent community project, not affiliated with or endorsed by Nous Research or OpenAI.
 
 <p align="center">
   <img src="docs/architecture.svg" alt="H.E.R.MCP architecture: client, optional TLS proxy, and self-hosted Hermes trust boundaries, scoped authorization, execution and native event return paths" width="900">
@@ -309,7 +309,7 @@ The server runs Streamable HTTP MCP at `/mcp`. Use a securely published URL such
 | ChatGPT private connector or Dot | OAuth 2.1 using supported MCP connector setup. Optional Dynamic Client Registration (DCR) and OIDC sign-in as described below. Native MCP Events when supported by the client. |
 | Claude.ai / Claude Desktop | OAuth connector or supported bearer configuration; see the integration guide. |
 | Codex / Cursor / scripts | Streamable HTTP with a scoped bearer key, or supported OAuth client flow. |
-| Claude Code | Bundled optional SessionStart plugin that reads the compact Ledger context. |
+| Claude Code | [Optional SessionStart plugin](claude-plugin/README.md) that reads the compact Ledger context. |
 
 **Three distinct authentication concepts**
 
@@ -359,6 +359,10 @@ Start with the guide that fits what you need.
 | Discover exact tools | [Tool surface](docs/tool-surface.md) · [Schemas](docs/tools.html) |
 | Find every technical detail | [Extended README and documentation index](docs/README-extended.md) |
 | Develop and contribute | [Development](docs/development.md) · [Design contract](docs/DESIGN.md) · [Contributing](CONTRIBUTING.md) |
+
+## Upgrading from 0.1.x
+
+The status interface is smaller: `hermes_status` is replaced by `ledger`; `hermes_health`, `status_gateway` and `status_version` are replaced by `gateway` ([#152](https://github.com/HearthCore/hermcp/issues/152), [#153](https://github.com/HearthCore/hermcp/issues/153)). There are no aliases. Update callers, re-check explicit denies and refresh the client's tool discovery; existing key scopes and OAuth authorization remain separate from the advertised surface. Review the [deployment and rollback guide](docs/deployment.md) before upgrading an existing installation. No gateway restart should be taken for granted.
 
 ## Roadmap
 

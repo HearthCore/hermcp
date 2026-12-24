@@ -35,4 +35,4 @@ Without `HERMCP_API_KEY`, the hook does nothing. If H.E.R.MCP is unreachable, th
 ## Notes
 
 - The hook uses the MCP protocol directly (Streamable HTTP, Python standard library only).
-- The plugin is a draft (0.1.0). Its output may still change.
+- This read-only companion is versioned alongside H.E.R.MCP (0.2.0). Its context output may evolve in later releases.

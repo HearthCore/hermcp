@@ -21,9 +21,10 @@ BANNER = "> **Historical research draft — superseded.**"
 # and those are neither drafts this repository ships nor docs a reader of it lands on.
 DRAFTS = [p for p in tracked_files("docs/prep/*.md") if p.name != "README.md"]
 # Shipped docs that a reader may land on. CHANGELOG.md is a historical record and keeps its own
-# links to the paths a commit touched, so it is not part of this check.
+# links to the paths a commit touched, so it is not part of this check. The preserved pre-0.2.0
+# changelog is the same historical record, not current operational guidance.
 SHIPPED = [PLUGIN / "README.md", PLUGIN / "AGENTS.md", PLUGIN / "CONTRIBUTING.md",
-           *tracked_files("docs/*.md")]
+           *[p for p in tracked_files("docs/*.md") if p.name != "CHANGELOG-pre-0.2.0.md"]]
 
 
 def _banner_block(text: str) -> str:

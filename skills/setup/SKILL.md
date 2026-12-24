@@ -75,7 +75,7 @@ HERMCP_PORT=9230
 HERMCP_TRUSTED_PROXIES=<exact-trusted-proxy-IP>
 ```
 
-Use the [deployment guide](../../docs/deployment.md) for actual proxy rules, trusted forwarding, loopback/private routing, TLS, supported service managers and rollback. Preserve original Host, scheme and authorization headers. Do not publish the health endpoint, experimental Ledger UI or unrelated services by default. Keep authentication in H.E.R.MCP; avoid proxy login pages intercepting MCP bearer/OAuth routes. Do not use wildcard host allowlists, open binds or broadly trusted proxy addresses as shortcuts.
+Use the [deployment guide](../../docs/deployment.md) for actual proxy rules, trusted forwarding, loopback/private routing, TLS, supported service managers and rollback. Preserve original Host, scheme and authorization headers. The boolean `HERMCP_TRUST_PROXY` is deprecated and has no effect; use the explicit trusted proxy list instead. Do not publish the health endpoint, experimental Ledger UI or unrelated services by default. Keep authentication in H.E.R.MCP; avoid proxy login pages intercepting MCP bearer/OAuth routes. Do not use wildcard host allowlists, open binds or broadly trusted proxy addresses as shortcuts.
 
 Choose the client's supported mechanism:
 

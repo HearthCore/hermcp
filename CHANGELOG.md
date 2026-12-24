@@ -6,12 +6,11 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
-- Documentation and version review for the proposed 0.2.0 release candidate. No release tag or publication has been made.
-- Added the bundled `hermcp:setup` skill for native Hermes plugin discovery and direct use from a source checkout; separated development instructions from operational setup. [#185](https://github.com/HearthCore/hermcp/pull/185).
-
-## [0.2.0-rc.1] — proposed
+## [0.2.0]
 
 ### Release highlights
+
+- **Human and agent onboarding:** new architecture and setup guides, scoped-key examples, copyable prompts and the bundled `hermcp:setup` skill with native registration plus a source-checkout path. Claude Code companion documentation and version aligned. [#185](https://github.com/HearthCore/hermcp/pull/185).
 
 - **Event-driven collaboration:** native MCP event subscriptions, persistent signed delivery, exact run/session/card/approval selectors and workstream updates.
 - **Connect and authorize:** OAuth 2.1, optional dynamic client registration and native Hermes OIDC sign-in, alongside existing scoped bearer access.

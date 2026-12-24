@@ -1,7 +1,7 @@
 {
   "name": "hermcp",
-  "version": "0.1.0",
-  "description": "Beim Session-Start einen kurzen, read-only hermcp-Status (ledger) als Kontext einspielen.",
+  "version": "0.2.0",
+  "description": "Add a compact, read-only H.E.R.MCP Ledger summary to the session context.",
   "author": {
     "name": "HearthCore"
   },

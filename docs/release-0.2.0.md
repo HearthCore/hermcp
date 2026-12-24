@@ -1,11 +1,11 @@
-# H.E.R.MCP 0.2.0-rc.1 — maintainer review
+# H.E.R.MCP 0.2.0 — maintainer review
 
-**Status: draft, no tag, no published release and no deployment.** Source baseline: [main at 19eb220](https://github.com/HearthCore/hermcp/commit/19eb220f0e97ab2d393e0edeeb0ae99ff0142f79).
+**Release preparation: publication and deployment are separate actions.** Source baseline: [main at 19eb220](https://github.com/HearthCore/hermcp/commit/19eb220f0e97ab2d393e0edeeb0ae99ff0142f79).
 
 ## Editorial review
 
 - [ ] Approve the landing-page structure and public-facing wording.
-- [ ] Review the three onboarding paths: local CLI, existing-hostname reverse proxy, agent-guided prompt.
+- [ ] Review local CLI, scoped-key profiles, existing-hostname reverse proxy and agent-guided setup.
 - [ ] Confirm examples and permissions with a clean isolated installation. Replace illustrative CLI outcomes with sanitized actual output where useful (never display a real key).
 - [ ] Review OAuth/DCR and OIDC connector walkthrough; verify native events with an authorized supported Dot/client.
 - [ ] Ensure every current feature is distinguished from a partial implementation or future roadmap.
@@ -29,7 +29,7 @@ The initial draft includes a conceptual event sequence and proxy-routing diagram
 ## Release gate
 
 - [ ] Maintainer accepts documentation and proposed version identifier.
-- [ ] Confirm version metadata and the separate Claude Code plugin version policy. Do not silently publish tags or releases.
+- [ ] Confirm version metadata and the aligned Claude Code companion version (0.2.0). Do not silently publish tags or releases.
 - [ ] Full CI green on exact final head; run supported client/installation acceptance as needed.
 - [ ] Resolve or explicitly document outstanding acceptance in [#121](https://github.com/HearthCore/hermcp/issues/121) and [#143](https://github.com/HearthCore/hermcp/issues/143); do not claim all runtime configurations qualify.
 - [ ] Confirm migration guidance for removed status tool names and compatible deployments.
