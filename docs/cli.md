@@ -7,7 +7,7 @@ Every command, the day-to-day ones, and the exit-code contract.
 ---
 
 `hermes plugins enable hermcp` registers one sub-command, `hermes hermcp`, on the Hermes CLI. It is
-the canonical way to drive hermcp on the host — same code, same flags as `python -m hermcp`, but
+the canonical way to drive H.E.R.MCP on the host — same code, same flags as `python -m hermcp`, but
 without `cd`-ing into the plugin directory or hunting for the right interpreter. Print any level with
 `--help`:
 
@@ -24,7 +24,7 @@ hermes hermcp keys scopes --help
 | `hermes hermcp stop [--force]` | Stop the instance holding the lock; asks systemd when the unit manages it. `--force` signals a systemd-managed pid directly. |
 | `hermes hermcp install-service [--enable-now] [--dry-run] [--out PATH] [--no-auto-restart]` | Write the systemd units (`hermcp.service` + `hermcp-restart.path`/`.service`), `daemon-reload`, do not start unless `--enable-now`. |
 | `hermes hermcp doctor` | Install check: imports, permissions, key store, unit, proxy/allowlist, Ledger exposure, api_server keys per profile. `[warn]` is advice, exit 1 is a hard failure. |
-| `hermes hermcp selftest [--profiles a,b] [--json] [--skip-slow]` | Compare hermcp's answers with fresh-process references for every profile. Read-only; exit 1 on any FAIL. |
+| `hermes hermcp selftest [--profiles a,b] [--json] [--skip-slow]` | Compare H.E.R.MCP's answers with fresh-process references for every profile. Read-only; exit 1 on any FAIL. |
 | `hermes hermcp docs [--out PATH]` | Regenerate `docs/tools.html` from the live registry and rewrite the generated catalog counts in `README.md` and `docs/tool-surface.md` (also refreshed on every server start). |
 | `hermes hermcp oauth init [--client-id ID] [--rotate]` | Create the static OAuth client for Claude.ai; secret shown once. `--rotate` invalidates every issued token. |
 | `hermes hermcp oauth status` | Client id, token counts. |

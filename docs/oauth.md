@@ -1,4 +1,4 @@
-# OAuth 2.1 for hermcp — concrete spec
+# OAuth 2.1 for H.E.R.MCP — concrete spec
 
 This is the authoritative implementation spec for `hermcp`'s OAuth 2.1 authorization
 server + protected-resource layer. Every claim below is grounded in one of three sources
@@ -16,7 +16,7 @@ coexist, exactly as in the reference implementation:
 
 ---
 
-## 1. Endpoints hermcp must expose
+## 1. Endpoints H.E.R.MCP must expose
 
 | Method | Path | Purpose | Request fields | Response |
 |---|---|---|---|---|
@@ -75,7 +75,7 @@ Not every client parses it, so the well-known paths are still served directly.
   `HERMCP_OAUTH_REDIRECT_URIS` before it registers.
 
   Setting `HERMCP_OAUTH_REDIRECT_URIS` replaces the defaults entirely, so list every callback
-  you need, comma-separated. It is read at start: after a change, restart hermcp. The client id
+  you need, comma-separated. It is read at start: after a change, restart H.E.R.MCP. The client id
   and secret stay the same, so connectors keep working without being rebuilt.
 - `scope` must be `hermes`, `response_types` must be `["code"]`, `grant_types` may only be
   `authorization_code` and `refresh_token`. Bodies over 16 KiB get `413`.
@@ -106,7 +106,7 @@ Mandatory fields are `issuer`, `authorization_endpoint`, `token_endpoint`. Serve
 ```
 
 Critical detail (reference impl `server.py:build_http_app`): the SDK's default metadata
-advertises `["client_secret_post", "client_secret_basic"]`. hermcp accepts both for confidential
+advertises `["client_secret_post", "client_secret_basic"]`. H.E.R.MCP accepts both for confidential
 clients (`client_secret_basic`: HTTP Basic with form-urlencoded id and secret, RFC 6749 §2.3.1;
 `client_secret_post`: id and secret in the body), and `none` only for registered public clients
 when DCR is on. Only one method per request: a Basic header together with a body `client_secret`
@@ -151,14 +151,14 @@ host-scoped (`resource` = `<issuer>/`) and path-scoped (`resource` = `<issuer>/m
 Opaque random strings, `secrets.token_urlsafe(32)` (~256 bits). Never JWTs — the reference
 impl and the SDK's storage both use opaque tokens.
 
-### Storage location (server-side, hermcp)
+### Storage location (server-side, H.E.R.MCP)
 Two defensible options, pick one and document it:
 
 - **In-memory (reference default).** Dicts keyed by token value. Survives nothing; a restart
   forces every client to re-auth. This is the reference impl's explicit trade-off: tokens
   evaporate, clients re-auth in seconds (Claude re-runs the flow because `client_id`/
   `client_secret` are saved in the connector UI). Simplest, no secret-at-rest problem.
-- **Durable (recommended for hermcp if unattended).** Persist `{token_hash, client_id,
+- **Durable (recommended for H.E.R.MCP if unattended).** Persist `{token_hash, client_id,
   scopes, resource, expires_at, refresh_hash}` in a 0600 SQLite/file. Store **SHA-256
   hashes** of access and refresh tokens, not the raw values — a DB read should not let an
   attacker mint auth. This survives restart so Codex/Cursor/Claude connections don't drop.
@@ -188,7 +188,7 @@ files 0600):
 - `<server>.client.json` — `OAuthClientInformationFull`: `{client_id, redirect_uris,
   grant_types, response_types, token_endpoint_auth_method, scope, client_name}`.
 
-hermcp doesn't have to reproduce these files; this is only relevant if we want hermcp's
+H.E.R.MCP doesn't have to reproduce these files; this is only relevant if we want H.E.R.MCP's
 output to be directly consumable by a Hermes instance acting as a client.
 
 ---
@@ -214,7 +214,7 @@ Two working patterns from the field:
 - **Reference impl (single key).** `scopes=[]`, one static client, one `HERMES_API_KEY`. The
   token is a pure gate; the underlying key decides everything. Simplest, sufficient for a
   personal bridge.
-- **hermcp (multi-key recommendation).** Keep a `client_id -> hmcp_key` table. At `/token`
+- **H.E.R.MCP (multi-key recommendation).** Keep a `client_id -> hmcp_key` table. At `/token`
   time, set the minted token's `scope` to exactly the scopes that hmcp key is authorized for
   (e.g. `hermes` or a finer list like `hermes:cron hermes:read`). On `/mcp`, resolve the
   access token → hmcp key → scopes, and reject tools outside that set. This gives
@@ -298,8 +298,8 @@ INFO audit line.
 1. **In-memory vs durable tokens.** In-memory (reference default) = restart forces every
    client to re-auth; Claude re-auths in seconds because creds are saved in the connector.
    Durable = better for an unattended gateway but stores secret material at rest.
-   *Recommendation:* durable with hashed tokens + rotating refresh tokens for hermcp, since
-   hermcp's whole point is unattended remote control.
+   *Recommendation:* durable with hashed tokens + rotating refresh tokens for H.E.R.MCP, since
+   H.E.R.MCP's whole point is unattended remote control.
 2. **Scope granularity.** `scopes=[]` + one key is simplest but gives every connector full
    key power. A `client_id -> hmcp_key -> scopes` table gives least-privilege at modest cost.
    *Recommendation:* start with one key + `hermes` scope; add the table only when a second
@@ -311,7 +311,7 @@ INFO audit line.
    connector that was bound to it.
 4. **Session revocation / refresh deadlock.** If a provider revokes the grant server-side,
    `invalid_grant` on refresh is terminal — re-auth, don't loop. This is a provider
-   behaviour; for hermcp (self-hosted) it won't happen, but the *client* side (Claude) can
+   behaviour; for H.E.R.MCP (self-hosted) it won't happen, but the *client* side (Claude) can
    still drop its session. *Recommendation:* keep the static bearer path as the durable
    fallback for the user's own automation.
 5. **`iss` parameter (RFC 9207).** Advertise
@@ -319,7 +319,7 @@ INFO audit line.
    `/authorize` redirect; the SDK client validates it. Hermes already tolerates servers that
    advertise-then-omit for specific issuers. *Recommendation:* include `iss`, it costs
    nothing and hardens against mix-up.
-6. **DNS rebinding / host allowlist.** The SDK enforces a DNS-rebinding host check. hermcp
+6. **DNS rebinding / host allowlist.** The SDK enforces a DNS-rebinding host check. H.E.R.MCP
    must pass its public hostname(s) into `TransportSecuritySettings(allowed_hosts=...)` or
    requests from the tunnel domain are rejected. *Recommendation:* add `MCP_ALLOWED_HOSTS`
    env config (reference impl does this).
@@ -376,7 +376,7 @@ RFC 8707 (resource indicators), RFC 6749 (token endpoint), RFC 7636 (PKCE), RFC 
 
 ## Claude.ai connector (OAuth 2.1)
 
-Claude.ai custom connectors speak OAuth, not static bearer tokens. hermcp is a confidential-client
+Claude.ai custom connectors speak OAuth, not static bearer tokens. H.E.R.MCP is a confidential-client
 authorization server built on the MCP SDK's auth module: PKCE `S256` mandatory, exact redirect
 allowlist (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`),
 `client_secret_post` only, no dynamic client registration, opaque tokens stored as SHA-256
@@ -408,24 +408,24 @@ token; `oauth revoke-all` only drops the tokens.
 
 ## Optional Hermes self-hosted OIDC sign-in
 
-HermCP can offer OIDC as an additional sign-in button on the existing connector consent page.
+H.E.R.MCP can offer OIDC as an additional sign-in button on the existing connector consent page.
 It uses Hermes' native self-hosted provider and configuration; it is **not** a replacement for
-HermCP's downstream OAuth server, existing `hmcp_` key consent or direct bearer authentication.
+H.E.R.MCP's downstream OAuth server, existing `hmcp_` key consent or direct bearer authentication.
 
 1. Configure the Hermes Webapp self-hosted OIDC provider using its canonical
    `dashboard.oauth.self_hosted` configuration or `HERMES_DASHBOARD_OIDC_ISSUER`,
    `HERMES_DASHBOARD_OIDC_CLIENT_ID`, and optionally `HERMES_DASHBOARD_OIDC_CLIENT_SECRET`.
-   The HermCP process must resolve that same native configuration in its Hermes environment.
+   The H.E.R.MCP process must resolve that same native configuration in its Hermes environment.
    Use the provider's exact issuer claim, including any trailing slash. The scopes must contain
    `openid`. Public upstream clients use PKCE; confidential upstream clients additionally use the
    configured client secret. No upstream secret goes into a downstream MCP connector.
-2. In your IdP, add the exact HermCP HTTPS redirect URI:
+2. In your IdP, add the exact H.E.R.MCP HTTPS redirect URI:
    `https://<hermcp-host>/authorize/oidc/auth/callback`. Keep the existing Webapp callback.
    If your IdP allows only a single redirect URI, use a separate client and configure the native
-   provider in the HermCP service's environment explicitly. Do not use wildcard callbacks.
-3. Create a least-privilege HermCP key using the existing keys CLI. Obtain its **key ID**
+   provider in the H.E.R.MCP service's environment explicitly. Do not use wildcard callbacks.
+3. Create a least-privilege H.E.R.MCP key using the existing keys CLI. Obtain its **key ID**
    (not name or bearer token) and the account's verified OIDC subject.
-4. Configure the optional feature in HermCP's own environment:
+4. Configure the optional feature in H.E.R.MCP's own environment:
 
    ```dotenv
    HERMCP_PUBLIC_URL=https://hermcp.example/mcp
@@ -441,19 +441,19 @@ HermCP's downstream OAuth server, existing `hmcp_` key consent or direct bearer 
    `/authorize/oidc/` on the configured HTTPS host, preserving the path and method. Do not log
    callback query strings, cookies, form bodies or authorization headers at the proxy. The
    built-in Uvicorn access logger redacts the OIDC callback's query string.
-6. Restart HermCP through the existing deployment procedure. Use `hermes hermcp doctor`
+6. Restart H.E.R.MCP through the existing deployment procedure. Use `hermes hermcp doctor`
    to inspect local configuration. Establish provider compatibility and complete a test
    connector login before using it for production workflows.
 
 The two OAuth transactions have different states and PKCE verifiers. Upstream login uses
 a short-lived, HTTP-only, secure browser cookie plus single-use server-side state. Following
 a verified upstream login, the connector must be explicitly authorized using the displayed
-mapped key and current scopes. Only then is a HermCP authorization code issued. The IdP token
+mapped key and current scopes. Only then is a H.E.R.MCP authorization code issued. The IdP token
 cannot authorize `/mcp`, and no upstream session cookie is reused.
 
 The identity map is read at service startup; changing it requires a restart. Removing a
 mapping or disabling an IdP account prevents new grants after the change takes effect.
-Previously issued HermCP grants remain controlled by the bound HermCP key: revoke or rotate
+Previously issued H.E.R.MCP grants remain controlled by the bound H.E.R.MCP key: revoke or rotate
 that key to invalidate its existing grants. Use `oauth revoke-all` only if all OAuth grants
 must be invalidated. To roll back the feature set `HERMCP_OIDC_ENABLED=0` and restart; legacy
 key-paste OAuth and bearer keys continue to work.

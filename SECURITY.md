@@ -1,6 +1,6 @@
 # Security Policy
 
-hermcp exposes the Hermes control surface over the network, so security reports are taken seriously.
+H.E.R.MCP exposes the Hermes control surface over the network, so security reports are taken seriously.
 
 ## Reporting a vulnerability
 
@@ -11,7 +11,7 @@ choose **Report a vulnerability**. Include:
 
 - what you found and the impact you expect,
 - steps or a minimal proof of concept,
-- the hermcp commit/version and your Hermes version.
+- the H.E.R.MCP commit/version and your Hermes version.
 
 You can expect an acknowledgement within a few days. Fixes are released first, details are
 published afterwards, and reporters are credited unless they prefer otherwise.

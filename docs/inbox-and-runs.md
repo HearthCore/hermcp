@@ -26,12 +26,12 @@ secret-looking tokens (`hmcp_…`, `Bearer …`, `sk-…`) are masked.
 | `inbox_list` | read | toolset `inbox` | history, newest first, `status`/`source`/`kind`/`before_id`/`consumer`; acked/unread from this consumer's view |
 | `inbox_attention` | read | toolset `inbox` | the whole attention classification in one call: `waiting`, `attention`, `interrupted`, `settled`, `history` plus `counts` (`failed_runs_24h`, `approvals_waiting`). Same rows and counters as the Ledger page; read-only, never touches read state. Approval rows need the `approvals` scope |
 | `inbox_push` | read | toolset `inbox` **+ `inbox_push` scope** | deliver one event; rate-limited per key |
-| `session_card_set` | read | toolset `inbox` | register this session and get its `client_session` handle (shaped by the kind of client: `cc-…` Claude Code, `cw-…` Cowork, `ai-…` chat, `vo-…` voice), or update its card (`purpose`, `role`, `kind`); `native_id` makes re-registering return the same card; touches only hermcp's own ledger |
+| `session_card_set` | read | toolset `inbox` | register this session and get its `client_session` handle (shaped by the kind of client: `cc-…` Claude Code, `cw-…` Cowork, `ai-…` chat, `vo-…` voice), or update its card (`purpose`, `role`, `kind`); `native_id` makes re-registering return the same card; touches only H.E.R.MCP's own ledger |
 | `session_cards_list` | read | toolset `inbox` | the key's own cards with last_seen and open runs, `client_session` marks yours; `scope=all` (admin) lists every key's cards |
 
 ### Run watcher (automatic run events for Claude)
 
-Runs started with `chat_send` are watched by the hermcp service itself: `chat_send` sends an `Idempotency-Key`
+Runs started with `chat_send` are watched by the H.E.R.MCP service itself: `chat_send` sends an `Idempotency-Key`
 derived from its `request_key` (so Hermes keeps the run status durable and reports a gateway restart as `interrupted`)
 and registers the run (`run_id`, profile, session, key id/name) in the `watches` table of `inbox.db`. Only profiles
 the gateway confirmably serves are watched; otherwise `chat_send` says why in its `watch` field and the run
@@ -84,7 +84,7 @@ shows `status: waiting_for_approval`, never the prompt, its `request_id` or `pen
 `hermes.approval.*` event subscriptions. `*` and `admin` do not imply it. The state of a run that waits for an
 approval stays visible either way — that is the run's state, not approval content.
 
-`needs_approval` above only covers runs hermcp started itself. Approvals a *human* is asked for in Telegram (gateway
+`needs_approval` above only covers runs H.E.R.MCP started itself. Approvals a *human* is asked for in Telegram (gateway
 queue) or in the terminal (classic CLI, TUI) never reached the inbox, so an agent driving a voice session could not
 see that a run was blocked on somebody else's prompt. `approvals_hook.py` closes that gap with Hermes' own observer
 hooks — **no core patch, no bridge, no watcher**.
@@ -94,7 +94,7 @@ hooks — **no core patch, no bridge, no watcher**.
 Every approval is **one** inbox row of kind `approval` with an `approval_state` of `waiting`, `approved`, `denied` or
 `expired`. The two hook signals no longer produce two rows:
 
-| hook | fired by Hermes | what hermcp does |
+| hook | fired by Hermes | what H.E.R.MCP does |
 |---|---|---|
 | `pre_approval_request` | every interactive approval prompt, right before it is painted (`tools/approval.py`, `approval_gateway_wait.py`, the file-write guards) | opens the row: `approval_state=waiting`, `approval_surface` |
 | `post_approval_response` | when the prompt settled, with `choice` (`once`/`session`/`always`/`deny`/`timeout`/`cancelled`/`notify_failed`) | settles **that same row**: state, `approval_decision`, `approval_surface`, `approval_closed_at` |
@@ -111,7 +111,7 @@ optionally `turn_id`/`tool_call_id`/`session_id` — but **no `request_id`**. He
 run status and the approvals bridge. Only the plugin-transport branch of `tools/approval_prompt.py` passes a
 `request_id` into the hook; that is a different prompt path.
 
-So the stable handle both signals share is derived by hermcp: `approval_key` = hash of
+So the stable handle both signals share is derived by H.E.R.MCP: `approval_key` = hash of
 `session_key` + `pattern_key` + `command` + `description`, plus a per-identity sequence number so two *identical*
 prompts in one session still get two rows. Competing by `session_key` alone would be wrong (53 session keys carry
 several approvals each), and the old `dedupe_key` hash was already the same for a pair but not unique across repeats.
@@ -134,19 +134,19 @@ that protocol.
 
 Where a second attempt becomes visible, honestly:
 
-| attempt comes via | visible to hermcp? | recorded as |
+| attempt comes via | visible to H.E.R.MCP? | recorded as |
 |---|---|---|
 | `approvals_answer` (the bridge) | yes — the bridge answers `approval_not_pending` | `too_late_already_decided` (row already settled) or `not_pending` |
 | `chat_run_approval` | yes — Hermes answers HTTP 409 | `too_late_already_decided` |
-| a second click **inside** a Hermes UI (Telegram, CLI, Desktop) | **no** — Hermes finds no entry in its own queue (`resolve_gateway_approval` returns 0), fires no hook and never calls hermcp | nothing; only Hermes' own UI feedback shows it |
+| a second click **inside** a Hermes UI (Telegram, CLI, Desktop) | **no** — Hermes finds no entry in its own queue (`resolve_gateway_approval` returns 0), fires no hook and never calls H.E.R.MCP | nothing; only Hermes' own UI feedback shows it |
 
-That last row is a real gap, not a bug in this code: hermcp only learns about a decision if Hermes either fires the
-post hook (first decision) or hermcp makes the call itself.
+That last row is a real gap, not a bug in this code: H.E.R.MCP only learns about a decision if Hermes either fires the
+post hook (first decision) or H.E.R.MCP makes the call itself.
 
 #### `approvals_answer` stays request_id-bound
 
 A hook row deliberately never carries a `request_id`: the id must come from the live request (`approvals_pending`,
-or `chat_run_status` for an hermcp run), and `approvals_answer` then answers exactly that request with the usual
+or `chat_run_status` for an H.E.R.MCP run), and `approvals_answer` then answers exactly that request with the usual
 scope rules — `once`, `session` (admin), `deny`, `always` (admin only, audited). An inbox row is a pointer to "go look
 at approvals_pending", never an approval instruction. Answering through `approvals_answer` /
 `chat_run_approval` additionally settles the matching row with surface `mcp` (or `mcp:<client label>`).
@@ -216,11 +216,11 @@ when one of four things happened:
 The client-session route exists because the gateway sets `session_id = body.session_id or run_id`
 (`gateway/platforms/api_server_runs.py`): a client that names no session — Claude cloud, a script posting a
 prompt — gets **one gateway session per run**, so a retry never shares a `session_id` with the run it replaces
-and the session rule alone can never see the takeover. The client session hermcp recorded with the watch is
+and the session rule alone can never see the takeover. The client session H.E.R.MCP recorded with the watch is
 then the only identity of the work stream. It is used only when the gateway session really was minted from the
 run id, only for a run started later, and only with a terminal status (`completed`, `failed`, `lost`); a
 running, queued, cancelled or restart-interrupted successor settles nothing. A failure whose run has neither a
-real session nor a client session stays open — there is nothing to prove a takeover from, and hermcp does not
+real session nor a client session stays open — there is nothing to prove a takeover from, and H.E.R.MCP does not
 guess.
 
 Nothing is settled while the successor is still running (the failure stays visible until it is through), and a
@@ -250,19 +250,19 @@ neither deletes anything.
 
 #### Restart artefacts vs real failures (and why `run_interrupted` exists)
 
-The gateway itself distinguishes the cases in the run status, so hermcp does not have to guess:
+The gateway itself distinguishes the cases in the run status, so H.E.R.MCP does not have to guess:
 
 - `status: interrupted` + `error: "Gateway shutdown interrupted the run."` / `"The gateway restarted before this run
   settled."` — the run was stopped by a gateway/process shutdown, not by its own work. When it had already produced
-  output, hermcp emits `run_interrupted` (severity `warning`): its own class, out of the attention view, out of
+  output, H.E.R.MCP emits `run_interrupted` (severity `warning`): its own class, out of the attention view, out of
   `failed_runs_24h`, visible in the history with the output length. Without output the row stays `run_failed`,
   because then the restart really did lose work.
 - `status: failed` with `turn_exit_reason: max_iterations_reached(…)` — a real failure, even when the partial answer
   is long. A run that burned its iteration budget may have been cut mid-work (the interesting case) or finished and
-  then run into the cap; the status carries no "the answer is complete" flag, so hermcp does not invent one. Such a
+  then run into the cap; the status carries no "the answer is complete" flag, so H.E.R.MCP does not invent one. Such a
   row is settled by a completed successor run of the same session, or by an acknowledgement.
 
-Where the boundary is: `turn_exit_reason` and `output` are only known while the gateway retains the run. hermcp reads
+Where the boundary is: `turn_exit_reason` and `output` are only known while the gateway retains the run. H.E.R.MCP reads
 them from the status it already polls and stores nothing but the derived class — it does not re-derive a class later
 from a status that may be gone.
 
@@ -281,11 +281,11 @@ failure, and `interrupted` was `false`. It could therefore not be classified as 
 (`settled_reason='operator_backfill_20261111: …'`), because the caller had consumed the delivered result. The open
 gap, stated plainly: **a run that fails at the iteration cap after delivering its complete answer is
 indistinguishable from one that was cut mid-work** — same status, same exit reason. A future core change that
-distinguishes "cap hit after the final answer" would let hermcp classify it automatically; until then it needs a
+distinguishes "cap hit after the final answer" would let H.E.R.MCP classify it automatically; until then it needs a
 human (ack) or a completed successor.
 
-Getting other Hermes completions in (documented, **not** wired by hermcp): Hermes has two hook routes that
-need a config change plus a gateway restart, so hermcp leaves them alone. (1) Shell hook: a `hooks:` entry
+Getting other Hermes completions in (documented, **not** wired by H.E.R.MCP): Hermes has two hook routes that
+need a config change plus a gateway restart, so H.E.R.MCP leaves them alone. (1) Shell hook: a `hooks:` entry
 in `config.yaml` for `on_session_end` runs a small script that reads the event JSON on stdin and POSTs
 `{"source":"hermes","kind":"session_finished|session_failed","summary":…,"ref":<session_id>}` to `/inbox` with a
 producer key (`completed`/`failed` are in the payload's `extra`). (2) The `hooks.outbound` webhook sends a
@@ -309,7 +309,7 @@ request_key, start}` (plus `replayed: true` on a replay; with `wait_seconds` > 0
   `api_server_run_idempotency.py`):** the Idempotency-Key is `hermcp-` + sha256(key id, profile, request_key). The gateway
   scopes keys per (profile, API key) and stores a fingerprint of the request body (message + session_id); the same key with
   the same body replays the original run (HTTP 202, `replayed: true`, same `run_id`, also while it is still running), the
-  same key with a different message or session_id is refused with HTTP 409 (`request_key_conflict` in hermcp). Records are
+  same key with a different message or session_id is refused with HTTP 409 (`request_key_conflict` in H.E.R.MCP). Records are
   durable (SQLite in the Hermes home) and kept for 24 h. Limits: after 24 h, or after the gateway's API key changed, the
   same `request_key` starts a new run; a start the gateway refused before admitting the run does not consume the key.
 - Anything after the POST (watch registration, status read) is guarded: an error there never hides the `run_id`.
@@ -317,7 +317,7 @@ request_key, start}` (plus `replayed: true` on a replay; with `wait_seconds` > 0
 #### Start evidence (`start`, issue [#158](https://github.com/HearthCore/hermcp/issues/158))
 
 `status: running` alone is no proof that the agent works: the gateway sets it before any provider call, so a
-provider error can surface after `chat_send` already answered. Hermcp therefore watches the run's own event stream
+provider error can surface after `chat_send` already answered. H.E.R.MCP therefore watches the run's own event stream
 (`GET /v1/runs/{id}/events`, SSE, replays from the first retained event — read from the installed Hermes
 `gateway/platforms/api_server_runs.py`) for at most 5 s and returns the first of:
 
@@ -352,7 +352,7 @@ provider error can surface after `chat_send` already answered. Hermcp therefore 
 #### Model per run (`model`, `provider`, `model_options`)
 
 `chat_send` takes three optional parameters that are passed 1:1 into the `POST /v1/runs` body, so one run can use a
-different model without touching the global default, `config.yaml` or the profiles (hermcp never creates profiles for this).
+different model without touching the global default, `config.yaml` or the profiles (H.E.R.MCP never creates profiles for this).
 
 | Parameter | Meaning |
 |---|---|
@@ -392,7 +392,7 @@ since Hermes would let one of them win unseen. Credentials always come from the 
 
 A *named chat* is a Hermes conversation whose **title is its identity** — Bot Mode's `Bot Chat` is the canonical one,
 and every delivery door in Hermes (`hermes peer dm`, `bot_relay.deliver`, `hermes -p <bot> chat -c "Bot Chat"`) finds it
-by that exact title. hermcp adds no registry of its own: `chat_named_chats` and `chat_send named_chat` ask the profile's
+by that exact title. H.E.R.MCP adds no registry of its own: `chat_named_chats` and `chat_send named_chat` ask the profile's
 own store the same question those doors ask (`get_by_title` / `resolve_by_title` in the storage interface,
 `persistence/conversation/sessions.py`), through the in-process handle `sessions_*` already uses.
 
@@ -408,7 +408,7 @@ own store the same question those doors ask (`get_by_title` / `resolve_by_title`
 | Retirement | A deliberate archive releases the canonical title (`get_by_title` reads it as absent), so Hermes mints a fresh chat under the same name on the next delivery. A recoverable auto-archive stays visible. |
 | Hidden | Bot Mode's canonical chats are hidden from listings; the exact-title lookup sees them, the plain listing does not. |
 
-**The named chat is a logical target.** The row behind a label can change while hermcp keeps running — a reset moves
+**The named chat is a logical target.** The row behind a label can change while H.E.R.MCP keeps running — a reset moves
 the tip, a retirement plus a re-mint replaces the chat under the same name. So the label is resolved **fresh from the
 store on every dispatch**; there is no startup map and no cached session id. The result is the concrete `session_id`
 that was actually used, which is what an exact session-turn subscription needs: a subscription on the old id does not
@@ -421,7 +421,7 @@ keeps meaning exactly that session: a retired chat is never swapped for its succ
 
 ### Steering, cancelling and replacing runs
 
-Hermes 0.22.5 gives the api_server native control doors, and hermcp uses exactly those (nothing is reimplemented):
+Hermes 0.22.5 gives the api_server native control doors, and H.E.R.MCP uses exactly those (nothing is reimplemented):
 
 | Native endpoint (`gateway/platforms/api_server_runs.py`) | Behaviour |
 |---|---|
@@ -434,7 +434,7 @@ interleaving. `interrupt` (replacing the running turn) exists natively only on t
 over HTTP with an API key — so `mode=interrupt` is "start the new run, then stop the one that runs": the new run is
 already in the FIFO behind it and takes its place.
 
-Tools (all write tools, all with `dry_run`, all bound to the key's profiles and to runs hermcp watches for
+Tools (all write tools, all with `dry_run`, all bound to the key's profiles and to runs H.E.R.MCP watches for
 restricted keys):
 
 - `chat_run_steer` (`run_id`, `message`) — steer one known run. Refused with `run_not_running` for queued,
@@ -451,7 +451,7 @@ restricted keys):
   and for controlled runs `steered` (accepted steer count) and `control`.
 
 Queue positions come from the gateway's FIFO table (`state.db`, opened strictly read-only, `mode=ro`); when it cannot
-be read (older Hermes, locked, no `state.db`) the fields fall back to the order of hermcp's own watches and
+be read (older Hermes, locked, no `state.db`) the fields fall back to the order of H.E.R.MCP's own watches and
 `queue_source` says so. `run.steered` and `approval.responded` show up as activity labels (`steered (guidance
 injected)`, `approval answered`) — never as inbox events.
 
@@ -474,7 +474,7 @@ and no existing run, card, session or approval is linked automatically.
   the same `request_key`. `mode=steer` is refused with a workstream because it starts no run.
 - `session_scope`: `continued` when `session_id` (or `named_chat`) names an existing session, otherwise `new`. Sessions
   are never members and never exclusive; the admitted run carries the membership.
-- `chat_send`: a reservation is written before the gateway is called (`ws_admissions`, keyed by the hermcp request
+- `chat_send`: a reservation is written before the gateway is called (`ws_admissions`, keyed by the H.E.R.MCP request
   idempotency key, with a `run_id` that stays NULL until an answer is recorded). A binding happens only on an exact
   match, decided in one transaction (`ws_admit`):
   - fresh answer (not replayed): its `run_id` is recorded if the record is empty, or accepted if it already equals

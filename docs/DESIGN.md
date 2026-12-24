@@ -1,10 +1,10 @@
-# hermcp — H.E.R.MCP (Hermes Environment Remote MCP)
+# H.E.R.MCP — Hermes Environment Remote MCP
 
 A Hermes plugin that exposes the **complete Hermes control surface** (everything the
 CLI and the dashboard API can do) as a remote MCP server, with per-key scopes so it is
 ready for multi-user and per-agent use.
 
-Goal: a blank Hermes install + hermcp + one admin token is enough to fully configure and
+Goal: a blank Hermes install + H.E.R.MCP + one admin token is enough to fully configure and
 operate Hermes from Claude.ai (incl. voice), Claude Desktop, Codex, Cursor, Gemini, etc.
 
 ## Hard constraints (do not violate)
@@ -120,7 +120,7 @@ subcommand's `--help`, plus `hermes_cli/web_routers/*.py`)
 | `approvals` | list pending, approve/deny, approval mode settings (requires `approvals` scope) |
 | `memory` | provider status, settings |
 | `ops` | logs tail, gateway restart **only as a request that returns the exact command** (never execute restart itself) |
-| `admin` | hermcp key management, audit tail |
+| `admin` | H.E.R.MCP key management, audit tail |
 
 Implementation rule: **prefer importing Hermes internals** (`hermes_cli.config`,
 `hermes_cli.kanban_db*`, `hermes_cli.approval*`, `hermes_state`, web_routers logic …)
@@ -179,7 +179,7 @@ one may serve:
 
 Background research lives in `docs/`, verified against the Hermes sources:
 
-- `docs/oauth.md` — concrete OAuth 2.1 spec for hermcp
+- `docs/oauth.md` — concrete OAuth 2.1 spec for H.E.R.MCP
 - `docs/approvals.md` — how approvals work inside Hermes + what is reachable out-of-process
 - `docs/deployment.md` — Pangolin route, env values, systemd unit template
 - `docs/cli-parity.md` — full CLI→tool mapping table, dangerous-command list, core-tool shortlist
@@ -214,7 +214,7 @@ Background research lives in `docs/`, verified against the Hermes sources:
    (`tools/approval.py` → `_gateway_queues`; `gateway/session_pending_controls.py` →
    `PendingControls.pending`). There is no table, file, or durable record; a sqlite write
    would never be noticed (the gateway resolves via an in-process `threading.Event`).
-   Consequence: hermcp can list/answer approvals **only for runs it started itself** via the
+   Consequence: H.E.R.MCP can list/answer approvals **only for runs it started itself** via the
    api_server contract `POST /v1/runs` → `GET /v1/runs/{id}/events` →
    `POST /v1/runs/{id}/approval` (`{choice, request_id}`). Pending approvals of live
    Telegram/chat sessions are NOT reachable out-of-process; those sessions approve via
@@ -245,12 +245,12 @@ Background research lives in `docs/`, verified against the Hermes sources:
 
 3. **Deployment** — Pangolin path routing IS possible: add a **second target** to the
    existing `mcp.example.com` resource (do NOT create a second resource): host
-   `127.0.0.1`, port `9230`, Match Path `/mcp`, type `prefix`, Rewrite **empty** (hermcp
+   `127.0.0.1`, port `9230`, Match Path `/mcp`, type `prefix`, Rewrite **empty** (H.E.R.MCP
    serves `/mcp` itself). Path-scoped routers get priority 113 vs 1 for the `/` catch-all.
    Traefik forwards the **original Host** (`passHostHeader` default true; leave Pangolin's
    "Set Host Header" empty) → `HERMCP_ALLOWED_HOSTS` must contain `mcp.example.com`.
    Resource-level SSO/basic auth **must stay OFF**, otherwise the badger middleware
-   consumes the `Authorization: Bearer` before hermcp sees it. Bind hermcp to `127.0.0.1`
+   consumes the `Authorization: Bearer` before H.E.R.MCP sees it. Bind H.E.R.MCP to `127.0.0.1`
    only; Pangolin is the only entry path. Env values and the systemd unit template:
    `docs/deployment.md` §2-§4, `deploy/hermcp.service.template`.
 

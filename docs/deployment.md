@@ -1,4 +1,4 @@
-# hermcp deployment
+# H.E.R.MCP deployment
 
 Target: expose `hermcp` (own process, Streamable HTTP at `/mcp`, dev port `9230`)
 running on a host reachable at e.g. `10.0.0.10` (a Proxmox LXC in the reference setup) publicly at
@@ -54,7 +54,7 @@ Evidence: `rule.ts:17-37` (path clause), `rule.ts:83-107` (priority),
   (`resources.setHostHeader`, surfaced in
   `getTraefikConfig.ts:101` and applied in
   `headersMiddleware.ts:49-51`). If left empty, Host is **not** touched.
-- Therefore the hermcp server receives `Host: mcp.example.com` (the public
+- Therefore the H.E.R.MCP server receives `Host: mcp.example.com` (the public
   hostname), and `HERMCP_ALLOWED_HOSTS` must contain `mcp.example.com`.
 
 X-Forwarded headers: Traefik adds `X-Forwarded-For`, `X-Forwarded-Host`,
@@ -64,7 +64,7 @@ X-Forwarded headers: Traefik adds `X-Forwarded-For`, `X-Forwarded-Host`,
 ## Trusted proxies — the only place forwarding headers are believed
 
 `HERMCP_TRUSTED_PROXIES` is a comma-separated list of the proxies whose forwarding
-headers hermcp trusts (`hermcp/client_ip.py`). **Empty by default: then every
+headers H.E.R.MCP trusts (`hermcp/client_ip.py`). **Empty by default: then every
 forwarding header is ignored**, whatever a caller writes about itself.
 
 ```ini
@@ -102,7 +102,7 @@ deprecated rather than counted as configuration.
 
 **List exact addresses, not networks.** A `/24` trusts every container that ever lands in
 that subnet; if Pangolin/Traefik runs in Docker, pin the entry to the address the proxy
-actually uses toward hermcp (or its fixed container IP), and update the list when it
+actually uses toward H.E.R.MCP (or its fixed container IP), and update the list when it
 moves. A wrong list is either useless (no entry matches → headers ignored) or too open
 (a whole network can spoof).
 
@@ -115,7 +115,7 @@ from public addresses stay refused.
 
 That is a deliberate trade, and the responsibility sits with the edge configuration: if
 Pangolin's auth is switched off for the `/ledger` route, the page is public, because
-hermcp then sees a trusted proxy and serves. hermcp cannot tell an authenticated from an
+H.E.R.MCP then sees a trusted proxy and serves. H.E.R.MCP cannot tell an authenticated from an
 unauthenticated proxy request. Keep the proxy list tight, keep the route authenticated,
 and treat "auth off for a route" as publishing that route.
 
@@ -133,13 +133,13 @@ Pangolin's own auth never uses `Authorization: Bearer`:
   header is not Basic Auth").
 
 So a `Bearer hmcp_…` header sent by an MCP client is **not** consumed by Pangolin
-and is forwarded verbatim to hermcp.
+and is forwarded verbatim to H.E.R.MCP.
 
 **The one condition:** the resource must be **public** (no Pangolin SSO /
 password / access-token enabled). If you turn on Pangolin's own auth on the
 resource, the `badger` middleware intercepts the request (401 / redirect to
-login) *before* it reaches hermcp and the MCP Bearer auth breaks. The design is:
-Pangolin does TLS + routing only; hermcp does its own Bearer/OAuth auth.
+login) *before* it reaches H.E.R.MCP and the MCP Bearer auth breaks. The design is:
+Pangolin does TLS + routing only; H.E.R.MCP does its own Bearer/OAuth auth.
 
 ---
 
@@ -148,17 +148,17 @@ Pangolin does TLS + routing only; hermcp does its own Bearer/OAuth auth.
 All under the **existing** `mcp.example.com` resource (HTTP mode). Leave
 everything else untouched.
 
-### New target (route `/mcp` → hermcp)
+### New target (route `/mcp` → H.E.R.MCP)
 
 | Field | Value | Notes |
 |---|---|---|
 | Site | `hermes` (the tunneled site) | the `pangolin up` client runs on hermes |
 | Method | `http` | plain HTTP to the loopback port |
 | Host | `127.0.0.1` | address *on the hermes host* |
-| Port | `9230` | hermcp dev/upstream port |
+| Port | `9230` | H.E.R.MCP dev/upstream port |
 | Match Path | `/mcp` | |
 | Match Path Type | `prefix` | matches `/mcp` and `/mcp/…` |
-| Rewrite Path | *(empty)* | do NOT strip — hermcp serves at `/mcp` itself |
+| Rewrite Path | *(empty)* | do NOT strip — H.E.R.MCP serves at `/mcp` itself |
 | Priority | `100` (default) | auto-raised to 113 for path match; beats the `/` catch-all (1) |
 | Health check | optional — path `/health` | loopback-only is also fine (see §4) |
 
@@ -173,14 +173,14 @@ The existing dashboard target (`/` catch-all → `127.0.0.1:9119`) stays as-is.
 | SSO / Password / Basic auth | **OFF** | must be public, else badger intercepts the Bearer token |
 | SSL / TLS | **ON** (Let's Encrypt) | already enabled for the domain |
 
-Routing result: `POST https://mcp.example.com/mcp` reaches hermcp at
-`POST /mcp` with the original Host header. The `GET /health` endpoint of hermcp
+Routing result: `POST https://mcp.example.com/mcp` reaches H.E.R.MCP at
+`POST /mcp` with the original Host header. The `GET /health` endpoint of H.E.R.MCP
 is *not* reachable via `https://mcp.example.com/health` (that path falls to
 the dashboard target) — health checks are done on the host directly (see §4).
 
 ---
 
-## 3. Required env values for hermcp
+## 3. Required env values for H.E.R.MCP
 
 Set these in `~/.hermes/plugins/hermcp/.env` (read by both `settings.py`
 and the systemd `EnvironmentFile`).
@@ -208,10 +208,10 @@ HERMES_API_KEY=<api key>
 
 ### Why `HERMCP_ALLOWED_HOSTS=mcp.example.com` (Host header reasoning)
 
-hermcp validates the `Host` header for DNS-rebinding protection
+H.E.R.MCP validates the `Host` header for DNS-rebinding protection
 (`server.py:host_ok`, lines 83-88). Because Traefik's default is
 `passHostHeader: true` and Pangolin's `setHostHeader` is left empty, the Host
-header that reaches hermcp is the **public** name `mcp.example.com` — not
+header that reaches H.E.R.MCP is the **public** name `mcp.example.com` — not
 the upstream `127.0.0.1:9230`. If the allowlist only contained the loopback
 default, every public request would be rejected with 403 "host not allowed".
 
@@ -265,22 +265,22 @@ WantedBy=multi-user.target
 ### Why each hardening choice is safe
 
 - **`WorkingDirectory=~/.hermes/plugins` + `PYTHONPATH`**: `python -m
-  hermcp` must import the `hermcp` package, which lives *inside* the plugins
+  H.E.R.MCP` must import the `H.E.R.MCP` package, which lives *inside* the plugins
   dir. `-m` puts the CWD on `sys.path[0]`; `PYTHONPATH` makes it robust even if
   the CWD assumption changes.
 - **`ExecStart` uses the Hermes venv python**: the system python lacks the
   `mcp`/`uvicorn`/`starlette` deps; the venv at `/usr/local/lib/hermes-agent/venv`
   has them (per DESIGN.md). This path is read-only under the hardening below.
-- **`NoNewPrivileges=yes`**: hermcp never needs to escalate (setuid/caps), so
+- **`NoNewPrivileges=yes`**: H.E.R.MCP never needs to escalate (setuid/caps), so
   forbidding it removes a whole class of privesc. No downside.
 - **`ProtectSystem=full`**: makes `/usr`, `/boot`, `/etc` read-only but leaves
-  the home directory writable — exactly the split needed. hermcp *reads* `~/.hermes`
+  the home directory writable — exactly the split needed. H.E.R.MCP *reads* `~/.hermes`
   (config, plugins, skills) and *writes* only `~/.hermes/plugin-data/hermcp`
   (`settings.py:data_dir()`, `keys.py`, `audit.py` all target that dir). `full`
   (not `strict`) avoids having to whitelist every read path under the home directory.
 - **`ReadWritePaths=~/.hermes/plugin-data/hermcp`**: belt-and-suspenders so
   key/audit writes survive even if someone later flips to `ProtectSystem=strict`.
-- **`PrivateTmp=yes`**: hermcp uses neither `/tmp` nor `/var/tmp`; this only
+- **`PrivateTmp=yes`**: H.E.R.MCP uses neither `/tmp` nor `/var/tmp`; this only
   shrinks the surface.
 - **Deliberately NOT setting `ProtectHome=read-only`**: it would make the home directory
   read-only and break the key/audit writes. Left at its default (unset).
@@ -295,7 +295,7 @@ WantedBy=multi-user.target
 ## 5. Security checklist for public exposure
 
 **What MUST NOT be exposed**
-- hermcp binds `127.0.0.1` only (`HERMCP_HOST`). Never set it to `0.0.0.0` —
+- H.E.R.MCP binds `127.0.0.1` only (`HERMCP_HOST`). Never set it to `0.0.0.0` —
   the only public entry path is Pangolin.
 - Only `/mcp` and `/health` are routed; nothing else on the host is reachable
   via the domain except the existing dashboard target.
@@ -303,13 +303,13 @@ WantedBy=multi-user.target
   `~/.hermes/plugin-data/hermcp/` (0600) and are never served by any HTTP
   route.
 
-**Auth must stay at hermcp**
+**Auth must stay at H.E.R.MCP**
 - Do **not** enable Pangolin SSO/password/basic-auth on this resource — it
   would consume/intercept the request before the MCP Bearer token reaches
-  hermcp. Keep the resource public; enforce per-key scopes in hermcp itself.
+  H.E.R.MCP. Keep the resource public; enforce per-key scopes in H.E.R.MCP itself.
 
 **Rate limiting**
-- hermcp already rate-limits failed auth per IP (in-memory token bucket,
+- H.E.R.MCP already rate-limits failed auth per IP (in-memory token bucket,
   `auth_fail_limit`/`auth_fail_window` in `settings.py`; the counted address is the
   resolved client, i.e. the real one behind a configured `HERMCP_TRUSTED_PROXIES`).
 - Every tool call is also charged to a **per-key budget** ([#108](https://github.com/HearthCore/hermcp/issues/108)):
@@ -354,7 +354,7 @@ WantedBy=multi-user.target
   cap, but that is not required for correctness.
 
 **fail2ban-ish / brute-force measures**
-- The hermcp per-IP limiter is the first line. For host-level defense, monitor
+- The H.E.R.MCP per-IP limiter is the first line. For host-level defense, monitor
   `journalctl -u hermcp` for repeated 401s; a fail2ban jail on the audit log is
   optional. Pangolin's badger plugin itself is a Traefik plugin, not sshd, so a
   standard fail2ban sshd jail does not apply.
@@ -373,7 +373,7 @@ Anthropic's *outbound* range, so any allowlist must include it. Current values
 - **Outbound IPv4 (MCP tool calls to external servers): `160.79.104.0/21`** —
   this is the documented outbound range, current as of the check above.
 - Inbound IPv4 `160.79.104.0/23`, inbound IPv6 `2607:6bc0::/48` (these are for
-  *incoming* connections to Anthropic, not relevant to hermcp).
+  *incoming* connections to Anthropic, not relevant to H.E.R.MCP).
 - Phased-out (remove from any old rules): `34.162.46.92/32`,
   `34.162.102.82/32`, `34.162.136.91/32`, `34.162.142.92/32`,
   `34.162.183.95/32`.
@@ -382,7 +382,7 @@ Anthropic's *outbound* range, so any allowlist must include it. Current values
 
 Note: allowing `160.79.104.0/21` means *any* Claude.ai user's connector traffic
 comes from that range — IP allowlisting alone is **not** a substitute for
-hermcp's own per-key auth. Treat the IP range as a coarse network filter, not an
+H.E.R.MCP's own per-key auth. Treat the IP range as a coarse network filter, not an
 auth layer.
 
 **Rotating a key without downtime**
@@ -411,12 +411,12 @@ auth layer.
    `mcp.example.com` explicitly.
 
 2. **`/health` is not publicly reachable via `/mcp`.** `GET
-   https://mcp.example.com/health` hits the dashboard, not hermcp. Remote
+   https://mcp.example.com/health` hits the dashboard, not H.E.R.MCP. Remote
    monitoring must either (a) add a second `/health` prefix target → 9230, or
    (b) monitor on the host directly (loopback). Recommended: (b), using
    Uptime-Kuma on the homelab.
 
-3. **MCP Streamable-HTTP session semantics.** hermcp is deliberately stateless
+3. **MCP Streamable-HTTP session semantics.** H.E.R.MCP is deliberately stateless
    (no `Mcp-Session-Id` dependence). This is a known-good fit for proxies that
    drop session ids, but confirm Claude.ai custom connectors and Codex both
    tolerate a stateless server (they should — the server answers `DELETE` with
@@ -430,7 +430,7 @@ auth layer.
    to an allocated `internalPort` on the tunnel subnet
    (`target/createTarget.ts:400-423`). The UI "Address" field is
    `Host` + `Port`; `127.0.0.1` + `9230` is correct because the `pangolin` CLI
-   runs on the same host as hermcp. If the tunnel client ever moves off-host,
+   runs on the same host as H.E.R.MCP. If the tunnel client ever moves off-host,
    the Host field must change to the LAN address of hermes.
 
 ---
@@ -455,7 +455,7 @@ Pangolin source (`fosrl/pangolin`, main):
 - `server/routers/target/createTarget.ts` — `internalPort` allocation for
   `newt` sites.
 
-hermcp source (local):
+H.E.R.MCP source (local):
 
 - `~/.hermes/plugins/hermcp/server.py` — `host_ok`, `client_ip`,
   `authenticate` (Bearer).
@@ -500,8 +500,8 @@ host `127.0.0.1`, port `9230`, **Rewrite Path empty**.
 | `/register` | prefix | optional: answers "DCR unsupported" cleanly instead of falling to the dashboard |
 
 Bearer-only clients (Codex, Cursor, scripts) need just `/mcp`. Resource settings: Set Host
-Header **empty** (the original Host must reach hermcp), SSO / password / basic auth **off**
-(badger would consume `Authorization: Bearer` before hermcp sees it). `GET /health` is not
+Header **empty** (the original Host must reach H.E.R.MCP), SSO / password / basic auth **off**
+(badger would consume `Authorization: Bearer` before H.E.R.MCP sees it). `GET /health` is not
 routed publicly; check it on the host: `curl -fsS http://127.0.0.1:9230/health`.
 
 | Proxy target | Value |
@@ -523,7 +523,7 @@ Two details that bite:
 
 The server defaults to no MCP Events capability and no callback worker. To enable the
 experimental one-run terminal notification flow, set `HERMCP_MCP_EVENTS=1` in the
-HermCP configuration and keep `HERMCP_INBOX_WATCHER=1`. Restart only the HermCP service
+H.E.R.MCP configuration and keep `HERMCP_INBOX_WATCHER=1`. Restart only the H.E.R.MCP service
 according to the normal deployment procedure. Rescan the plugin to discover the new
 capability. Existing polling and clients continue to work when events are disabled.
 

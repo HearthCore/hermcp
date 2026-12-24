@@ -46,10 +46,10 @@ applied these rules to every test, and new tests follow them:
   temp `keys.json`, a fake api_server on an ephemeral port) instead of replacing the stdlib call the
   code happens to use today. A test that breaks when `select.poll` becomes `selectors` without any
   change in behaviour is a maintenance cost, not a guard.
-- **No host state.** `tests/conftest.py` blanks every `HERMCP_*` and the host variables hermcp
+- **No host state.** `tests/conftest.py` blanks every `HERMCP_*` and the host variables H.E.R.MCP
   reads (`HERMES_API_URL`, `HERMES_PROFILE`, `HERMES_PLATFORM*`, `HERMES_SESSION*`,
   `INVOCATION_ID`), points the plugin `.env` at a file that does not exist, gives every test an
-  empty `HERMES_HOME`, an api_server URL that refuses at once and an hermcp port nothing serves.
+  empty `HERMES_HOME`, an api_server URL that refuses at once and an H.E.R.MCP port nothing serves.
   `tests/test_settings_isolation.py` scans the product code so a new variable cannot slip past.
   A test that needs a value sets it itself; a test that needs a server starts a fake one.
 - **Only committed files.** A test that checks the repository's own files lists them with

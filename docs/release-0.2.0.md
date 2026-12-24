@@ -1,4 +1,4 @@
-# HermCP 0.2.0-rc.1 — maintainer review
+# H.E.R.MCP 0.2.0-rc.1 — maintainer review
 
 **Status: draft, no tag, no published release and no deployment.** Source baseline: [main at 19eb220](https://github.com/HearthCore/hermcp/commit/19eb220f0e97ab2d393e0edeeb0ae99ff0142f79).
 

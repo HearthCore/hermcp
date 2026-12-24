@@ -135,7 +135,7 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `dashboard_restart` | ops | admin | `D` | no | yes | no | no | Dashboard restart |
 | `dashboard_status` | ops | read | `R` | yes | no | yes | no | Dashboard status |
 | `gateway_restart` | ops | admin | `D` | no | yes | no | no | Gateway restart |
-| `hermcp_restart` | ops | admin | `D` | no | yes | no | no | Hermcp restart |
+| `hermcp_restart` | ops | admin | `D` | no | yes | no | no | H.E.R.MCP restart |
 | `logs_tail` | ops | read | `R` | yes | no | yes | no | Tail a log file |
 | `ops_gateway_logs` | ops | read | `R` | yes | no | yes | no | Ops gateway logs |
 | `hooks_list` | plugins | read | `R` | yes | no | yes | no | Hooks list |

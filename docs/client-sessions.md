@@ -6,11 +6,11 @@ The ledger of `client_session` handles: attribution, the foreign-run guard, reco
 
 ---
 
-hermcp keeps the ledger of valid `client_session` handles. A session registers once with `session_card_set`, then
+H.E.R.MCP keeps the ledger of valid `client_session` handles. A session registers once with `session_card_set`, then
 passes the handle to `chat_send`, `chat_run_steer` and `chat_run_cancel`. What follows from that:
 
 - Runs are attributed: the handle is stored with the run, shown by `runs_active` and written to the audit log, next to
-  the `client` label hermcp derives from the request headers. A handle that hermcp did not issue to this key is
+  the `client` label H.E.R.MCP derives from the request headers. A handle that H.E.R.MCP did not issue to this key is
   refused (`unknown_client_session`, `forbidden`). Without a handle `chat_send` still works and answers with a `hint`.
 - Accident protection, not security: steering, cancelling or interrupting a run that a *different* registered session
   started is refused with `foreign_session_run` unless `force=true`; the override is echoed as `forced`. Runs with no
@@ -77,7 +77,7 @@ is not loaded into the session but reported as `older_unread` (`inbox_poll inclu
 by older versions stay read for everybody. Upgrade note: existing consumers get their window on their first
 poll after the update, so a long backlog is summarised once instead of replayed.
 
-Storage and limits (env, defaults): SQLite `inbox.db` (0600) in the hermcp data dir, nothing in
+Storage and limits (env, defaults): SQLite `inbox.db` (0600) in the H.E.R.MCP data dir, nothing in
 `gateway_state.json` or Hermes files. `HERMCP_INBOX_MAX_EVENTS=2000` (events somebody has read are dropped first, then
 the oldest), `HERMCP_INBOX_RETENTION_DAYS=14` (events older than that are dropped, read or not),
 `HERMCP_INBOX_RATE_PER_MIN=60` pushes per key. Rotation runs on every push.

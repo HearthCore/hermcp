@@ -1,4 +1,4 @@
-# hermcp-restart: restart hermcp after a Hermes update
+# hermcp-restart: restart H.E.R.MCP after a Hermes update
 
 Units in this directory:
 
@@ -6,7 +6,7 @@ Units in this directory:
 |---|---|
 | `hermcp-restart.path` | Watches `/usr/local/lib/hermes-agent/install-stamp.json` (`PathChanged`). Hermes replaces that file atomically at the end of each update (`hermes_cli/source_stamp.py`, tempfile + `os.replace`). |
 | `hermcp-restart.service` | Oneshot. Waits 60 s (debounce), then runs `hermcp-restart.sh`. `StartLimitBurst=3` per 600 s stops restart loops. |
-| `hermcp-restart.sh` | Restarts `hermcp.service` only if the stamp is a new build (`builtAt`, not `adoptedAt`) and newer than hermcp's start. Otherwise it does nothing. |
+| `hermcp-restart.sh` | Restarts `hermcp.service` only if the stamp is a new build (`builtAt`, not `adoptedAt`) and newer than H.E.R.MCP's start. Otherwise it does nothing. |
 
 It never touches the gateway or the dashboard.
 

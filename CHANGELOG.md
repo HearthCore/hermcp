@@ -1,6 +1,6 @@
 # Changelog
 
-HermCP's user-visible milestones, grouped by the week they **landed** in the project (not time spent developing). Merge dates are based on GitHub pull requests; the first public baseline is identified by its commit. No release date is assigned until a release is tagged.
+H.E.R.MCP's user-visible milestones, grouped by the week they **landed** in the project (not time spent developing). Merge dates are based on GitHub pull requests; the first public baseline is identified by its commit. No release date is assigned until a release is tagged.
 
 For the original detailed chronology, fixes, tests and commit-level links, see the preserved [pre-0.2.0 change history](docs/CHANGELOG-pre-0.2.0.md). This summary does not remove that information.
 
@@ -58,7 +58,7 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ### 2–8 November 2026 — Public foundation
 
-- Initial public HermCP code, scoped MCP server, key management, discovery, CLI and agent-assisted setup: [initial public commit](https://github.com/HearthCore/hermcp/commit/6d30221). The 0.1.0 development baseline is not presented as a tagged release.
+- Initial public H.E.R.MCP code, scoped MCP server, key management, discovery, CLI and agent-assisted setup: [initial public commit](https://github.com/HearthCore/hermcp/commit/6d30221). The 0.1.0 development baseline is not presented as a tagged release.
 - Service lifecycle and restart integration, multiplex profile-aware credentials/approval bridge, active-work visibility: [#5](https://github.com/HearthCore/hermcp/pull/5), [#10](https://github.com/HearthCore/hermcp/pull/10).
 - Client sessions, ownership, read state, run attribution and context summaries: [#14](https://github.com/HearthCore/hermcp/pull/14), [#15](https://github.com/HearthCore/hermcp/pull/15), [#17](https://github.com/HearthCore/hermcp/pull/17), [#18](https://github.com/HearthCore/hermcp/pull/18), [#19](https://github.com/HearthCore/hermcp/pull/19), [#20](https://github.com/HearthCore/hermcp/pull/20), [#21](https://github.com/HearthCore/hermcp/pull/21). Installation and documentation foundations: [#22](https://github.com/HearthCore/hermcp/pull/22), [#24](https://github.com/HearthCore/hermcp/pull/24).
 

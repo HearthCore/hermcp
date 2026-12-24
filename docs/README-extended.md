@@ -1,4 +1,4 @@
-# HermCP extended reference
+# H.E.R.MCP extended reference
 
 [← Main README](../README.md) · [Release history](../CHANGELOG.md)
 

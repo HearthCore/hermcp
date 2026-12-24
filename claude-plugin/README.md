@@ -1,7 +1,7 @@
-# hermcp (Claude-Code-Plugin)
+# H.E.R.MCP (Claude-Code-Plugin)
 
 SessionStart-Hook: beim Start einer Claude-Code-Session holt er einmal
-`ledger` vom hermcp und legt eine kompakte Zusammenfassung als Kontext ab
+`ledger` vom H.E.R.MCP und legt eine kompakte Zusammenfassung als Kontext ab
 (Verdict, laufende Runs des Key-Profils, Aufmerksamkeitszahlen, nächster Schritt).
 Nur lesend, keine Secrets im Plugin.
 
@@ -27,7 +27,7 @@ Den Key legst du lokal an, er gehört nicht ins Repo oder in Plugin-Dateien:
 hermes hermcp keys create --name claude-hermcp-status --access read --toolsets status,inbox --expires 30d
 ```
 
-Ohne `HERMCP_API_KEY` tut der Hook nichts. Bei Fehlern (hermcp nicht erreichbar,
+Ohne `HERMCP_API_KEY` tut der Hook nichts. Bei Fehlern (H.E.R.MCP nicht erreichbar,
 Timeout, unerwartete Antwort) gibt er nichts aus und endet mit Exit 0.
 
 ## Testen

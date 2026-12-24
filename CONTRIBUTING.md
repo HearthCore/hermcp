@@ -1,10 +1,12 @@
 # Contributing
 
+Use **H.E.R.MCP** as the canonical product name in human-facing prose and graphics. Keep the existing technical identifiers unchanged, including `hermcp`, `hermcp.service`, `hermes hermcp` and `HERMCP_*`. Historical snapshots and generated references retain their source spelling.
+
 Thanks for helping. Please open an issue before larger changes so we can agree on direction.
 
 ## Development setup
 
-hermcp runs inside the Hermes Agent virtualenv (it ships `starlette`, `uvicorn`, `mcp`).
+H.E.R.MCP runs inside the Hermes Agent virtualenv (it ships `starlette`, `uvicorn`, `mcp`).
 The tests import the plugin as the package `hermcp`, so the directory must be named `hermcp`:
 
 ```bash

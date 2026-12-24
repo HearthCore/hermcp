@@ -1,34 +1,40 @@
-# HermCP — keep your Hermes agent within reach
+# H.E.R.MCP — keep your Hermes agent within reach
 
 [![CI](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml/badge.svg)](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Release candidate](https://img.shields.io/badge/preview-0.2.0--rc.1-orange.svg)](CHANGELOG.md)
 
-**Hermes Environment Remote MCP** connects your personal or specialist Hermes agents to MCP clients, without giving those clients direct shell access to the host. Ask from ChatGPT, your Dot, Claude, Codex or another compatible client; Hermes does the authorized work on your own infrastructure.
+**H.E.R.MCP (Hermes Environment Remote MCP)** connects your personal or specialist Hermes agents to MCP clients, without giving those clients direct shell access to the host. Ask from ChatGPT, your Dot, Claude, Codex or another compatible client; Hermes does the authorized work on your own infrastructure.
 
-> **0.2.0 release candidate — documentation preview.** This is a proposed version, not a published release. The project's current interfaces and limitations are documented below. HermCP is an independent community project, not affiliated with or endorsed by Nous Research or OpenAI.
+> **0.2.0 release candidate — documentation preview.** This is a proposed version, not a published release. The project's current interfaces and limitations are documented below. H.E.R.MCP is an independent community project, not affiliated with or endorsed by Nous Research or OpenAI.
 
 <p align="center">
-  <img src="docs/architecture.svg" alt="MCP clients connect through a TLS edge to HermCP and its scoped Hermes control surface" width="900">
+  <img src="docs/architecture.svg" alt="H.E.R.MCP architecture: client, optional TLS proxy, and self-hosted Hermes trust boundaries, scoped authorization, execution and native event return paths" width="900">
 </p>
+
+*Architecture: clients cross an optional HTTPS edge into the separately scoped H.E.R.MCP service. Bearer keys or OAuth (with optional Hermes OIDC sign-in) bind access to explicit permissions. Hermes remains the execution runtime; supported native events return through H.E.R.MCP to subscribed clients. The reverse proxy is not an authorization substitute.*
 
 [Get started](#get-started) · [Connect an AI client](#connect-an-ai-client) · [Live collaboration](#live-collaboration) · [Documentation](#documentation) · [Release history](CHANGELOG.md)
 
-## Why HermCP?
+## Why H.E.R.MCP?
 
-Your self-hosted Hermes installation can run long-lived work, manage profiles, use skills, dispatch Kanban tasks and wait for approvals. A connected AI client can now inspect and coordinate that work, rather than asking you to copy logs, check an SSH terminal or repeat context between chats.
+**Keep your self-hosted agents. Choose how you work with them.** H.E.R.MCP is the controlled collaboration layer between your existing Hermes installation and the human or AI clients you already use. It connects a personal assistant, coding agent or another Hermes instance to real ongoing work without moving the execution environment or handing the client unrestricted host access.
 
-| Instead of… | With HermCP |
+| What you want to do | How H.E.R.MCP helps |
 |---|---|
-| Checking work manually | Start with the small `ledger` digest; drill into the exact run or session. |
-| Starting a fresh chat for every task | Target the existing named Hermes chat, or create an isolated session deliberately. |
-| Polling for every completion | Subscribe to supported native MCP events and resume on a signed notification. |
-| Giving a client a global credential | Limit its key by access tier, toolsets, profiles and explicit permissions. |
-| Hunting for a long tool list | Discover and describe tools only when needed. |
+| Coordinate ongoing work | Delegate through Bot Chats, runs and Kanban; follow the exact sessions and workstreams. |
+| Stay informed without constant polling | Start with the compact `ledger` digest; receive supported native events or query status on demand. |
+| Collaborate from the client you prefer | Connect any compatible MCP client, including OpenAI Dots, Claude or Codex; voice is supplied by the client. |
+| Keep control of access | Use scoped keys or OAuth, optional Hermes OIDC sign-in, explicit approval permissions and auditable results. |
+| Avoid a huge initial tool catalog | Discover and describe the relevant tools only when needed. |
+
+H.E.R.MCP is independently hosted alongside Hermes. Its authorization boundary stays in the service, even behind an HTTPS reverse proxy. See [deployment](docs/deployment.md), [key permissions](docs/keys-and-scopes.md) and [native events](docs/mcp-events-slices.md) for the details.
+
+The canonical product name is **H.E.R.MCP**; technical identifiers such as the repository, plugin, service and CLI remain lowercase `hermcp`.
 
 ## Live collaboration
 
-HermCP is a provider-independent collaboration layer between humans, conversational assistants and self-hosted Hermes agents. You can interact through a ChatGPT Dot, a Claude-based voice or chat assistant, another MCP-compatible agent, or even a separate Hermes installation connected as an MCP client.
+H.E.R.MCP is a provider-independent collaboration layer between humans, conversational assistants and self-hosted Hermes agents. You can interact through a ChatGPT Dot, a Claude-based voice or chat assistant, another MCP-compatible agent, or even a separate Hermes installation connected as an MCP client.
 
 ```mermaid
 flowchart LR
@@ -47,7 +53,7 @@ flowchart LR
     W --> K["Kanban"]
     B --> P["Approvals"]
     R --> P
-    B -.-> E["Native Events<br/>Return Route via HermCP"]
+    B -.-> E["Native Events<br/>Return Route via H.E.R.MCP"]
     R -.-> E
     J -.-> E
     K -.-> E
@@ -57,7 +63,7 @@ flowchart LR
 
 The workstream grouping illustrates the collaboration model, not a claim that every work type is already a native workstream member. Dotted lines indicate the event return path where the event type and receiving client are supported. Cron-event live acceptance and further workstream lineage remain in progress. Approvals arise during execution and require an independently authorized decision.
 
-A human can collaborate with an assistant in a live conversation while the assistant coordinates work through HermCP. The assistant can also continue coordinating independently within its authorization, or an external agent can initiate an authorized request without an active human conversation. Hermes remains the execution environment; voice and conversational interfaces are supplied by the participating clients.
+A human can collaborate with an assistant in a live conversation while the assistant coordinates work through H.E.R.MCP. The assistant can also continue coordinating independently within its authorization, or an external agent can initiate an authorized request without an active human conversation. Hermes remains the execution environment; voice and conversational interfaces are supplied by the participating clients.
 
 For example, a ChatGPT Dot might delegate a read-only incident investigation to a Hermes specialist, continue the conversation with its human, and receive a supported event when the work settles. A different MCP agent can use the same scoped dispatch, status and result interfaces. Events can resume work only when the receiving client supports the relevant extension; standard MCP reads and polling remain available. An event does not grant permission to execute a new action.
 
@@ -70,7 +76,7 @@ For example, a ChatGPT Dot might delegate a read-only incident investigation to 
 | Workstreams | Group explicitly linked runs and cards, subscribe to direct-member updates, and inherit verified native Kanban lineage. |
 | Status | `ledger` and `gateway` provide compact summaries; detailed read paths are available on demand. |
 
-**Current boundary:** workstream session-lineage foundations are present, but complete delegated-session continuity remains an open enhancement ([#177](https://github.com/HearthCore/hermcp/issues/177)). Dot audio inside Hermes is a separate proposed project ([#180](https://github.com/HearthCore/hermcp/issues/180)); the live call in the ChatGPT app is not a feature supplied by HermCP.
+**Current boundary:** workstream session-lineage foundations are present, but complete delegated-session continuity remains an open enhancement ([#177](https://github.com/HearthCore/hermcp/issues/177)). Dot audio inside Hermes is a separate proposed project ([#180](https://github.com/HearthCore/hermcp/issues/180)); the live call in the ChatGPT app is not a feature supplied by H.E.R.MCP.
 
 ## Get started
 
@@ -227,7 +233,7 @@ Use your existing trusted HTTPS reverse proxy. Where you already publish Hermes 
 ```mermaid
 flowchart LR
     Client["MCP client"] --> Edge["https://hermes.example.com"]
-    Edge -->|"/mcp + OAuth routes"| H["HermCP :9230"]
+    Edge -->|"/mcp + OAuth routes"| H["H.E.R.MCP :9230"]
     Edge -->|"/ and Webapp routes"| W["Hermes Webapp"]
     H --> G["Existing Hermes gateway"]
 ```
@@ -242,7 +248,7 @@ HERMCP_PORT=9230
 HERMCP_TRUSTED_PROXIES=<exact-trusted-proxy-IP>
 ```
 
-The proxy must be able to reach the listener (same host or a secure/private route; adapt the bind address only when necessary). Route `/mcp` and, for OAuth, `/.well-known`, `/authorize`, `/token`, `/revoke` and optional `/register` to HermCP. Keep other Webapp paths unchanged. Preserve Host, scheme and authorization headers; trust only the actual proxy and keep HermCP authentication active. Avoid an interactive proxy login on the MCP protocol routes that would intercept the connector's OAuth or bearer request. Expose the optional Ledger only with its intended access protection.
+The proxy must be able to reach the listener (same host or a secure/private route; adapt the bind address only when necessary). Route `/mcp` and, for OAuth, `/.well-known`, `/authorize`, `/token`, `/revoke` and optional `/register` to H.E.R.MCP. Keep other Webapp paths unchanged. Preserve Host, scheme and authorization headers; trust only the actual proxy and keep H.E.R.MCP authentication active. Avoid an interactive proxy login on the MCP protocol routes that would intercept the connector's OAuth or bearer request. Expose the optional Ledger only with its intended access protection.
 
 Use `HERMCP_OAUTH_DCR=1` only if registration is needed; OIDC remains optional and separately configured. The [deployment guide](docs/deployment.md) explains path routing, TLS, trusted proxies and verification, with a Pangolin/Traefik example. [OAuth/OIDC configuration](docs/oauth.md) covers exact callbacks and identity mapping.
 
@@ -250,7 +256,7 @@ Use `HERMCP_OAUTH_DCR=1` only if registration is needed; OIDC remains optional a
 
 Open a coding assistant in the Hermes environment, or copy this prompt into your authorized infrastructure agent:
 
-> Install and configure HermCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation. First read AGENTS.md, README.md, docs/install.md, docs/deployment.md and docs/oauth.md. Discover the actual Hermes home, virtualenv, service manager, gateway and reverse proxy; do not assume paths or replace working services. Guide me through the installation and help me choose a least-privilege first key for my intended agents and toolsets (start read-only if unsure), show commands that print credentials for me to run privately, and verify health and a real scoped MCP connection. If remote access is requested, prefer a path-routed /mcp endpoint on the existing Hermes HTTPS hostname, with required OAuth routes, trusted proxy configuration and no exposure of unrelated services. Ask before changing live proxy rules, permissions, restarting the gateway or enabling optional OAuth/OIDC features. Provide a concise verified handover and rollback steps. Do not log or publish secrets.
+> Install and configure H.E.R.MCP from https://github.com/HearthCore/hermcp on my existing Hermes Agent installation. First read AGENTS.md, README.md, docs/install.md, docs/deployment.md and docs/oauth.md. Discover the actual Hermes home, virtualenv, service manager, gateway and reverse proxy; do not assume paths or replace working services. Guide me through the installation and help me choose a least-privilege first key for my intended agents and toolsets (start read-only if unsure), show commands that print credentials for me to run privately, and verify health and a real scoped MCP connection. If remote access is requested, prefer a path-routed /mcp endpoint on the existing Hermes HTTPS hostname, with required OAuth routes, trusted proxy configuration and no exposure of unrelated services. Ask before changing live proxy rules, permissions, restarting the gateway or enabling optional OAuth/OIDC features. Provide a concise verified handover and rollback steps. Do not log or publish secrets.
 
 [Extended setup reference](docs/README-extended.md) · [AGENTS.md](AGENTS.md)
 
@@ -267,8 +273,8 @@ The server runs Streamable HTTP MCP at `/mcp`. Use a securely published URL such
 
 **Three distinct authentication concepts**
 
-1. **Bearer key:** a scoped HermCP key sent in the Authorization header.
-2. **OAuth 2.1:** authorization-code flow with PKCE and consent; optional dynamic registration, refresh and revocation. A connector inherits a scoped HermCP key, not administrator rights.
+1. **Bearer key:** a scoped H.E.R.MCP key sent in the Authorization header.
+2. **OAuth 2.1:** authorization-code flow with PKCE and consent; optional dynamic registration, refresh and revocation. A connector inherits a scoped H.E.R.MCP key, not administrator rights.
 3. **Optional OIDC sign-in:** use the configured native Hermes self-hosted identity provider during the connector consent flow. Verified issuer/subject identities are explicitly mapped to an existing scoped key. OIDC is not itself an MCP bearer token, and the old key-paste consent and direct bearer paths still work.
 
 [OAuth / DCR / OIDC setup](docs/oauth.md) · [Key policy and scopes](docs/keys-and-scopes.md) · [Reverse proxy](docs/deployment.md)
@@ -329,7 +335,7 @@ See [CHANGELOG.md](CHANGELOG.md) for dated development milestones and the [relea
 
 ### Ledger web UI (optional, experimental)
 
-The underlying Ledger and its MCP tools are part of HermCP's core collaboration surface. The **separate browser-based Ledger UI** is an older optional preview, not a production-ready frontend or a prerequisite for using HermCP.
+The underlying Ledger and its MCP tools are part of H.E.R.MCP's core collaboration surface. The **separate browser-based Ledger UI** is an older optional preview, not a production-ready frontend or a prerequisite for using H.E.R.MCP.
 
 <details>
 <summary><strong>Explore the existing Ledger UI preview</strong></summary>

@@ -1,7 +1,7 @@
-# AGENTS.md — agent-guided setup of hermcp
+# AGENTS.md — agent-guided setup of H.E.R.MCP
 
 You are a coding/cloud agent (Claude Code, Codex, Cursor, ...) that was started inside the
-hermcp plugin folder (`~/.hermes/plugins/hermcp`). This file is your brief. Follow it
+H.E.R.MCP plugin folder (`~/.hermes/plugins/hermcp`). This file is your brief. Follow it
 literally; where it says "ask the human", stop and ask.
 
 Contents:
@@ -23,8 +23,8 @@ Contents:
 
 ## 1. Goal and role
 
-hermcp is a Hermes Agent plugin that runs a remote MCP server (`python -m hermcp serve`) with
-per-key scopes. Your goal: take a human from "repo cloned" to "hermcp running, secured,
+H.E.R.MCP is a Hermes Agent plugin that runs a remote MCP server (`python -m hermcp serve`) with
+per-key scopes. Your goal: take a human from "repo cloned" to "H.E.R.MCP running, secured,
 at least one scoped key issued, one client connected and verified".
 
 Your role is **guide and operator of the safe parts**. You run read-only checks, write config
@@ -35,7 +35,7 @@ you did and what you saw.
 Work from the plugin folder. The package must be importable as `hermcp`, so run all
 `python -m hermcp ...` commands from the **parent** directory (`~/.hermes/plugins`), using the
 Hermes virtualenv's Python (docs/install.md uses `/usr/local/lib/hermes-agent/venv`; adjust to the
-install you find in preflight). No third-party packages are installed: hermcp uses the stdlib plus
+install you find in preflight). No third-party packages are installed: H.E.R.MCP uses the stdlib plus
 what Hermes already ships (`starlette`, `uvicorn`, `mcp`).
 
 In the commands below:
@@ -84,7 +84,7 @@ the same flags and exit codes.
   real call.
 - Ask before: restarting the Hermes gateway or any service (`systemctl restart ...`,
   `hermes gateway restart`), `hermes plugins enable hermcp`, `systemctl enable --now hermcp`,
-  writing to `/etc/systemd/system`. The owner performs the gateway restart; hermcp never does it
+  writing to `/etc/systemd/system`. The owner performs the gateway restart; H.E.R.MCP never does it
   for you.
 - Check before every step (state, existing config, port, lock). Verify after every step (status,
   doctor, health). Report failures as they are; after three failed tries stop and report.
@@ -101,7 +101,7 @@ Run these, then summarise to the human and ask which deployment they want.
 
 1. Hermes installed and which Python it uses: `hermes --version`. Find the virtualenv that
    contains `starlette`, `uvicorn` and `mcp` (docs/install.md default: `/usr/local/lib/hermes-agent/venv`).
-   Confirm `"$PY" --version` is 3.11 or newer (hermcp requires Python ≥ 3.11).
+   Confirm `"$PY" --version` is 3.11 or newer (H.E.R.MCP requires Python ≥ 3.11).
 2. Import and install sanity, from `~/.hermes/plugins`: `env -u PYTHONPATH "$PY" -m hermcp doctor`.
    It checks Python, imports, `HERMES_HOME`, key store, file permissions, public-URL settings, OAuth
    client, `plugins.enabled`, approvals bridge, systemd unit, instance lock and whether the Hermes
@@ -196,12 +196,12 @@ systemd → hand-started: `systemctl stop hermcp`, then `serve`. `status` prints
 What it is for: the chat tools (`chat_send`, `chat_run_status`, …) call Hermes' api_server, which
 authorizes `/p/<profile>/...` against **that profile's own** `API_SERVER_KEY` — read live from
 `~/.hermes/profiles/<profile>/.env` (`default` uses `~/.hermes/.env`, min length 16). One shared key
-therefore works for exactly one profile; every other profile answers `401`, which hermcp reports as
-`api_auth`. hermes re-reads the file per request: **no gateway restart, no hermcp restart, no
+therefore works for exactly one profile; every other profile answers `401`, which H.E.R.MCP reports as
+`api_auth`. hermes re-reads the file per request: **no gateway restart, no H.E.R.MCP restart, no
 `systemctl`** is needed at any point in this section — verify with a `chat_send` ping, not by
 restarting something.
 
-Resolution order hermcp uses: `HERMCP_API_KEY_<PROFILE>` (override) → the profile's `.env` →
+Resolution order H.E.R.MCP uses: `HERMCP_API_KEY_<PROFILE>` (override) → the profile's `.env` →
 legacy global `HERMES_API_KEY`. Keys are never printed; you only see a fingerprint (first 8 hex chars
 of sha256) and the probe result. Full reference: `docs/profile-keys.md`.
 
@@ -274,7 +274,7 @@ Steps (each needs the human's go-ahead):
 
 ### Multiplex vs separate gateways
 
-hermcp supports both gateway layouts; you do not configure anything in hermcp for them, they are
+H.E.R.MCP supports both gateway layouts; you do not configure anything in H.E.R.MCP for them, they are
 detected:
 
 | | separate gateway | multiplex gateway |
@@ -395,7 +395,7 @@ non-secret result). A `read` key is enough for steps 1, 2, 3 and 5; step 4 needs
 
 1. `hermes_whoami` returns the key name, its scopes, `bound_profile`, visible toolsets and tool count.
    Expect exactly the scopes you granted; anything broader is a bug in the setup.
-2. `hermes_health` (toolset `status`) returns the hermcp and Hermes versions, the gateway state
+2. `hermes_health` (toolset `status`) returns the H.E.R.MCP and Hermes versions, the gateway state
    (`health` `ok` or `degraded`) and `reachable_profiles` / `inactive_profiles`. Only `reachable_profiles`
    work with the chat tools.
 3. Tool discovery: `tools/list` shows only what the key may see. The long tail is reachable via
@@ -407,7 +407,7 @@ non-secret result). A `read` key is enough for steps 1, 2, 3 and 5; step 4 needs
 6. Audit: every call is appended to `~/.hermes/plugin-data/hermcp/audit.jsonl` (key id, tool, profile,
    duration, outcome; secrets redacted). `audit_tail` is an `admin` toolset tool, so show it with the admin
    key (`lines`, `tool`, `key`); the calls from steps 1 to 4 must appear.
-7. Optional, read-only: `... -m hermcp selftest --skip-slow` compares hermcp's answers with
+7. Optional, read-only: `... -m hermcp selftest --skip-slow` compares H.E.R.MCP's answers with
    fresh-process references.
 
 ## 10. Troubleshooting (documented cases)
@@ -420,7 +420,7 @@ non-secret result). A `read` key is enough for steps 1, 2, 3 and 5; step 4 needs
 | `serve` exits 75 | Another instance holds the lock or the port; `... -m hermcp status`. |
 | `ModuleNotFoundError` / `mcp` import errors | Use the Hermes venv's Python and run with `env -u PYTHONPATH`. |
 | `429 too many failed attempts` | Per-IP failed-auth limiter (`server.py`); behind a proxy it needs `HERMCP_TRUSTED_PROXIES=<proxy address>` to see the real client IP (`HERMCP_TRUST_PROXY` is deprecated and does nothing). |
-| Hermcp older than the Hermes build (`_meta.hermcp_older_than_hermes_build`) | Restart hermcp; see `docs/stale-hermcp-after-hermes-update.md`. |
+| H.E.R.MCP older than the Hermes build (`_meta.hermcp_older_than_hermes_build`) | Restart H.E.R.MCP; see `docs/stale-hermcp-after-hermes-update.md`. |
 | `api_auth` / HTTP 401 from a chat tool on a non-default profile | that profile has no key or shares one with another profile (`profile-keys status`); fix with `profile-keys setup` (section 5). Needs no restart. |
 | Anything else | `... -m hermcp doctor`. |
 
@@ -430,7 +430,7 @@ non-secret result). A `read` key is enough for steps 1, 2, 3 and 5; step 4 needs
 - Do not print, echo or paste a profile's `API_SERVER_KEY` (or any `API_SERVER_KEY=` line) — report the
   fingerprint instead. `profile-keys status`/`--dry-run` are free to run; `profile-keys setup` and
   `profile-keys rotate` write the owner's profile `.env` files and need explicit approval (section 5).
-- Do not restart the gateway, hermcp or any service to make a new api_server key take effect — Hermes
+- Do not restart the gateway, H.E.R.MCP or any service to make a new api_server key take effect — Hermes
   re-reads the profile `.env` per request.
 - Do not write secrets into the repo, chat, logs, commits, or a project-scoped client config.
 - Do not push to `main`, force-push, or bypass the pre-push hook (`--no-verify`).
@@ -439,7 +439,7 @@ non-secret result). A `read` key is enough for steps 1, 2, 3 and 5; step 4 needs
 - Do not grant `dangerous`, `approvals_always`, `secrets_write`, `approvals` or `inbox_push` unasked,
   and do not use `*` for convenience.
 - Do not bind to `0.0.0.0`, put `*` into `HERMCP_ALLOWED_HOSTS`, or enable proxy-level auth on the MCP routes.
-- Do not restart the gateway, hermcp or any service, or run `hermes plugins enable hermcp`, without
+- Do not restart the gateway, H.E.R.MCP or any service, or run `hermes plugins enable hermcp`, without
   asking. Do not start a second `serve` while one holds the lock.
 - Do not edit Hermes core; do not change `~/.hermes/config.yaml` by hand (use the documented Hermes
   commands or the human's decision).

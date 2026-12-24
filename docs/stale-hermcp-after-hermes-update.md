@@ -1,7 +1,7 @@
-# hermcp after a Hermes update: stale process
+# H.E.R.MCP after a Hermes update: stale process
 
-hermcp keeps its Python modules in memory. A Hermes update replaces the code on disk
-(`/usr/local/lib/hermes-agent`), but a running hermcp keeps answering from the old modules until it
+H.E.R.MCP keeps its Python modules in memory. A Hermes update replaces the code on disk
+(`/usr/local/lib/hermes-agent`), but a running H.E.R.MCP keeps answering from the old modules until it
 restarts. Subprocess-backed tools (for example `hermes -p X ...` calls) already see the new code;
 in-process answers do not.
 
@@ -15,7 +15,7 @@ in-process answers do not.
 
 Every tool returns `_meta`, so the warning shows up in `gateway` and `orchestration_overview`.
 
-## Two ways to restart hermcp
+## Two ways to restart H.E.R.MCP
 
 1. **Automatic (after a Hermes update):** `hermcp-restart.path` watches `install-stamp.json`.
    Hermes writes that file atomically when an update finishes. The path unit starts
@@ -28,7 +28,7 @@ Every tool returns `_meta`, so the warning shows up in `gateway` and `orchestrat
      with the exact command and side effects;
    - with `confirm=true` it queues
      `systemd-run --on-active=3s --timer-property=AccuracySec=100ms systemctl restart hermcp.service`
-     and answers first. hermcp exits and comes back about 3 s later;
+     and answers first. H.E.R.MCP exits and comes back about 3 s later;
    - `applied: true` is reported only after the exit code of `systemd-run` was 0 **and** the queued
      timer was confirmed `active`. A failed or vanished timer answers with `restart_failed`,
      `applied: false` and the exit code / timer state;

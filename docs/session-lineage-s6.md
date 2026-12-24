@@ -21,7 +21,7 @@ line numbers are from that tree). Nothing was executed live.
 `acp_adapter/provenance.py` derives the same compression facts (`parent.end_reason == 'compression'`) and
 states that delegate and branch children share `parent_session_id` but are not compaction boundaries.
 
-## What hermcp currently knows (the gap)
+## What H.E.R.MCP currently knows (the gap)
 
 * `tools/chat.py` `_bind_run` records `session_id` as the **requested** argument of `chat_send`. For a
   new session that argument is `None`, and the native session id the gateway assigns is never stored.
