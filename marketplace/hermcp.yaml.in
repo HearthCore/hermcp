@@ -1,0 +1,24 @@
+# Render with scripts/render_marketplace_entry.py after the candidate commit exists.
+# This is a review template, not an installed/catalogued entry.
+name: hermcp
+title: H.E.R.MCP
+repo: https://github.com/HearthCore/hermcp
+sha: "__CANDIDATE_SHA__"
+description: Scoped remote MCP control plane for self-hosted Hermes agents.
+maintainer: HearthCore
+tier: community
+category: automation
+requires_hermes: ">=1.1.1"
+version: "0.2.0"
+docs_url: https://github.com/HearthCore/hermcp
+readme: true
+platforms: [linux]
+capabilities:
+  provides_tools: []
+  provides_hooks:
+    - on_session_end
+    - post_approval_response
+    - pre_approval_request
+    - pre_gateway_dispatch
+  provides_middleware: []
+  requires_env: []

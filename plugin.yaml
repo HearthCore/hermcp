@@ -11,3 +11,18 @@ description: >
 author: HearthCore
 platforms:
   - linux
+requires_hermes: ">=1.1.1"
+# These are the runtime pins of the supported Hermes release (including its MCP extra).
+python_dependencies:
+  - mcp==2.3.0
+  - starlette==1.10.0
+  - uvicorn==0.54.0
+  - httpx==0.28.1
+provides_tools: []
+provides_hooks:
+  - on_session_end
+  - post_approval_response
+  - pre_approval_request
+  - pre_gateway_dispatch
+provides_middleware: []
+requires_env: []

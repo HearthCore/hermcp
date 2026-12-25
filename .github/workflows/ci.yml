@@ -62,3 +62,15 @@ jobs:
       - name: Run page-script tests
         working-directory: hermcp
         run: node --test tests/test_ledger_js.mjs
+
+  marketplace:
+    uses: ./.github/workflows/marketplace-admission.yml
+
+  release-candidate:
+    # The same workflow (and therefore the same GitHub event SHA) must be
+    # green before a release tag/candidate is approved for publication.
+    needs: [lint, test, bundle, marketplace]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record checked release-candidate SHA
+        run: echo "All required gates passed for $GITHUB_SHA"
