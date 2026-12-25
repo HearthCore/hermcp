@@ -116,6 +116,9 @@ class EventsService:
         if params.get("cursor") is not None:
             raise ValueError("event replay cursor is not supported")
         name, args, typed = self._selection(record, params)
+        include_context = params.get("includeContext", False)
+        if type(include_context) is not bool:
+            raise ValueError("includeContext must be boolean")
         delivery = params.get("delivery")
         now = self.clock()
         if typed is None:
@@ -169,7 +172,7 @@ class EventsService:
             if typed is None:
                 if not bind_subscription(self.inbox, fresh, run_id=args["run_id"], profile=args["profile"],
                                          callback_url=canonical, signing_secret=secret, expires_at=expires_at,
-                                         subscription_id=sub_id, now=now):
+                                         subscription_id=sub_id, now=now, include_context=include_context):
                     raise PermissionError("subscription authorization changed")
             else:
                 kind, keys, types, definition = typed
@@ -179,7 +182,7 @@ class EventsService:
                 self.inbox.upsert_subscription(subscription_id=sub_id, owner_key_id=fresh.id,
                                                key_fingerprint=generation, callback_url=canonical,
                                                signing_secret=secret, expires_at=expires_at, now=now,
-                                               selector_kind=kind, selector_keys=keys, event_types=types)
+                                               selector_kind=kind, selector_keys=keys, event_types=types, include_context=include_context)
         except ToolError as exc:
             if exc.code == "subscription_denied":
                 raise PermissionError("run is not an owned watch") from None

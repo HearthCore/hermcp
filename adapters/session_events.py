@@ -128,7 +128,8 @@ def settled_payload(*, profile: str, session_id: str, run_id: str, turn_id: str,
 
 
 def emit_settled_turn(inbox, *, profile: str, session_id: str, run_id: str, turn_id: str, status: str,
-                      settled_at: float | None = None, summary: str | None = None) -> str | None:
+                      settled_at: float | None = None, summary: str | None = None,
+                      context_snapshot: dict | None = None) -> str | None:
     """Append one settled-turn event through the ledger. Returns its stable event id, or None.
 
     ``identity`` is the turn: retries of the same turn (a hook fired twice, a resumed finalize) map to
@@ -144,7 +145,7 @@ def emit_settled_turn(inbox, *, profile: str, session_id: str, run_id: str, turn
     return inbox.append_typed_event(name=SESSION_TURN_SETTLED, identity=f"{session_id}:{turn_id}",
                                     observed_at=at, selectors={"session_turn": {"profile": profile,
                                                                                "session_id": session_id}},
-                                    payload=payload)
+                                    payload=payload, context_snapshot=context_snapshot)
 
 
 def authorize_subscribe(inbox, key, keys: dict, event_types, now: float) -> bool:
@@ -261,7 +262,8 @@ def turn_end_status(kwargs: dict) -> str | None:
     return None
 
 
-def emit_turn_end(inbox, profile: str, kwargs: dict, *, settled_at: float | None = None) -> str | None:
+def emit_turn_end(inbox, profile: str, kwargs: dict, *, settled_at: float | None = None,
+                  context_snapshot: dict | None = None) -> str | None:
     """Append one settled turn from an ``on_session_end`` call. Metadata only: no summary, no text."""
     identity = turn_end_identity(kwargs)
     status = turn_end_status(kwargs) if identity else None
@@ -271,7 +273,7 @@ def emit_turn_end(inbox, profile: str, kwargs: dict, *, settled_at: float | None
     task_id = kwargs.get("task_id")
     run_id = task_id if isinstance(task_id, str) and task_id else turn_id
     return emit_settled_turn(inbox, profile=profile, session_id=session_id, run_id=run_id, turn_id=turn_id,
-                             status=status, settled_at=settled_at, summary="")
+                             status=status, settled_at=settled_at, summary="", context_snapshot=context_snapshot)
 
 
 def handle_turn_end(**kwargs) -> None:
@@ -285,7 +287,20 @@ def handle_turn_end(**kwargs) -> None:
         settings = _hook_settings()
         if settings is None:
             return
-        emit_turn_end(get_inbox(settings), profile, kwargs)
+        box = get_inbox(settings)
+        snapshot = None
+        at = time.time()
+        if getattr(settings, "mcp_events", False) and turn_end_status(kwargs) == "completed":
+            try:
+                from hermes_constants import get_hermes_home
+                from ..keys import KeyStore
+                from .context_events import Capture
+
+                snapshot = Capture(settings, box, KeyStore(settings.data / "keys.json"), remaining=1).turn(
+                    profile, kwargs["session_id"], actual_home=get_hermes_home(), model=kwargs.get("model"))
+            except Exception:  # noqa: BLE001
+                pass
+        emit_turn_end(box, profile, kwargs, settled_at=at, context_snapshot=snapshot)
     except Exception as exc:  # noqa: BLE001 - an observer never breaks the turn it observes
         log.warning("session turn event not appended (%s)", type(exc).__name__)
 

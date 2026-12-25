@@ -6,7 +6,7 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
-- **Native context telemetry:** opt-in bounded session context and cache observations on existing tools, with explicit scoped cumulative usage and pre-admission snapshots ([#197](https://github.com/HearthCore/hermcp/issues/197)).
+- **Native context telemetry:** opt-in bounded session context and cache observations on existing tools, with explicit scoped cumulative usage pre-admission snapshots and optional permission-scoped immutable MCP return-route context ([#197](https://github.com/HearthCore/hermcp/issues/197)).
 
 - **Workstream run provenance:** retain exact native run-to-session evidence at admission and retry safely after restart, without inferring delegated membership ([#177](https://github.com/HearthCore/hermcp/issues/177)).
 

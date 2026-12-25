@@ -208,12 +208,14 @@ def _identity(row) -> tuple:
             row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens)
 
 
-def _read(store, path: Path, sid: str, budget: Budget, now: float) -> dict[str, Any] | None:
+def _read(store, path: Path, sid: str, budget: Budget, now: float, *,
+          generation: int | None = None, allow_ended: bool = False) -> dict[str, Any] | None:
     from persistence.conversation.messages import ConversationRequest
     from agent.usage_anchor import anchored_reading
 
     row = store.sessions.get(sid)
-    if row is None or row.session_id != sid:
+    if (row is None or row.session_id != sid
+            or (generation is not None and row.runtime_generation != generation)):
         return None
     out = _unknown(now)
     out["usage"] = usage_summary({k: getattr(row, k, None) for k in
@@ -222,7 +224,7 @@ def _read(store, path: Path, sid: str, budget: Budget, now: float) -> dict[str, 
     route, actual = _route(row)
     out["route"] = route
     anchor = row.model_config.get("_usage_anchor") if not row.model_config_corrupt else None
-    if not actual or not isinstance(anchor, dict) or row.ended_at is not None:
+    if not actual or not isinstance(anchor, dict) or (row.ended_at is not None and not allow_ended):
         return out
     revision = store.messages.conversation_revision(sid)
     if revision.active_count > min(budget.rows, MAX_MESSAGES):
@@ -256,9 +258,10 @@ def _read(store, path: Path, sid: str, budget: Budget, now: float) -> dict[str, 
 class Reader:
     """A request-local budget and memoization; callers must authorize each exact session first."""
 
-    def __init__(self, settings, *, now: float | None = None):
+    def __init__(self, settings, *, now: float | None = None, generation: int | None = None, allow_ended=False):
         self.settings = settings
         self.now = time.time() if now is None else now
+        self.generation, self.allow_ended = generation, allow_ended
         self.budget = Budget()
         self._seen: dict[tuple[str, str], dict[str, Any] | None] = {}
 
@@ -280,7 +283,8 @@ class Reader:
                 with open_persistence_reader(path, patience_s=0.15, record_init_error=False) as store:
                     for sid in pending:
                         try:
-                            self._seen[(profile, sid)] = _read(store, path, sid, self.budget, self.now)
+                            self._seen[(profile, sid)] = _read(store, path, sid, self.budget, self.now,
+                                                               generation=self.generation, allow_ended=self.allow_ended)
                         except Exception:  # noqa: BLE001 - optional telemetry must never break a tool/event
                             self._seen[(profile, sid)] = None
             except Exception:  # noqa: BLE001
@@ -295,7 +299,9 @@ def compact(view: dict[str, Any], *, phase: str | None = None, route_override: b
     data.update(compaction_remaining_tokens=view["compaction"]["remaining_tokens"], cache_state=cache["state"],
                 cache_remaining_seconds=cache["remaining_seconds"], cache_guaranteed_until=cache["guaranteed_until"],
                 cache_estimated_until=cache["estimated_until"], cache_ttl_seconds=cache["ttl_seconds"],
-                cache_confidence=cache["confidence"], api_call_count=view["usage"]["api_call_count"],
+                cache_confidence=cache["confidence"], cache_account_binding=cache["account_binding"],
+                cache_last_touch_at=cache["last_cache_touch_at"], api_call_count=view["usage"]["api_call_count"],
+                api_call_count_scope="session_cumulative" if view["usage"]["api_call_count"] is not None else None,
                 reuse_hint=None if route_override else view["reuse_hint"])
     if phase:
         data["phase"] = phase

@@ -68,7 +68,8 @@ def revalidate_subscription(subscription: dict[str, Any], keys: KeyStore, inbox,
 
 
 def bind_subscription(store, record, *, run_id: str, profile: str, callback_url: str,
-                      signing_secret: str, expires_at: float, subscription_id: str, now: float | None = None):
+                      signing_secret: str, expires_at: float, subscription_id: str, now: float | None = None,
+                      include_context: bool = False):
     """Persist an already-authorized one-run subscription without exposing its signing secret."""
     now = time.time() if now is None else now
     if record.disabled or record.expired(now) or not record.scopes.profile_allowed(profile):
@@ -79,5 +80,5 @@ def bind_subscription(store, record, *, run_id: str, profile: str, callback_url:
     store.upsert_subscription(subscription_id=subscription_id, run_id=run_id, profile=profile,
                               owner_key_id=record.id, key_fingerprint=owner_fingerprint(record.hash),
                               callback_url=callback_url, signing_secret=signing_secret,
-                              expires_at=expires_at, now=now)
+                              expires_at=expires_at, now=now, include_context=include_context)
     return True

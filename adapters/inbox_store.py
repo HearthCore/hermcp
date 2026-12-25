@@ -231,7 +231,7 @@ class Inbox:
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_events_dedupe ON events(dedupe_key) "
                    "WHERE dedupe_key IS NOT NULL")
         db.execute("CREATE INDEX IF NOT EXISTS ix_events_run ON events(run_id)")
-        for name in ("event_identity", "event_selectors", "event_payload"):
+        for name in ("event_identity", "event_selectors", "event_payload", "context_snapshot"):
             if name not in have:
                 db.execute(f"ALTER TABLE events ADD COLUMN {name} TEXT")
         db.execute("""CREATE TABLE IF NOT EXISTS watches (
@@ -259,6 +259,9 @@ class Inbox:
                        "'run',json_object('profile',profile,'run_id',run_id),'[\"hermes.run.settled\"]' "
                        "FROM subscriptions_run_legacy")
             db.execute("DROP TABLE subscriptions_run_legacy")
+        if "include_context" not in {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}:
+            db.execute("ALTER TABLE subscriptions ADD COLUMN include_context INTEGER NOT NULL DEFAULT 0")
+
         db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_selector "
                    "ON subscriptions(selector_kind,selector_keys)")
         # Idempotent repair if a previous process stopped after ALTER but before backfill.
@@ -660,9 +663,14 @@ class Inbox:
     def push_system(self, *, kind: str, summary: str, run_id: str, profile: str, requester: str,
                     dedupe_key: str, session_id: str | None = None, approval_id: str | None = None,
                     action: str | None = None, rationale: str | None = None,
-                    severity: str = "info") -> dict[str, Any] | None:
+                    severity: str = "info", context_snapshot: dict | None = None) -> dict[str, Any] | None:
         """Watcher-only insert (no token, no HTTP). Returns None for a duplicate or when the per-run
         cap suppresses a non-terminal event."""
+        from . import context_events
+
+        encoded = context_events.encode_snapshot(context_snapshot) if kind in TERMINAL_KINDS else None
+        if encoded and (context_snapshot["profile"] != profile or context_snapshot["session_id"] != session_id):
+            encoded = None
         ts = _now().strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._session() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -682,11 +690,11 @@ class Inbox:
             try:
                 cur = db.execute(
                     "INSERT INTO events(ts,source,kind,summary,ref,severity,pushed_by,run_id,session_id,profile,"
-                    "approval_id,requester,action,rationale,origin,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "approval_id,requester,action,rationale,origin,dedupe_key,context_snapshot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (ts, "hermes", kind, clean_text(summary)[:MAX_SUMMARY], run_id, severity, "hermcp:watcher",
                      run_id, session_id, profile, approval_id, requester,
                      clean_text(action)[:MAX_ACTION] if action else None,
-                     clean_text(rationale)[:MAX_RATIONALE] if rationale else None, "watcher", dedupe_key))
+                     clean_text(rationale)[:MAX_RATIONALE] if rationale else None, "watcher", dedupe_key, encoded))
             except sqlite3.IntegrityError:
                 return None
             if kind in TERMINAL_KINDS:
@@ -715,14 +723,17 @@ class Inbox:
             return after - before
 
     def append_typed_event(self, *, name: str, identity: str, observed_at: float, selectors: dict[str, dict],
-                           payload: dict, db: sqlite3.Connection | None = None) -> str:
+                           payload: dict, db: sqlite3.Connection | None = None, context_snapshot: dict | None = None) -> str:
         """Append a trusted source transition and fan out in the same transaction.
 
         Pass the existing writer transaction if the source is in this ledger.
         The source supplies a stable identity within the event type, not a new ID per retry.
         """
-        from . import mcp_events
+        from . import context_events, mcp_events
 
+        encoded = context_events.encode_snapshot(context_snapshot)
+        if encoded and not context_events.delivery_snapshot(encoded, name=name, payload=payload, session_id=None):
+            encoded = None
         if not selectors:
             raise ValueError("An event needs at least one exact selector")
         for kind, keys in selectors.items():
@@ -740,10 +751,10 @@ class Inbox:
 
         def append(conn):
             cur = conn.execute("""INSERT INTO events(ts,source,kind,summary,origin,dedupe_key,
-                                  event_identity,event_selectors,event_payload)
-                VALUES(?,'hermes',?,'','mcp_event',?,?,?,?) ON CONFLICT(dedupe_key)
+                                  event_identity,event_selectors,event_payload,context_snapshot)
+                VALUES(?,'hermes',?,'','mcp_event',?,?,?,?,?) ON CONFLICT(dedupe_key)
                 WHERE dedupe_key IS NOT NULL DO NOTHING""",
-                               (stamp, name, "mcp:" + event_id, event_id, selectors_json, payload_json))
+                               (stamp, name, "mcp:" + event_id, event_id, selectors_json, payload_json, encoded))
             if cur.rowcount:
                 self._enqueue_typed_event(conn, cur.lastrowid, time.time())
                 self._rotate(conn, typed=True)
@@ -1026,9 +1037,11 @@ class Inbox:
                             callback_url: str, signing_secret: str, expires_at: float, now: float | None = None,
                             run_id: str | None = None, profile: str | None = None,
                             selector_kind: str = "run", selector_keys: dict | None = None,
-                            event_types: tuple[str, ...] = ("hermes.run.settled",)) -> str:
+                            event_types: tuple[str, ...] = ("hermes.run.settled",), include_context: bool = False) -> str:
         """Persist an exact subscription; the legacy run API keeps its watch and uniqueness checks."""
         now = time.time() if now is None else now
+        if type(include_context) is not bool:
+            raise ToolError("invalid_subscription", "includeContext must be boolean")
         if selector_kind == "run":
             selector_keys = {"profile": profile, "run_id": run_id}
             if tuple(event_types) != ("hermes.run.settled",):
@@ -1064,17 +1077,17 @@ class Inbox:
                 raise ToolError("subscription_conflict", "subscription identity is already in use")
             db.execute("""INSERT INTO subscriptions
                 (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at,
-                 selector_kind,selector_keys,event_types)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                 selector_kind,selector_keys,event_types,include_context)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 revocation_generation=subscriptions.revocation_generation + CASE
                     WHEN subscriptions.unsubscribed_at IS NULL AND
                         (subscriptions.key_fingerprint<>excluded.key_fingerprint OR subscriptions.expires_at<=excluded.updated_at)
                     THEN 1 ELSE 0 END,
                 id=excluded.id,key_fingerprint=excluded.key_fingerprint,callback_url=excluded.callback_url,
                 signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,updated_at=excluded.updated_at,
-                unsubscribed_at=NULL""",
+                unsubscribed_at=NULL,include_context=excluded.include_context""",
                 (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret,
-                 expires_at, now, now, selector_kind, keys_json, types_json))
+                 expires_at, now, now, selector_kind, keys_json, types_json, int(include_context)))
             if run_id is not None:
                 self._enqueue_watch_terminal(db, run_id, now)
             # A workstream subscription is created with its retained backlog, in this same transaction
@@ -1083,6 +1096,26 @@ class Inbox:
                                               selector_kind=selector_kind, selector_keys=selector_keys,
                                               event_types=event_types, now=now)
         return subscription_id
+
+    def context_subscriptions(self, selectors, *, now: float, db: sqlite3.Connection | None = None):
+        """Current opt-in exact selectors only, without retrieving webhook URLs or secrets."""
+        def read(conn):
+            rows = []
+            for kind, keys, name in selectors:
+                keys_json = json.dumps(keys, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                rows.extend(dict(r) for r in conn.execute(
+                    "SELECT id,owner_key_id,key_fingerprint,expires_at,unsubscribed_at,selector_kind,"
+                    "selector_keys,event_types,profile,run_id FROM subscriptions s "
+                    "WHERE s.include_context=1 AND s.selector_kind=? AND s.selector_keys=? "
+                    "AND s.unsubscribed_at IS NULL AND s.expires_at>? "
+                    "AND EXISTS (SELECT 1 FROM json_each(s.event_types) t WHERE t.value=?) LIMIT 32",
+                    (kind, keys_json, now, name)))
+            return rows
+
+        if db is not None:
+            return read(db)
+        with self._session() as conn:
+            return read(conn)
 
     def get_subscription(self, subscription_id: str, *, owner_key_id: str, now: float | None = None,
                          include_unsubscribed: bool = False) -> dict[str, Any] | None:
@@ -1114,7 +1147,8 @@ class Inbox:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("""SELECT o.*, s.owner_key_id, e.ts AS event_timestamp,
                 CASE WHEN e.origin='mcp_event' THEN e.kind ELSE 'hermes.run.settled' END AS event_type,
-                e.event_identity, e.event_selectors
+                e.event_identity, e.event_selectors, e.context_snapshot AS event_context_snapshot,
+                e.session_id AS event_session_id
                 FROM event_outbox o LEFT JOIN subscriptions s ON s.id=o.subscription_id
                 LEFT JOIN events e ON e.id=o.event_id
                 WHERE o.state='pending' AND o.next_attempt_at<=?

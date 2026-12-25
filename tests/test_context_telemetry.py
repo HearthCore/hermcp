@@ -1,5 +1,10 @@
 """Native store, usage-anchor and prompt-cache producer fixtures; no model calls."""
+import base64
+import hashlib
+import hmac
 import json
+import sqlite3
+import time
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -32,7 +37,8 @@ def _store(home):
     return open_persistence(profile_scope(home=home))
 
 
-def _seed(home, *, sid=SID, route=ROUTE, window=100_000, event_changes=None, provider_tokens=25000):
+def _seed(home, *, sid=SID, route=ROUTE, window=100_000, event_changes=None, provider_tokens=25000,
+          source="api_server"):
     from agent.prompt_cache_clock import CacheEvent, event_to_json
     from agent.usage_anchor import capture_usage_anchor
     from persistence.conversation.messages import ConversationRequest, NewMessage
@@ -42,7 +48,7 @@ def _seed(home, *, sid=SID, route=ROUTE, window=100_000, event_changes=None, pro
     home.mkdir(parents=True, exist_ok=True)
     provider, url, model = route
     with _store(home) as store:
-        store.sessions.create(NewSession(session_id=sid, source="api_server", model=model,
+        store.sessions.create(NewSession(session_id=sid, source=source, model=model,
                                          model_config={"provider": provider, "base_url": url}))
         store.messages.append(sid, NewMessage.from_live({"role": "user", "content": "synthetic input"}))
         messages = [m.as_openai_message() for m in store.messages.read_conversation(
@@ -63,7 +69,7 @@ def _seed(home, *, sid=SID, route=ROUTE, window=100_000, event_changes=None, pro
         store.usage.queue_usage(sid, UsageDelta(tokens=TokenCounts(input_tokens=5000, output_tokens=500,
                                                                    cache_read_tokens=15000, cache_write_tokens=5000),
                                                 route=BillingRoute(model, provider, url, "chat_completions"),
-                                                source="api_server", api_call_count=1,
+                                                source=source, api_call_count=1,
                                                 prompt_cache_clock=event_to_json(clock)))
         assert store.usage.flush_usage()
     return sid
@@ -263,3 +269,239 @@ def test_runs_active_uses_exact_native_admission_not_requested_watch_sid(tool_ri
     rows = {r["run_id"]: r for r in call("runs_active", {"include_context": True}, auth=foreign_token)["runs"]}
     assert "context" not in rows["r1"]
     assert all("context" not in r for r in call("runs_active")["runs"])
+
+
+# -- Event return route: native admission/settlement, real MCP subscribe RPC, durable signed outbox.
+
+EVENT_SECRET_BYTES = b"synthetic-context-callback-secret"
+EVENT_SECRET = "whsec_" + base64.b64encode(EVENT_SECRET_BYTES).decode()
+
+
+def _settle_native(home, sid, rid, *, principal="api"):
+    with _store(home) as store:
+        epoch = store.runtime.begin_epoch(instance_id="synthetic-gateway")
+        admitted, _ = store.admissions.admit(epoch=epoch, principal_id=principal, session_id=sid,
+                                              request_id=rid, payload={"text": "synthetic"})
+        claimed = store.admissions.claim(epoch=epoch, session_id=sid)
+        assert claimed.admission_id == admitted.admission_id
+        settled = store.admissions.settle(epoch=epoch, admission_id=claimed.admission_id,
+                                          generation=claimed.generation, outcome="completed", result={})
+        return {"object": "hermes.run", "run_id": rid, "session_id": sid, "status": "completed",
+                "admission_id": settled.admission_id, "execution_generation": settled.generation,
+                "runtime": {"provider": ROUTE[0], "model": ROUTE[2]}}
+
+
+@pytest.fixture()
+def events_rig(home, monkeypatch):
+    stamp = time.time()
+    _seed(home, event_changes={"sent_at": stamp - 100, "guaranteed_until": stamp + 1700,
+                              "estimated_until": stamp + 3500, "coverage": {"30m": stamp + 1700}})
+    (home / "gateway_state.json").write_text(json.dumps({"pid": os.getpid(), "served_profiles": ["default"]}))
+    app = create_app(load_settings({"HERMES_HOME": str(home), "HERMCP_ALLOWED_HOSTS": "testserver,127.0.0.1",
+                                    "HERMCP_MCP_EVENTS": "1"}))
+    assert app.events_service is not None
+    key, token = app.keystore.create("alpha", Scopes(access="write",
+                                                    toolsets=["chat", "sessions", "inbox", "kanban", "cron"]))
+    box = get_inbox(app.settings)
+    client = TestClient(app.app)
+    sent = []
+    def post(url, body, headers, **options):
+        data = json.loads(body)
+        if data.get("type") == "verification":
+            return 200, json.dumps({"challenge": data["challenge"]}).encode()
+        sent.append((data, headers, body))
+        return 200, b""
+    app.events_service.post = post
+    app.delivery_worker.post = post
+    def subscribe(name=None, args=None, *, selector=None, types=None, include=True, suffix="one", auth=token):
+        params = {"delivery": {"mode": "webhook", "url": f"https://callback.invalid/{suffix}", "secret": EVENT_SECRET}}
+        if include is not None:
+            params["includeContext"] = include
+        if selector:
+            params.update(selector=selector, eventTypes=types)
+        else:
+            params.update(name=name, arguments=args)
+        resp = client.post("/mcp", headers={"Authorization": f"Bearer {auth}"},
+                           json={"jsonrpc": "2.0", "id": 1, "method": "events/subscribe", "params": params}).json()
+        assert "error" not in resp, resp
+        return resp["result"]["id"]
+    return SimpleNamespace(app=app, box=box, key=key, token=token, sent=sent, subscribe=subscribe, home=home)
+
+
+def _watch_relevant(rig, rid="run_ctx", *, workstream=None, status=None):
+    box, key = rig.box, rig.key
+    box.add_watch(run_id=rid, profile="default", session_id=SID, key_id=key.id, key_name=key.name)
+    if workstream:
+        box.ws_open(workstream, key.id, key.name)
+        box.ws_reserve(workstream, key.id, "idem-" + rid, "default", requested_session_id=SID,
+                       request_scope="continued")
+        assert box.ws_admit(workstream, key.id, "idem-" + rid, "default", rid, False) == "recorded"
+        box.ws_bind(workstream, key.id, "run", rid, scope="default", profile="default")
+    return status or _settle_native(rig.home, SID, rid)
+
+
+def _drain(worker):
+    while worker.tick():
+        pass
+
+
+def _verify_signature(data, headers, body):
+    signed = b".".join((headers["webhook-id"].encode(), headers["webhook-timestamp"].encode(), body))
+    assert headers["webhook-signature"] == "v1," + base64.b64encode(
+        hmac.digest(EVENT_SECRET_BYTES, signed, hashlib.sha256)).decode()
+    assert data["eventId"] == headers["webhook-id"]
+
+
+def test_native_run_and_workstream_snapshot_signed_immutable_on_delayed_retry(events_rig):
+    from hermcp.adapters import context_events as CE
+    from hermcp.adapters.inbox_store import Inbox
+    from hermcp.adapters.mcp_events_worker import DeliveryWorker
+    from hermcp.adapters.run_watcher import RunWatcher
+    rig = events_rig
+    status = _watch_relevant(rig, workstream="ws-context")
+    rig.subscribe(CE.RUN_EVENT, {"profile": "default", "run_id": "run_ctx"})
+    rig.subscribe(selector={"kind": "workstream", "keys": {"workstream_id": "ws-context"}},
+                  types=[CE.WORKSTREAM_EVENT], suffix="workstream")
+    watcher = RunWatcher(rig.app.settings, fetch=lambda p, r: (200, status), keystore=rig.app.keystore)
+    assert watcher.tick() == 1
+    assert watcher.tick() == 0
+    with rig.box._session() as db:
+        snapshots = [json.loads(row[0]) for row in db.execute(
+            "SELECT context_snapshot FROM events WHERE context_snapshot IS NOT NULL ORDER BY id")]
+        assert len(snapshots) == 2 and snapshots[0] == snapshots[1]
+        assert db.execute("SELECT COUNT(*) FROM event_outbox").fetchone()[0] == 2
+    assert snapshots[0]["cache_state"] == "warm"
+    assert snapshots[0]["api_call_count_scope"] == "session_cumulative"
+    before = time.time()
+    sent = []
+    def post(url, body, headers, **kw):
+        sent.append((json.loads(body), headers, body))
+        return (503 if len(sent) <= 2 else 200), b""
+    worker = DeliveryWorker(rig.box, rig.app.keystore, post=post, clock=lambda: before + 1)
+    assert worker.tick() and worker.tick()
+    # Mutate the real native route and prefix after event creation; retry never samples newer state.
+    with _store(rig.home) as store:
+        store.sessions.patch_model_config(SID, {"base_url": "https://different.invalid"})
+    reopened = Inbox(rig.box.path)
+    worker = DeliveryWorker(reopened, rig.app.keystore, post=post, clock=lambda: before + 40)
+    _drain(worker)
+    assert len(sent) == 4
+    for data, headers, body in sent:
+        _verify_signature(data, headers, body)
+        assert data["data"]["context_snapshot"] == snapshots[0]
+    assert sorted(data["eventId"] for data, _, _ in sent[:2]) == sorted(data["eventId"] for data, _, _ in sent[2:])
+
+
+def test_native_run_snapshot_requires_current_settled_generation_and_opt_in(events_rig):
+    from hermcp.adapters import context_events as CE
+    from hermcp.adapters.run_watcher import RunWatcher
+    rig = events_rig
+    status = _watch_relevant(rig, "stale")
+    rig.subscribe(CE.RUN_EVENT, {"profile": "default", "run_id": "stale"})
+    with _store(rig.home) as store:
+        epoch = store.runtime.current_epoch()
+        store.admissions.admit(epoch=epoch, principal_id="api", session_id=SID, request_id="later",
+                               payload={"text": "newer"})
+        store.admissions.claim(epoch=epoch, session_id=SID)
+    assert RunWatcher(rig.app.settings, fetch=lambda p, r: (200, status), keystore=rig.app.keystore).tick() == 1
+    _drain(rig.app.delivery_worker)
+    assert len(rig.sent) == 1 and "context_snapshot" not in rig.sent[0][0]["data"]
+
+
+def test_snapshot_permission_narrowing_between_sign_and_admission_keeps_base(events_rig, monkeypatch):
+    from hermcp.adapters import context_events as CE, mcp_events
+    from hermcp.adapters.run_watcher import RunWatcher
+    rig = events_rig
+    status = _watch_relevant(rig)
+    rig.subscribe(CE.RUN_EVENT, {"profile": "default", "run_id": "run_ctx"})
+    assert RunWatcher(rig.app.settings, fetch=lambda p, r: (200, status), keystore=rig.app.keystore).tick() == 1
+    original = mcp_events.signed_delivery
+    def sign(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if "context_snapshot" in args[2]["data"]:
+            with rig.app.keystore._write_lock():
+                rig.app.keystore._keys[rig.key.id].scopes = Scopes(access="write", toolsets=["inbox", "chat"])
+                rig.app.keystore._save()
+        return result
+    monkeypatch.setattr(mcp_events, "signed_delivery", sign)
+    _drain(rig.app.delivery_worker)
+    assert len(rig.sent) == 1
+    data, headers, body = rig.sent[0]
+    _verify_signature(data, headers, body)
+    assert data["data"] == {"run_id": "run_ctx", "profile": "default", "status": "completed"}
+
+
+def test_session_hook_capture_opt_in_legacy_and_wrong_home(events_rig, monkeypatch):
+    from hermcp.adapters import session_events, context_events as CE
+    import hermes_constants
+    rig = events_rig
+    selector = {"kind": "session_turn", "keys": {"profile": "default", "session_id": SID}}
+    rig.subscribe(selector=selector, types=[CE.TURN_EVENT], suffix="opt-in")
+    rig.subscribe(selector=selector, types=[CE.TURN_EVENT], include=None, suffix="legacy")
+    monkeypatch.setattr(session_events, "_hook_settings", lambda: rig.app.settings)
+    monkeypatch.setattr(session_events, "_profile_name", lambda: "default")
+    monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: rig.home)
+    session_events.handle_turn_end(session_id=SID, turn_id="turn1", task_id="not-a-run", model=ROUTE[2],
+                                   completed=True, platform="local")
+    _drain(rig.app.delivery_worker)
+    assert len(rig.sent) == 2
+    snapshots = [x[0]["data"].get("context_snapshot") for x in rig.sent]
+    assert sum(bool(s) for s in snapshots) == 1
+    assert next(s for s in snapshots if s)["session_id"] == SID
+    monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: rig.home / "other")
+    session_events.handle_turn_end(session_id=SID, turn_id="turn2", model=ROUTE[2], completed=True, platform="local")
+    _drain(rig.app.delivery_worker)
+    assert len(rig.sent) == 4 and all("context_snapshot" not in x[0]["data"] for x in rig.sent[-2:])
+
+
+def test_cron_exact_native_session_and_script_only_no_snapshot(events_rig):
+    from datetime import datetime, timezone
+    from hermcp.adapters import cron_events, context_events as CE
+    from persistence.authority.bindings import cron_request_id
+    from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+    rig = events_rig
+    _seed(rig.home, sid="cron-session", source="cron")
+    _settle_native(rig.home, "cron-session", cron_request_id("job", "execution"), principal=CRON_PRINCIPAL_ID)
+    rig.subscribe(selector={"kind": "cron_job", "keys": {"profile": "default", "job_id": "job"}},
+                  types=[CE.CRON_EVENT])
+    path = rig.home / "cron" / "executions.db"
+    path.parent.mkdir(exist_ok=True)
+    with sqlite3.connect(path) as con:
+        con.execute("CREATE TABLE executions (id TEXT PRIMARY KEY, job_id TEXT, status TEXT, claimed_at TEXT, "
+                    "started_at TEXT, finished_at TEXT, delivery_outcome TEXT)")
+    now = time.time()
+    capture = CE.Capture(rig.app.settings, rig.box, rig.app.keystore)
+    cron_events._ensure_tables(rig.box)
+    assert cron_events.ingest_profile(rig.box, "default", rig.home, now - 60, context_capture=capture) == 0
+    stamp = datetime.fromtimestamp(now - 1, timezone.utc).isoformat()
+    with sqlite3.connect(path) as con:
+        for rid in ("execution", "script-only"):
+            con.execute("INSERT INTO executions VALUES (?,?,?,?,?,?,?)", (rid, "job", "completed",
+                                                                          stamp, stamp, stamp, "delivered"))
+    assert cron_events.ingest_profile(rig.box, "default", rig.home, now, context_capture=capture) == 2
+    _drain(rig.app.delivery_worker)
+    data = {x[0]["data"]["run_id"]: x[0]["data"] for x in rig.sent}
+    assert data["execution"]["context_snapshot"]["session_id"] == "cron-session"
+    assert "context_snapshot" not in data["script-only"]
+
+
+def test_card_event_does_not_infer_workstream_run_session(events_rig, monkeypatch):
+    from hermcp.adapters import kanban_events, context_events as CE
+    from hermcp.adapters.run_watcher import RunWatcher
+    rig = events_rig
+    status = _watch_relevant(rig, workstream="ws-context")
+    rig.subscribe(selector={"kind": "workstream", "keys": {"workstream_id": "ws-context"}},
+                  types=[CE.WORKSTREAM_EVENT])
+    assert RunWatcher(rig.app.settings, fetch=lambda p, r: (200, status), keystore=rig.app.keystore).tick() == 1
+    _drain(rig.app.delivery_worker)
+    assert rig.sent[0][0]["data"]["context_snapshot"]["session_id"] == SID
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(rig.home))
+    with sqlite3.connect(rig.home / "kanban.db") as con:
+        con.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY,title TEXT,status TEXT,assignee TEXT)")
+        con.execute("INSERT INTO tasks VALUES ('t_context','synthetic','running','default')")
+    rig.box.ws_bind("ws-context", rig.key.id, "card", "t_context", scope="default", board="default")
+    kanban_events.emit_status_change(board="default", card_id="t_context", from_status="todo", to_status="running",
+                                    event_id=1, inbox=rig.box)
+    _drain(rig.app.delivery_worker)
+    assert len(rig.sent) == 2 and rig.sent[-1][0]["data"]["member_kind"] == "card"
+    assert "context_snapshot" not in rig.sent[-1][0]["data"]

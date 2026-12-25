@@ -61,3 +61,36 @@ For example, after a native persisted reading with a confirmed window:
 
 A missing/invalid observation is omitted or has explicit unknown values; it never becomes a
 zero-token or zero-TTL claim. This does not change run admission, execution or event identities.
+
+
+## Native MCP return route
+
+Existing subscriptions accept the optional top-level boolean `includeContext` in
+`events/subscribe` (default false). Discovery advertises the optional
+`context_snapshot` field in compatible event schemas. The snapshot is captured only when
+an authorized, active opt-in exists; the bounded producer does not call models or providers.
+The producer persists it alongside the original event, atomically in the Ledger, and the
+same immutable observation is reused for retries, replay and direct workstream run events.
+Event IDs, timestamps, selectors, delivery and base payloads are unchanged. The subscription
+must still hold its existing event permission and `sessions_get` permission for the exact
+source profile at delivery; narrowing or revocation cannot disclose optional context.
+
+- Run settled: exact terminal native response, matching native admission and generation;
+  for workstreams also the exact established member/session proof. Lost, uncertain, legacy
+  or conflicting responses carry the original event without context.
+- Native session turn: successful persisted native end-hook for the exact session and
+  configured profile home. A hook task ID is not a gateway-run association.
+- Cron settled: one exact native terminal cron admission and session in the correct
+  profile; script-only or ambiguous associations omit context.
+- Workstream: only copy the already stored exact run snapshot for its proven member and
+  owner. No new read or inference from a member card, assignee or recent session.
+- Kanban status: no native exact card-to-session causal proof exists; currently omit.
+
+The compact snapshot labels the UTC observation time (`as_of`), source, session and
+last-provider route, context/window, compaction headroom when known, cumulative API calls,
+cache last-touch time, confidence and absolute deadlines. `cache_account_binding` is
+`unavailable` because the native producer does not persist account identity. An old
+`cache_remaining_seconds` is a historical observation, not a fresh countdown; compare
+absolute deadlines against current time. No raw content or credential-derived identifiers
+are included. Missing evidence, capture budgets and failed optional reads leave base events
+intact.

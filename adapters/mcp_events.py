@@ -155,6 +155,14 @@ def catalog() -> dict:
                 continue
             if kind not in entry["selectorKinds"]:
                 entry["selectorKinds"].append(kind)
+    from . import context_events
+
+    for entry in events + list(typed.values()):
+        if entry["name"] in context_events.SUPPORTED:
+            schema = entry["payloadSchema"]
+            entry["payloadSchema"] = {**schema, "properties": {
+                **schema["properties"], "context_snapshot": context_events.snapshot_schema()}}
+            entry["contextSnapshotOptIn"] = "includeContext"
     return {"events": events + list(typed.values())}
 
 
