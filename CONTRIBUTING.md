@@ -74,9 +74,12 @@ install path and an intentional negative manifest fixture. The official validato
 the isolation audit, which is an informational classification; a required check may never
 be skipped to manufacture a pass. Review warnings and isolation limitations, not just
 the aggregate status. The `release-candidate` aggregate gate depends on Marketplace and
-all prior lint, Python and bundle jobs. For a PR GitHub may test the synthetic merge SHA;
-the branch push, main and tag CI test the actual commit. Admission artifacts record both
-the exact plugin SHA and Hermes SHA.
+all prior lint, Python and bundle jobs. For a PR the lint, test and bundle jobs may test GitHub's synthetic merge SHA; the Marketplace
+job checks out the real PR head from its source repository, so the exact candidate can also
+be cloned by the official pinned-source validator and native installer. For fork PRs only,
+its disposable catalog entry points at the fork; the release template remains canonical.
+Push, main and tag CI test the actual commit. Admission artifacts record the plugin source,
+exact plugin SHA and Hermes SHA.
 
 From a **clean disposable checkout and temporary Hermes profile** with the pinned Hermes
 virtualenv on PATH (never a live gateway or real credentials):

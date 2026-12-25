@@ -10,7 +10,7 @@ from ruamel.yaml import YAML
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def render(sha: str, output: Path, root: Path = ROOT) -> None:
+def render(sha: str, output: Path, root: Path = ROOT, *, candidate_repository: str | None = None) -> None:
     if re.fullmatch(r"[a-f0-9]{40}", sha) is None:
         raise ValueError("A full lowercase 40-character candidate commit SHA is required")
     yaml = YAML(typ="safe")
@@ -19,6 +19,15 @@ def render(sha: str, output: Path, root: Path = ROOT) -> None:
     if template.count("__CANDIDATE_SHA__") != 1:
         raise ValueError("Expected one candidate SHA placeholder")
     text = template.replace("__CANDIDATE_SHA__", sha)
+    # CI may validate a fork PR at its actual source commit. The published
+    # release template remains canonical; only the disposable candidate varies.
+    if candidate_repository is not None:
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", candidate_repository) is None:
+            raise ValueError("Expected a GitHub owner/repository identifier")
+        canonical = "repo: https://github.com/HearthCore/hermcp\n"
+        if text.count(canonical) != 1:
+            raise ValueError("Expected one canonical catalog repo declaration")
+        text = text.replace(canonical, f"repo: https://github.com/{candidate_repository}\n")
     entry = yaml.load(text)
     for key in ("name", "version", "requires_hermes", "platforms"):
         if entry[key] != manifest[key]:
@@ -36,8 +45,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--candidate-repository", help="Actual GitHub PR source (CI only); omit for releases")
     args = parser.parse_args()
-    render(args.sha, args.output)
+    render(args.sha, args.output, candidate_repository=args.candidate_repository)
 
 
 if __name__ == "__main__":

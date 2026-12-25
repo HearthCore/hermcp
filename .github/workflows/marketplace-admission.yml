@@ -28,10 +28,16 @@ jobs:
       HERMCP_PORT: "1"
       GIT_TERMINAL_PROMPT: "0"
       HERMES_REF_MODE: ${{ inputs.hermes_ref || 'pinned' }}
+      # A PR merge-test SHA is not a cloneable source pin. Check the actual PR
+      # head for admission; the ordinary CI jobs still check the merge result.
+      CANDIDATE_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       HERMES_PIN: 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: hermcp
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -55,6 +61,8 @@ jobs:
           printf '{}\n' > "$HERMES_HOME/config.yaml"
           test -z "$(git -C hermcp status --porcelain)"
           git -C hermcp rev-parse HEAD | tee "$RUNNER_TEMP/admission-results/candidate-sha.txt"
+          test "$(cat "$RUNNER_TEMP/admission-results/candidate-sha.txt")" = "$CANDIDATE_SHA"
+          printf '%s\n' "$CANDIDATE_REPOSITORY" > "$RUNNER_TEMP/admission-results/candidate-repository.txt"
           git -C hermes-agent rev-parse HEAD | tee "$RUNNER_TEMP/admission-results/hermes-sha.txt"
           if [ "$HERMES_REF_MODE" != "main" ]; then
             test "$(cat "$RUNNER_TEMP/admission-results/hermes-sha.txt")" = "$HERMES_PIN"
@@ -69,7 +77,7 @@ jobs:
         run: |
           set -euo pipefail
           REPORTS="$RUNNER_TEMP/admission-results"
-          python hermcp/scripts/render_marketplace_entry.py --sha "$(cat "$REPORTS/candidate-sha.txt")" --output "$REPORTS/hermcp.yaml"
+          python hermcp/scripts/render_marketplace_entry.py --sha "$(cat "$REPORTS/candidate-sha.txt")" --candidate-repository "$CANDIDATE_REPOSITORY" --output "$REPORTS/hermcp.yaml"
           python hermes-agent/scripts/validate_plugin_catalog.py "$REPORTS/hermcp.yaml" | tee "$REPORTS/catalog-structural.log"
       - name: Verify that the admission gate rejects a deliberately invalid fixture
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
@@ -117,12 +125,13 @@ jobs:
         working-directory: hermes-agent
         run: |
           set -euo pipefail
-          CHANGED_FILES="$RUNNER_TEMP/admission-results/hermcp.yaml" python -I scripts/ci/catalog_validate_pinned_entries.py --require-sdk-for-added 2>&1 | tee "$RUNNER_TEMP/admission-results/catalog-pinned.log"
+          # The official script uses GITHUB_WORKSPACE for its catalog base and scanner.
+          GITHUB_WORKSPACE="$PWD" CHANGED_FILES="$RUNNER_TEMP/admission-results/hermcp.yaml" python -I scripts/ci/catalog_validate_pinned_entries.py --require-sdk-for-added 2>&1 | tee "$RUNNER_TEMP/admission-results/catalog-pinned.log"
       - name: Isolated standalone skill and real SDK loader tests
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
           set -euo pipefail
-          python -m pytest hermcp/tests/test_marketplace_skill.py hermcp/tests/test_native_sdk_cli.py hermcp/tests/test_plugin_loader_events.py -q -p no:cacheprovider 2>&1 | tee "$RUNNER_TEMP/admission-results/runtime-tests.log"
+          python -m pytest hermcp/tests/test_marketplace_renderer.py hermcp/tests/test_marketplace_skill.py hermcp/tests/test_native_sdk_cli.py hermcp/tests/test_plugin_loader_events.py -q -p no:cacheprovider 2>&1 | tee "$RUNNER_TEMP/admission-results/runtime-tests.log"
       - name: Clean native install and CLI discovery
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
@@ -131,7 +140,7 @@ jobs:
           mkdir -p "$HERMES_HOME"
           printf '{}\n' > "$HERMES_HOME/config.yaml"
           {
-            hermes plugins install "$GITHUB_WORKSPACE/hermcp" --enable --yes-deps
+            hermes plugins install "https://github.com/$CANDIDATE_REPOSITORY" --ref "$CANDIDATE_SHA" --enable --yes-deps
             hermes plugins list
             hermes hermcp --help
             hermes hermcp keys create --help
