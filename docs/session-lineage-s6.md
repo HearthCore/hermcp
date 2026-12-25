@@ -1,7 +1,7 @@
 # Workstream S6: native delegation and session lineage (#177)
 
-Status: the read-only lineage reader (`adapters/session_lineage.py`) is implemented and tested. Membership,
-hook registration, events and approval routing are NOT implemented; the reasons and the split are below.
+Status: S6a is the read-only lineage reader. S6b adds exact native run-to-session evidence to the Ledger.
+Delegate membership, hook registration, projected events and approval routing remain unimplemented.
 
 ## What the installed Hermes proves
 
@@ -21,7 +21,7 @@ line numbers are from that tree). Nothing was executed live.
 `acp_adapter/provenance.py` derives the same compression facts (`parent.end_reason == 'compression'`) and
 states that delegate and branch children share `parent_session_id` but are not compaction boundaries.
 
-## What H.E.R.MCP currently knows (the gap)
+## What H.E.R.MCP knew before S6b (the gap)
 
 * `tools/chat.py` `_bind_run` records `session_id` as the **requested** argument of `chat_send`. For a
   new session that argument is `None`, and the native session id the gateway assigns is never stored.
@@ -52,10 +52,30 @@ states that delegate and branch children share `parent_session_id` but are not c
 
 No hook, no ledger table, no event, no tool, no CLI, no config. Nothing runs in production from this slice.
 
-## Boundary and follow-up slices (not in this PR)
+## S6b: explicit run-to-session admission evidence
 
-1. **S6b run-to-session edge (gateway-proven).** Store the gateway-returned native session id on the run
-   binding, verified against the agent's session id, before any membership. Blocks everything below.
+- The reservation stores the exact requested session and admission scope before POST. Replaying a different
+  session cannot change this reservation. Only an exact admitted run, profile, owner and live workstream may
+  receive a session association. Existing requested-only rows remain unproven; there is no heuristic backfill.
+- Hermes 1.1.1 source (`110042b2e12d`), `gateway/platforms/api_server_runs.py`: the accepted POST at
+  lines 602–612 does not include a session id; its status at lines 936–961 records the resolved target, with
+  the new run id as the fresh session id. GET at lines 1360–1363 returns this status. Admission observes that
+  exact run status; the run watcher retries when status or the native profile's state.db row was not yet present. The configured server home is used explicitly,
+  not the surrounding process environment; ignored profiles are excluded.
+  Admission evidence is not proof of execution or completion.
+- The Ledger persists the proven native id separately from the original reservation. A fresh run must match
+  the native fresh-session id or its unique proven forward compression chain; a continued run must equal the requested row or a unique forward compression
+  chain. Missing rows, foreign profiles/runs, branches, resets, delegates and ambiguous chains are not inferred.
+  A previously verified id can advance only over a proven forward chain. A session is never a workstream member
+  in this slice, even when two admitted runs refer to the same session.
+- The watcher reuses normal run status and makes at most five additional exact recovery reads per pass,
+  deferring a pending member for 30 seconds; existing gateway backoff remains intact. No new event family.
+- As in S3, a crash between recording an admission and binding its member can leave a reservation without
+  a member. Reconciliation never creates membership from that gap; an exact same-request retry can recover
+  a recorded admission. A replay whose original admission was never recorded remains unproven.
+
+## Boundary and follow-up slices (S6c and later, not in this PR)
+
 2. **S6c delegate membership.** Subscribe to `subagent_start` (in-process, parent profile only), accept a child
    only when `resolve(parent_profile_db, member)` is `ok` for exactly one workstream member, and write a
    `session` ws_node with `lineage_via='delegate'`. Needs the S6b edge and a restart reconciliation pass that

@@ -300,3 +300,106 @@ def test_resolve_writes_nothing(tmp_path):
     before = db.read_bytes()
     SL.resolve(db, "P")
     assert db.read_bytes() == before
+
+
+# -- run-to-member association (S6b) ----------------------------------------------------------------------------
+
+def test_association_same_native_session(tmp_path):
+    db = _db(tmp_path, [("S1", None, "api_server", None, {})])
+    res = SL.resolve_association(db, "S1", "S1")
+    assert res.status == SL.ASSOC_OK
+    assert res.segments == ("S1",)
+
+
+def test_association_run_adopted_the_compression_tip(tmp_path):
+    """A run resumed from a pre-rotation id writes into the tip: the tip proves the same conversation."""
+    db = _db(tmp_path, [("S1", None, "api_server", "compression", {}), ("S2", "S1", "api_server", None, {})])
+    res = SL.resolve_association(db, "S2", "S1")
+    assert res.status == SL.ASSOC_OK
+    assert res.segments == ("S1", "S2")
+    assert SL.resolve_association(db, "S1", "S2").status == SL.ASSOC_OK      # symmetric
+
+
+def test_association_unrelated_root_is_unproven(tmp_path):
+    db = _db(tmp_path, [("S1", None, "api_server", None, {}), ("S9", None, "api_server", None, {})])
+    res = SL.resolve_association(db, "S9", "S1")
+    assert res.status == SL.UNREADABLE
+    assert res.segments == ()
+
+
+def test_association_branch_child_is_foreign(tmp_path):
+    """A /branch is a DISTINCT conversation: it must never join the member it was branched off."""
+    db = _db(tmp_path, [("S1", None, "cli", None, {}),
+                        ("B1", "S1", "cli", None, {"_branched_from": "S1"}),
+                        ("B2", "B1", "cli", None, {"_branched_from": "S1"})])
+    res = SL.resolve_association(db, "B1", "S1")
+    assert res.status == SL.FOREIGN
+    assert res.segments == ()
+
+
+def test_association_delegate_child_is_foreign(tmp_path):
+    db = _db(tmp_path, [("S1", None, "cli", None, {}),
+                        ("D1", "S1", "subagent", None, {"_delegate_from": "S1"})])
+    assert SL.resolve_association(db, "D1", "S1").status == SL.FOREIGN
+
+
+def test_association_naming_another_parent_is_foreign(tmp_path):
+    db = _db(tmp_path, [("S1", None, "cli", None, {}), ("S2", None, "cli", None, {}),
+                        ("C1", "S9", "cli", None, {})])
+    assert SL.resolve_association(db, "C1", "S1").status == SL.FOREIGN
+
+
+def test_association_unknown_or_blank_id_is_missing(tmp_path):
+    db = _db(tmp_path, [("S1", None, "api_server", None, {})])
+    assert SL.resolve_association(db, "S1", "nope").status == SL.MISSING
+    assert SL.resolve_association(db, "", "S1").status == SL.MISSING
+    assert SL.resolve_association(db, "S1", None).status == SL.MISSING
+
+
+def test_association_unreadable_store_and_config_fail_closed(tmp_path):
+    assert SL.resolve_association(tmp_path / "absent.db", "S1", "S1").status == SL.UNREADABLE
+    db = _db(tmp_path, [("S1", None, "api_server", "compression", {}), ("S2", "S1", "api_server", None, {})])
+    con = sqlite3.connect(db)
+    con.execute("UPDATE sessions SET model_config=? WHERE id='S2'", ("{not json",))
+    con.commit()
+    con.close()
+    assert SL.resolve_association(db, "S2", "S1").status == SL.UNREADABLE
+
+
+def test_association_ambiguous_continuations_fail_closed(tmp_path):
+    """Two compression children cannot both be the tip: no association is invented."""
+    db = _db(tmp_path, [("S1", None, "api_server", "compression", {}),
+                        ("S2", "S1", "api_server", None, {}),
+                        ("S3", "S1", "api_server", None, {})])
+    res = SL.resolve_association(db, "S2", "S1")
+    assert res.status != SL.ASSOC_OK and res.segments == ()
+
+
+def test_association_replay_and_restart_are_deterministic(tmp_path):
+    db = _db(tmp_path, [("S1", None, "api_server", "compression", {}), ("S2", "S1", "api_server", None, {})])
+    before = db.read_bytes()
+    first = SL.resolve_association(db, "S2", "S1")
+    second = SL.resolve_association(db, "S2", "S1")
+    assert first == second and first.status == SL.ASSOC_OK
+    assert db.read_bytes() == before            # read-only, byte-identical
+
+
+def test_association_equal_missing_id_is_not_proof(tmp_path):
+    db = _db(tmp_path, [])
+    assert SL.resolve_association(db, "missing", "missing").status == SL.MISSING
+
+
+def test_association_multi_hop_compression_chain(tmp_path):
+    db = _db(tmp_path, [("S1", None, "api_server", "compression", {}),
+                        ("S2", "S1", "api_server", "compression", {}),
+                        ("S3", "S2", "api_server", None, {})])
+    result = SL.resolve_association(db, "S3", "S1")
+    assert result.status == SL.ASSOC_OK and result.segments == ("S1", "S2", "S3")
+
+
+def test_compression_with_uninherited_foreign_marker_is_not_a_continuation(tmp_path):
+    db = _db(tmp_path, [("S1", None, "api_server", "compression", {}),
+                        ("S2", "S1", "api_server", None, {"_branched_from": "other-parent"})])
+    assert SL.resolve(db, "S1").segments == ("S1",)
+    result = SL.resolve_association(db, "S2", "S1")
+    assert result.status != SL.ASSOC_OK and result.segments == ()

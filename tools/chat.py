@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 
-from ..adapters import approval_ledger, hapi, named_chats, session_queue
+from ..adapters import approval_ledger, hapi, named_chats, run_session, session_queue
 from ..adapters.inbox_store import WS_ID_PATTERN, get_inbox
 from ..adapters.run_approval import pending_approval
 from ..adapters.served import annotate, reachable, require_served
@@ -221,12 +221,24 @@ def _bind_run(box, ws_id, ctx, run_id, session_id, scope) -> dict:
     info = {"id": ws_id, "session_scope": scope}
     try:
         res = box.ws_bind(ws_id, ctx.principal.id, "run", run_id, scope=ctx.profile, profile=ctx.profile,
-                          session_id=session_id, session_scope=scope)
-        return {**info, "bound": True, "run_id": run_id, "new": res["new"]}
+                          session_id=None, session_scope=scope)
+        out = {**info, "bound": True, "run_id": run_id, "new": res["new"]}
     except ToolError as exc:
         return {**info, "bound": False, "run_id": run_id, "reason": exc.code, "note": exc.message}
     except Exception as exc:  # noqa: BLE001 - the run exists; never lose the run_id over a ledger write
         return {**info, "bound": False, "run_id": run_id, "reason": type(exc).__name__}
+    # Provenance (S6b): the member was bound; the native session it provably ran in is recorded separately, and
+    # only when this profile's own store proves the association. `session_id` here is the gateway's answer.
+    native = session_id
+    if isinstance(native, str) and native:
+        try:
+            assoc = run_session.observe(box, ctx.settings, ws_id, ctx.principal.id, run_id=run_id, session_id=native,
+                                        profile=ctx.profile)
+        except Exception:  # noqa: BLE001 - never lose an admission over the provenance record
+            assoc = None
+        if assoc:
+            out["native_session"] = assoc
+    return out
 
 
 @reg.tool("chat_send", toolset="chat", access="write", profile_aware=True, core=True,
@@ -296,7 +308,7 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
                             open_runs=open_runs, limit=limit)
     request_key = request_key or "req-" + uuid.uuid4().hex[:24]
     ws_extra: dict = {}
-    scope = "continued" if session_id else "new"
+    scope = "resolved" if named_chat is not None else "continued" if session_id else "new"
     if workstream:
         box_ws = get_inbox(ctx.settings)
         if ctx.dry_run:
@@ -338,7 +350,8 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
     reserved_new = False
     if workstream:
         # Reserve before the gateway call: only the workstream that reserved this request_key may later bind its run.
-        reserved_new = box_ws.ws_reserve(workstream, ctx.principal.id, idem, ctx.profile)
+        reserved_new = box_ws.ws_reserve(workstream, ctx.principal.id, idem, ctx.profile,
+                                          requested_session_id=session_id, request_scope=scope)
     try:
         run, replayed = _start_run(ctx, body, idem)
     except Exception:
@@ -351,11 +364,14 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
     run_id = run["run_id"]
     out = {**base, "run_id": run_id, "status": str(run.get("status") or "queued"),
            **({"replayed": True} if replayed else {})}
+    # The gateway's own answer names the session this run actually converged on. It is the only value the
+    # provenance step may use — never the requested `session_id`, which is None for a new chat.
+    gateway_session = run.get("session_id") if isinstance(run.get("session_id"), str) else None
     if workstream:
         # Only the exact recorded admission of this reservation may bind; a replayed answer is never trusted by itself.
         verdict = box_ws.ws_admit(workstream, ctx.principal.id, idem, ctx.profile, run_id, bool(replayed))
         if verdict in ("proven", "recorded"):
-            out["workstream"] = _bind_run(box_ws, workstream, ctx, run_id, session_id, scope)
+            out["workstream"] = _bind_run(box_ws, workstream, ctx, run_id, gateway_session, scope)
         else:
             if verdict == "unproven" and reserved_new:
                 box_ws.ws_release(workstream, idem)     # our own empty reservation: nothing was proven, free it
@@ -738,6 +754,13 @@ def _observe(ctx, out: dict, wait: int, started: float, window: float = 0.0, str
         code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile,
                                        timeout=min(STATUS_TIMEOUT, remaining))
         if code == 200 and isinstance(st, dict):
+            if out.get("workstream", {}).get("bound"):
+                try:
+                    assoc = run_session.observe_status(get_inbox(ctx.settings), ctx.settings, ctx.profile, run_id, st)
+                    if assoc:
+                        out["workstream"]["native_session"] = assoc
+                except Exception:  # noqa: BLE001
+                    pass  # the admitted run remains valid even when provenance is unavailable
             status = str(st.get("status") or out["status"])
             out["status"] = status
             if isinstance(st.get("session_id"), str):

@@ -141,6 +141,15 @@ class RunWatcher:
                 continue
             self._nf.pop(rid, None)
             emitted += self._handle(box, w, body)
+        # Reconcile durable admissions even when a watch could not be registered or already settled.
+        # At most five extra status reads, each pending member deferred for 30 seconds; respect gateway backoff.
+        if now >= self._gw_next:
+            try:
+                from . import run_session
+
+                run_session.reconcile(box, self.settings, self.fetch, now=now)
+            except Exception:  # noqa: BLE001
+                log.debug("session reconciliation failed", exc_info=True)
         if emitted:                     # a run just ended: settle the failures its session moved past
             box.settle_failures()
         return emitted
@@ -150,6 +159,14 @@ class RunWatcher:
         status = str(st.get("status") or "")
         sid = st.get("session_id") if isinstance(st.get("session_id"), str) else None
         box.update_watch(w["run_id"], last_status=status, session_id=sid)
+        try:
+            from . import run_session
+
+            run_session.observe_status(box, self.settings, w["profile"], w["run_id"], st)
+            box.ws_defer_session_probe(w["profile"], w["run_id"], self.clock() + 30.0)
+        except Exception:  # noqa: BLE001
+            log.debug("session observation failed", exc_info=True)
+
         self._note_activity(box, w["run_id"], status, st)
         if status != "waiting_for_approval":
             # The run moved on, so the approval it showed was decided natively or timed out. It must stop
