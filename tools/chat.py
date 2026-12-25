@@ -367,11 +367,11 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
     run_id = run["run_id"]
     out = {**base, "run_id": run_id, "status": str(run.get("status") or "queued"),
            **({"replayed": True} if replayed else {})}
-    if snapshot is not None and not replayed:
-        out["context_snapshot"] = snapshot
     # The gateway's own answer names the session this run actually converged on. It is the only value the
     # provenance step may use — never the requested `session_id`, which is None for a new chat.
     gateway_session = run.get("session_id") if isinstance(run.get("session_id"), str) else None
+    if snapshot is not None and not replayed and (gateway_session is None or gateway_session == session_id):
+        out["context_snapshot"] = snapshot
     if workstream:
         # Only the exact recorded admission of this reservation may bind; a replayed answer is never trusted by itself.
         verdict = box_ws.ws_admit(workstream, ctx.principal.id, idem, ctx.profile, run_id, bool(replayed))
@@ -405,6 +405,8 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
                  hard_end=hard_end)
     except Exception as exc:  # noqa: BLE001
         notes.append(f"status check failed ({type(exc).__name__}); the run was started: read it with chat_run_status")
+    if out.get("context_snapshot") and out["context_snapshot"]["session_id"] != out.get("session_id"):
+        out.pop("context_snapshot", None)
     if notes:
         out["notes"] = notes
     out.setdefault("start", _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},

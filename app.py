@@ -35,6 +35,6 @@ def create_app(settings: Settings | None = None) -> HermcpApp:
         from .adapters.mcp_events_worker import DeliveryWorker
         inbox = get_inbox(s)
         events_service = EventsService(inbox, keystore)
-        delivery_worker = DeliveryWorker(inbox, keystore)
+        delivery_worker = DeliveryWorker(inbox, keystore, settings=settings)
     return HermcpApp(s, keystore, reg, audit, extra_auth=extra_auth, extra_routes=extra_routes,
                      events_service=events_service, delivery_worker=delivery_worker)

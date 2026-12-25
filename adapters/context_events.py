@@ -10,6 +10,7 @@ from typing import Any
 
 from . import context_telemetry as CT
 from .subscriptions import revalidate_key
+from ..settings import ignored_profiles
 from ..toolsets import holds
 
 RUN_EVENT = "hermes.run.settled"
@@ -17,22 +18,23 @@ TURN_EVENT = "hermes.session.turn.settled"
 WORKSTREAM_EVENT = "hermes.workstream.updated"
 CRON_EVENT = "hermes.cron.run.settled"
 KANBAN_EVENT = "hermes.kanban.task.status_changed"
-SUPPORTED = frozenset({RUN_EVENT, TURN_EVENT, WORKSTREAM_EVENT, CRON_EVENT, KANBAN_EVENT})
+SUPPORTED = frozenset({RUN_EVENT, WORKSTREAM_EVENT, CRON_EVENT})
 MAX_SNAPSHOT_BYTES = 2048
 MAX_CAPTURE_PER_TICK = 5
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
 _NUMBER_FIELDS = ("used_tokens", "window_tokens", "compaction_remaining_tokens",
                   "cache_remaining_seconds", "cache_ttl_seconds", "api_call_count")
-_TIME_FIELDS = ("as_of", "cache_guaranteed_until", "cache_estimated_until", "cache_last_touch_at")
+_TIME_FIELDS = ("as_of", "cache_native_guaranteed_until", "cache_native_estimated_until", "cache_last_touch_at")
 _FIELDS = frozenset((*_NUMBER_FIELDS, *_TIME_FIELDS, "phase", "profile", "session_id", "source", "route",
-                     "utilization_pct", "cache_state", "cache_confidence", "cache_account_binding", "reuse_hint", "api_call_count_scope"))
+                     "utilization_pct", "cache_state", "cache_native_window_state", "cache_confidence", "cache_account_binding", "reuse_hint", "api_call_count_scope"))
 
 
-def session_permission(scopes, profile) -> bool:
+def session_permission(scopes, profile, settings=None) -> bool:
     # sessions_get is a profile-aware read tool; this is its static scope boundary, without importing
     # or building a second registry in the gateway hook process.
     try:
-        return bool(scopes.profile_allowed(profile) and holds(scopes, "sessions")
+        return bool(profile not in ignored_profiles() and profile not in getattr(settings, "profiles_ignore", ())
+                    and scopes.profile_allowed(profile) and holds(scopes, "sessions")
                     and "sessions_get" not in scopes.deny_tools)
     except Exception:  # noqa: BLE001
         return False
@@ -58,10 +60,11 @@ def snapshot_schema() -> dict:
                   "properties": {"provider": {"type": "string"}, "model": {"type": "string"},
                                  "source": {"const": "last_provider_reading"}}},
         "utilization_pct": {"type": ["number", "null"], "minimum": 0},
-        "cache_state": {"enum": ["warm", "potentially_warm", "cold", "unknown"]},
+        "cache_state": {"enum": ["potentially_warm", "unknown"]},
+        "cache_native_window_state": {"enum": ["warm", "potentially_warm", "cold", "unknown"]},
         "cache_confidence": {"enum": ["proven", "declared", "assumed", "unknown"]},
         "cache_account_binding": {"const": "unavailable"},
-        "reuse_hint": {"enum": ["warm_large_context", None]},
+        "reuse_hint": {"type": "null"},
         "api_call_count_scope": {"enum": ["session_cumulative", None]}}}
 
 
@@ -84,10 +87,11 @@ def validated_snapshot(snapshot: Any) -> dict | None:
     pct = snapshot["utilization_pct"]
     if pct is not None and (type(pct) not in (int, float) or pct < 0 or not CT.math.isfinite(pct)):
         return None
-    if (snapshot["cache_state"] not in ("warm", "potentially_warm", "cold", "unknown")
+    if (snapshot["cache_state"] not in ("potentially_warm", "unknown")
+            or snapshot["cache_native_window_state"] not in ("warm", "potentially_warm", "cold", "unknown")
             or snapshot["cache_confidence"] not in CT._CONFIDENCES
             or snapshot["cache_account_binding"] != "unavailable"
-            or snapshot["reuse_hint"] not in (None, "warm_large_context")
+            or snapshot["reuse_hint"] is not None
             or snapshot["api_call_count_scope"] not in (None, "session_cumulative")):
         return None
     if len(json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode()) > MAX_SNAPSHOT_BYTES:
@@ -135,7 +139,7 @@ class Capture:
             if owner is not None and sub["owner_key_id"] != owner:
                 continue
             key = revalidate_key(sub, self.keystore, now=self.clock())
-            if key is None or not session_permission(key.scopes, profile):
+            if key is None or not session_permission(key.scopes, profile, self.settings):
                 continue
             if sub["selector_kind"] == "cron_job" and not holds(key.scopes, "cron"):
                 continue
@@ -195,18 +199,6 @@ class Capture:
             model = runtime.get("model") if isinstance(runtime, dict) else None
             provider = runtime.get("provider") if isinstance(runtime, dict) else None
             return self._snapshot(profile, sid, generation=generation, model=model, provider=provider)
-        except Exception:  # noqa: BLE001
-            return None
-
-    def turn(self, profile, sid, *, actual_home, model):
-        """Successful synchronous native on_session_end after persistence; exact hook profile/session."""
-        try:
-            path = CT.session_db_path(self.settings, profile)
-            if (path is None or path.parent.resolve() != Path(actual_home).resolve()
-                    or not isinstance(model, str) or not model):
-                return None
-            selectors = [("session_turn", {"profile": profile, "session_id": sid}, TURN_EVENT)]
-            return self._snapshot(profile, sid, model=model) if self._interested(selectors, profile) else None
         except Exception:  # noqa: BLE001
             return None
 

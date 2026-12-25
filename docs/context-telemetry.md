@@ -18,17 +18,17 @@ Verified against Hermes Agent 1.1.1 source
 | Compaction | [`agent/context_compressor.py`](https://github.com/NousResearch/hermes-agent/blob/110042b2e12d/agent/context_compressor.py), [`gateway/run_turn_hygiene.py`](https://github.com/NousResearch/hermes-agent/blob/110042b2e12d/gateway/run_turn_hygiene.py) | Actual engine, effective threshold (including runtime/model overrides and auxiliary ceiling), current phase and gateway safety trigger live in the owner process and are not persisted by these producers or returned by the REST run status. They remain unknown rather than being reconstructed from today's config. |
 
 `as_of` is the read/snapshot time, not an asserted provider-response timestamp.
-The native cache window includes its own last-cache-touch timestamp. The cache's warm
-classification means only the stored native clock's matching route/generation evidence;
-account or server changes not captured in that record cannot be verified. No automatic
-prioritization or route change uses it. Expired, rewritten, mismatched, ended, unpriced or
-unreadable sessions never receive an asserted warm state.
+The native cache window includes its own last-cache-touch timestamp. `native_window_state` and the `native_*_until` fields describe only the historical native
+clock's matching route/generation evidence;
+account or server changes not captured in that record cannot be verified. Without current account binding the actionable `state` never becomes warm: it is at most
+`potentially_warm`, and `reuse_hint` is null. Expired, rewritten, mismatched, ended, unpriced or
+unreadable sessions have unknown actionable state.
 
 The reader uses the native read-only persistence interface and exact native model-history
 projection (alternation repair, no ancestor/archived-history reconstruction, no session-meta
-rows). The full priced prefix must match. A request-local budget limits observations to 20
+rows). The full priced prefix must match. Prompt-only rewrites discard occupancy/cache observations because the native producer does not bind a new route to those anchors. A request-local budget limits observations to 20
 sessions, 1,000 active rows and 2 MB per session, at most 4,000 rows/4 MB total; beyond the
-budget occupancy/cache stay unknown. Two revision/row checks reject concurrent mutations.
+budget occupancy/cache stay unknown. Two revision/row checks reject concurrent mutations. The size preflight is best-effort under a concurrent writer because the pinned native read-only backend does not expose a shared pinned transaction; a raced observation is discarded. Optional telemetry also refuses profile/database symlink aliases into other profiles or instances.
 No read output contains raw prompts, cache-route endpoint URLs, credentials or anchor hashes.
 
 
@@ -47,16 +47,17 @@ No hidden fields or joins are read for a key without this permission.
   member proof when applicable. It describes the session at read time, not historical
   execution state. Existing `usage` remains unchanged; optional `context.run_status_usage` labels
   the native authority's per-run deltas (prompt total includes cache, cache split unreported)
-  or legacy agent-instance cumulative counters. Neither is used as context occupancy.
+  or legacy agent-instance cumulative counters (ambiguous default-zero fields omitted). Neither is used as context occupancy.
 - `chat_send`: compact `context_snapshot`, phase `pre_admission`, sampled before POST for an
-  exact existing session or unknown for a new session. Queued and resumed turns do not promise
+  exact existing session or unknown for a new session, explicitly labeled with the pre-read profile and session ID.
+  A different converged target at admission or status observation omits the snapshot. Queued and resumed turns do not promise
   next-execution state. Requested route/options suppress the cache hint; replayed or unconfirmed
   admissions, dry-run and steer do not return a newly sampled snapshot as original evidence.
 
 For example, after a native persisted reading with a confirmed window:
 
 ```json
-{"session_id":"example","context":{"used_tokens":25500,"window_tokens":100000,"utilization_pct":25.5,"source":"provider_usage","cache_state":"warm","cache_remaining_seconds":1700,"cache_confidence":"declared","compaction_remaining_tokens":null}}
+{"session_id":"example","context":{"used_tokens":25500,"window_tokens":100000,"utilization_pct":25.5,"source":"provider_usage","cache_state":"potentially_warm","cache_native_window_state":"warm","cache_remaining_seconds":1700,"cache_confidence":"declared","compaction_remaining_tokens":null}}
 ```
 
 A missing/invalid observation is omitted or has explicit unknown values; it never becomes a
@@ -73,13 +74,14 @@ The producer persists it alongside the original event, atomically in the Ledger,
 same immutable observation is reused for retries, replay and direct workstream run events.
 Event IDs, timestamps, selectors, delivery and base payloads are unchanged. The subscription
 must still hold its existing event permission and `sessions_get` permission for the exact
-source profile at delivery; narrowing or revocation cannot disclose optional context.
+source profile and the effective host ignore policy at delivery; narrowing, ignoring or revocation cannot disclose optional context.
 
 - Run settled: exact terminal native response, matching native admission and generation;
   for workstreams also the exact established member/session proof. Lost, uncertain, legacy
   or conflicting responses carry the original event without context.
-- Native session turn: successful persisted native end-hook for the exact session and
-  configured profile home. A hook task ID is not a gateway-run association.
+- Native session turn: base event only. The timeout-bounded native end-hook may continue
+  after its owning turn has moved on, and no durable turn-ID-to-transcript-revision proof
+  is supplied by the pinned producer. A hook task ID is not a gateway-run association.
 - Cron settled: one exact native terminal cron admission and session in the correct
   profile; script-only or ambiguous associations omit context.
 - Workstream: only copy the already stored exact run snapshot for its proven member and
@@ -88,7 +90,7 @@ source profile at delivery; narrowing or revocation cannot disclose optional con
 
 The compact snapshot labels the UTC observation time (`as_of`), source, session and
 last-provider route, context/window, compaction headroom when known, cumulative API calls,
-cache last-touch time, confidence and absolute deadlines. `cache_account_binding` is
+cache last-touch time, confidence and explicitly historical native absolute deadlines. `cache_account_binding` is
 `unavailable` because the native producer does not persist account identity. An old
 `cache_remaining_seconds` is a historical observation, not a fresh countdown; compare
 absolute deadlines against current time. No raw content or credential-derived identifiers

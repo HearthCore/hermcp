@@ -86,7 +86,9 @@ def test_native_anchor_clock_and_canonical_usage(home):
     assert got["source"] == "provider_usage" and got["utilization_pct"] == 25.5
     assert got["usage"]["input_tokens"] == 5000 and got["usage"]["cache_hit_pct"] == 60.0
     assert got["usage"]["scope"] == "session" and got["usage"]["api_call_count"] == 1
-    assert got["cache"]["state"] == "warm" and got["cache"]["remaining_seconds"] == 1700
+    assert got["cache"]["state"] == "potentially_warm" and got["cache"]["remaining_seconds"] == 1700
+    assert got["cache"]["native_window_state"] == "warm" and got["cache"]["native_guaranteed_until"]
+    assert got["cache"]["account_binding"] == "unavailable" and got["reuse_hint"] is None
     assert got["cache"]["last_read_tokens"] == 15000 and got["cache"]["ttl_seconds"] == 1800
     assert got["compaction"]["trigger_tokens"] is None and got["compaction"]["engine"] is None
     wire = json.dumps(got)
@@ -96,7 +98,8 @@ def test_native_anchor_clock_and_canonical_usage(home):
 def test_native_cache_minimum_is_not_expiry(home):
     _seed(home)
     assert CT.Reader(_settings(home), now=NOW + 2000).read("default", SID)["cache"]["state"] == "potentially_warm"
-    assert CT.Reader(_settings(home), now=NOW + 3500).read("default", SID)["cache"]["state"] == "cold"
+    expired = CT.Reader(_settings(home), now=NOW + 3500).read("default", SID)["cache"]
+    assert expired["state"] == "unknown" and expired["native_window_state"] == "cold"
 
 
 @pytest.mark.parametrize("event_changes", [{"session_id": "foreign"}, {"generation": 2},
@@ -112,7 +115,7 @@ def test_non_openai_assumed_clock_never_asserts_guarantee(home):
     _seed(home, route=("custom", "https://example.invalid", "example-model"))
     got = CT.Reader(_settings(home), now=NOW).read("default", SID)
     assert got["cache"]["state"] == "potentially_warm" and got["cache"]["confidence"] == "assumed"
-    assert got["cache"]["guaranteed_until"] is None
+    assert got["cache"]["native_guaranteed_until"] is None
 
 
 def test_native_delta_is_labelled_estimate_not_cache_warmth(home):
@@ -195,7 +198,9 @@ def test_existing_session_tools_opt_in_and_explicit_scope(tool_rig, monkeypatch,
     assert {k: v for k, v in got.items() if k not in ("context", "_meta")} == {
         k: v for k, v in legacy.items() if k != "_meta"}
     rows = call("sessions_list", {"include_context": True})["sessions"]
-    assert rows[0]["context"]["cache_state"] == "warm"
+    assert rows[0]["context"]["cache_state"] == "potentially_warm"
+    assert rows[0]["context"]["cache_native_window_state"] == "warm"
+    assert rows[0]["context"]["reuse_hint"] is None
     assert "context" not in call("sessions_list")["sessions"][0]
     assert "context" not in call("sessions_list", {"include_context": True}, auth=denied)["sessions"][0]
     wrong = tmp_path / "process-other"
@@ -222,6 +227,7 @@ def test_chat_send_pre_admission_only_new_not_replayed_or_denied(tool_rig, monke
     args = {"message": "synthetic", "session_id": SID, "request_key": "req-ctx-123", "include_context": True}
     got = call("chat_send", args)
     assert got["context_snapshot"]["phase"] == "pre_admission"
+    assert got["context_snapshot"]["session_id"] == SID and got["context_snapshot"]["profile"] == "default"
     assert got["context_snapshot"]["used_tokens"] == 25500 and order == ["read", "post"]
     assert "context_snapshot" not in call("chat_send", args)
     before = order.count("read")
@@ -370,7 +376,9 @@ def test_native_run_and_workstream_snapshot_signed_immutable_on_delayed_retry(ev
             "SELECT context_snapshot FROM events WHERE context_snapshot IS NOT NULL ORDER BY id")]
         assert len(snapshots) == 2 and snapshots[0] == snapshots[1]
         assert db.execute("SELECT COUNT(*) FROM event_outbox").fetchone()[0] == 2
-    assert snapshots[0]["cache_state"] == "warm"
+    assert snapshots[0]["cache_state"] == "potentially_warm"
+    assert snapshots[0]["cache_native_window_state"] == "warm"
+    assert snapshots[0]["reuse_hint"] is None
     assert snapshots[0]["api_call_count_scope"] == "session_cumulative"
     before = time.time()
     sent = []
@@ -431,7 +439,7 @@ def test_snapshot_permission_narrowing_between_sign_and_admission_keeps_base(eve
     assert data["data"] == {"run_id": "run_ctx", "profile": "default", "status": "completed"}
 
 
-def test_session_hook_capture_opt_in_legacy_and_wrong_home(events_rig, monkeypatch):
+def test_session_hook_without_exact_revision_delivers_base_to_both_subscriptions(events_rig, monkeypatch):
     from hermcp.adapters import session_events, context_events as CE
     import hermes_constants
     rig = events_rig
@@ -446,8 +454,7 @@ def test_session_hook_capture_opt_in_legacy_and_wrong_home(events_rig, monkeypat
     _drain(rig.app.delivery_worker)
     assert len(rig.sent) == 2
     snapshots = [x[0]["data"].get("context_snapshot") for x in rig.sent]
-    assert sum(bool(s) for s in snapshots) == 1
-    assert next(s for s in snapshots if s)["session_id"] == SID
+    assert all(s is None for s in snapshots)
     monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: rig.home / "other")
     session_events.handle_turn_end(session_id=SID, turn_id="turn2", model=ROUTE[2], completed=True, platform="local")
     _drain(rig.app.delivery_worker)
@@ -505,3 +512,71 @@ def test_card_event_does_not_infer_workstream_run_session(events_rig, monkeypatc
     _drain(rig.app.delivery_worker)
     assert len(rig.sent) == 2 and rig.sent[-1][0]["data"]["member_kind"] == "card"
     assert "context_snapshot" not in rig.sent[-1][0]["data"]
+
+
+def test_persisted_context_omitted_when_profile_ignored_at_delivery(events_rig, monkeypatch):
+    from hermcp.adapters import context_events as CE
+    from hermcp.adapters.mcp_events_worker import DeliveryWorker
+    from hermcp.adapters.run_watcher import RunWatcher
+    rig = events_rig
+    profile = "researcher"
+    native_home = rig.home / "profiles" / profile
+    _seed(native_home)
+    def watch(rid):
+        rig.box.add_watch(run_id=rid, profile=profile, session_id=SID, key_id=rig.key.id, key_name=rig.key.name)
+        status = _settle_native(native_home, SID, rid)
+        rig.subscribe(CE.RUN_EVENT, {"profile": profile, "run_id": rid}, suffix=rid)
+        return RunWatcher(rig.app.settings, fetch=lambda p, r: (200, status), keystore=rig.app.keystore)
+    assert watch("run_ctx_profile").tick() == 1
+    with rig.box._session() as db:
+        assert db.execute("SELECT COUNT(*) FROM events WHERE context_snapshot IS NOT NULL").fetchone()[0] == 1
+    restarted = load_settings({"HERMES_HOME": str(rig.home), "HERMCP_PROFILES_IGNORE": profile})
+    worker = DeliveryWorker(rig.box, rig.app.keystore, post=rig.app.delivery_worker.post, settings=restarted)
+    _drain(worker)
+    assert len(rig.sent) == 1 and "context_snapshot" not in rig.sent[0][0]["data"]
+    second = watch("run_ctx_second")
+    monkeypatch.setenv("HERMCP_PROFILES_IGNORE", profile)
+    monkeypatch.setattr(CT.Reader, "read", lambda *_: pytest.fail("ignored profile must not be sampled"))
+    assert second.tick() == 1
+    _drain(worker)
+    assert len(rig.sent) == 2 and "context_snapshot" not in rig.sent[-1][0]["data"]
+
+
+def test_prompt_only_rewrite_never_binds_previous_route_or_cache(home):
+    _seed(home)
+    with _store(home) as store:
+        anchor = store.sessions.get(SID).model_config["_usage_anchor"]
+        store.sessions.patch_model_config(SID, {"_usage_anchor": {**anchor, "prompt_only": True}})
+    got = CT.Reader(_settings(home), now=NOW).read("default", SID)
+    assert got["used_tokens"] is None and got["cache"]["state"] == "unknown"
+    assert got["cache"]["native_window_state"] == "unknown" and got["reuse_hint"] is None
+
+
+@pytest.mark.parametrize("phase", ["post", "get"])
+def test_chat_send_never_attributes_pre_admission_context_to_converged_other_session(tool_rig, monkeypatch, phase):
+    _, _, _, _, _, _, call = tool_rig
+    monkeypatch.setattr(chat, "_start_run", lambda *a: ({"run_id": "run-other", "status": "queued",
+                                                       "session_id": "different" if phase == "post" else SID}, False))
+    def observe(ctx, out, *a, **k):
+        out["session_id"] = "different"
+    monkeypatch.setattr(chat, "_observe", observe)
+    monkeypatch.setattr(chat, "_queued_ahead", lambda *a, **k: {})
+    got = call("chat_send", {"message": "synthetic", "session_id": SID, "request_key": "req-mismatch-123",
+                             "include_context": True})
+    assert got["session_id"] == "different" and "context_snapshot" not in got
+
+
+def test_profile_db_alias_cannot_expose_another_profile_context(home):
+    _seed(home)
+    alias = home / "profiles" / "researcher"
+    alias.mkdir(parents=True, exist_ok=True)
+    (alias / "state.db").symlink_to(home / "state.db")
+    assert CT.Reader(_settings(home), now=NOW).read("researcher", SID) is None
+
+
+def test_legacy_native_default_zeros_are_not_reported_as_proven_usage():
+    usage = CT.status_usage({"usage": {"input_tokens": 100, "output_tokens": 0,
+                                      "cache_read_tokens": 0, "cache_write_tokens": 0}})
+    assert usage["counter_provenance"] == "legacy_default_zeros_omitted"
+    assert usage["cache_read_tokens"] is None and usage["cache_hit_pct"] is None
+    assert usage["output_tokens"] is None and usage["scope"] == "agent_instance_cumulative"

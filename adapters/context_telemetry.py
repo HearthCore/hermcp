@@ -67,8 +67,13 @@ def session_db_path(settings, profile: str) -> Path | None:
     if (not settings.hermes_home or not isinstance(profile, str) or not PROFILE_RE.fullmatch(profile)
             or profile in settings.profiles_ignore):
         return None
-    home = Path(settings.hermes_home).expanduser()
-    return (home if profile == "default" else home / "profiles" / profile) / "state.db"
+    try:
+        home = Path(settings.hermes_home).expanduser().resolve()
+        path = (home if profile == "default" else home / "profiles" / profile) / "state.db"
+        # Optional metadata must not follow profile/database aliases into another profile or instance.
+        return path if path.resolve() == path else None
+    except (OSError, RuntimeError):
+        return None
 
 
 def usage_summary(values: dict[str, Any], *, scope: str, canonical: bool) -> dict[str, Any]:
@@ -86,7 +91,8 @@ def usage_summary(values: dict[str, Any], *, scope: str, canonical: bool) -> dic
 
 
 def _unknown_cache() -> dict[str, Any]:
-    return {"state": "unknown", "ttl_seconds": None, "guaranteed_until": None, "estimated_until": None,
+    return {"state": "unknown", "native_window_state": "unknown", "ttl_seconds": None,
+            "native_guaranteed_until": None, "native_estimated_until": None,
             "remaining_seconds": None, "confidence": "unknown", "last_read_tokens": None,
             "last_write_tokens": None, "last_cache_touch_at": None, "account_binding": "unavailable"}
 
@@ -167,8 +173,9 @@ def _cache(row, clock, actual, *, reading: tuple[int, str] | None, now: float) -
     else:
         state, end = "unknown", None
     ttl = _integer(TTL_SECONDS.get(window.get("tier"))) if confidence != "unknown" else None
-    result.update(state=state, ttl_seconds=ttl, guaranteed_until=_iso(guaranteed),
-                  estimated_until=_iso(estimated), remaining_seconds=max(0, int(end - now)) if end else None,
+    result.update(state="potentially_warm" if state in ("warm", "potentially_warm") else "unknown",
+                  native_window_state=state, ttl_seconds=ttl, native_guaranteed_until=_iso(guaranteed),
+                  native_estimated_until=_iso(estimated), remaining_seconds=max(0, int(end - now)) if end else None,
                   confidence=confidence, last_read_tokens=_integer(event.read_tokens),
                   last_write_tokens=_integer(event.write_tokens), last_cache_touch_at=_iso(event.sent_at))
     return result
@@ -224,7 +231,8 @@ def _read(store, path: Path, sid: str, budget: Budget, now: float, *,
     route, actual = _route(row)
     out["route"] = route
     anchor = row.model_config.get("_usage_anchor") if not row.model_config_corrupt else None
-    if not actual or not isinstance(anchor, dict) or (row.ended_at is not None and not allow_ended):
+    if (not actual or not isinstance(anchor, dict) or anchor.get("prompt_only")
+            or (row.ended_at is not None and not allow_ended)):
         return out
     revision = store.messages.conversation_revision(sid)
     if revision.active_count > min(budget.rows, MAX_MESSAGES):
@@ -250,8 +258,7 @@ def _read(store, path: Path, sid: str, budget: Budget, now: float, *,
                utilization_pct=round(used / window * 100, 1) if window else None, source=reading[1])
     out["cache"] = _cache(row, clock, actual, reading=reading, now=now)
     # No live compressor owner or persisted effective threshold in this producer. State/engine/headroom stay null.
-    if out["cache"]["state"] == "warm" and window and used >= 10000:
-        out["reuse_hint"] = "warm_large_context"
+    # The native clock does not bind the actual provider account or next request; no actionable reuse hint.
     return out
 
 
@@ -297,8 +304,9 @@ def compact(view: dict[str, Any], *, phase: str | None = None, route_override: b
     cache = _unknown_cache() if route_override else view["cache"]
     data = {k: view[k] for k in ("as_of", "source", "used_tokens", "window_tokens", "utilization_pct", "route")}
     data.update(compaction_remaining_tokens=view["compaction"]["remaining_tokens"], cache_state=cache["state"],
-                cache_remaining_seconds=cache["remaining_seconds"], cache_guaranteed_until=cache["guaranteed_until"],
-                cache_estimated_until=cache["estimated_until"], cache_ttl_seconds=cache["ttl_seconds"],
+                cache_remaining_seconds=cache["remaining_seconds"], cache_native_window_state=cache["native_window_state"],
+                cache_native_guaranteed_until=cache["native_guaranteed_until"],
+                cache_native_estimated_until=cache["native_estimated_until"], cache_ttl_seconds=cache["ttl_seconds"],
                 cache_confidence=cache["confidence"], cache_account_binding=cache["account_binding"],
                 cache_last_touch_at=cache["last_cache_touch_at"], api_call_count=view["usage"]["api_call_count"],
                 api_call_count_scope="session_cumulative" if view["usage"]["api_call_count"] is not None else None,
@@ -359,17 +367,22 @@ def status_usage(status: dict[str, Any]) -> dict[str, Any] | None:
     authority = isinstance(status.get("admission_id"), str) and type(status.get("execution_generation")) is int
     if authority:
         counts["cache_read_tokens"] = counts["cache_write_tokens"] = None
+    else:
+        # Legacy native API fills missing counters with zero, so zero cache buckets are ambiguous.
+        counts = {k: (None if v == 0 else v) for k, v in counts.items()}
     # Authority's captured usage is prompt delta; legacy _run_usage is agent-instance prompt total.
-    # Both input fields include cache. Only known legacy read count admits a ratio, never inferred writes.
+    # Both input fields include cache. Only known positive legacy read count admits a ratio.
     hit = None
-    if not authority and counts["cache_read_tokens"] is not None and counts["input_tokens"] > 0:
+    if not authority and counts["cache_read_tokens"] is not None and counts["input_tokens"]:
         if counts["cache_read_tokens"] <= counts["input_tokens"]:
             hit = round(counts["cache_read_tokens"] / counts["input_tokens"] * 100, 1)
     return {**counts, "scope": "run" if authority else "agent_instance_cumulative",
             "source": "native_authority_receipt" if authority else "native_run_status",
-            "input_excludes_cache": False, "cache_hit_pct": hit}
+            "input_excludes_cache": False, "cache_hit_pct": hit,
+            "counter_provenance": "native_run_delta" if authority else "legacy_default_zeros_omitted"}
 
 
 def pre_admission(reader: Reader, profile: str, sid: str | None, *, route_override: bool) -> dict[str, Any]:
     view = reader.read(profile, sid) if sid else None
-    return compact(view or _unknown(reader.now), phase="pre_admission", route_override=route_override)
+    return {**compact(view or _unknown(reader.now), phase="pre_admission", route_override=route_override),
+            "profile": profile, "session_id": sid}

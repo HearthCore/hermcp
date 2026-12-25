@@ -30,8 +30,9 @@ def _filed_under(filed, kind, keys) -> bool:
 
 class DeliveryWorker:
     def __init__(self, inbox, keystore, *, post: Callable = mcp_events_transport.post,
-                 clock: Callable = time.time):
+                 clock: Callable = time.time, settings=None):
         self.inbox, self.keystore, self.post, self.clock = inbox, keystore, post, clock
+        self.settings = settings
 
     def tick(self) -> bool:
         """Process at most one claim without holding a SQLite transaction across HTTP."""
@@ -75,7 +76,7 @@ class DeliveryWorker:
                         if sub.get("include_context") else None)
             enriched = None
             initial_key = revalidate_key(sub, self.keystore, now=self.clock()) if snapshot else None
-            if initial_key and context_events.session_permission(initial_key.scopes, snapshot["profile"]):
+            if initial_key and context_events.session_permission(initial_key.scopes, snapshot["profile"], self.settings):
                 try:
                     enriched = mcp_events.signed_delivery(
                         sub["id"], sub["signing_secret"],
@@ -97,7 +98,7 @@ class DeliveryWorker:
                 can_send_context = False
                 return False
             can_send_context = bool(enriched and candidate.get("include_context")
-                                    and context_events.session_permission(key.scopes, snapshot["profile"]))
+                                    and context_events.session_permission(key.scopes, snapshot["profile"], self.settings))
             if definition is None:
                 return candidate["selector_kind"] == "run"
             if any(candidate[f] != sub[f] for f in ("selector_kind", "selector_keys", "event_types")):
