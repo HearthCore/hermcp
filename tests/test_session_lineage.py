@@ -382,3 +382,16 @@ def test_association_replay_and_restart_are_deterministic(tmp_path):
     second = SL.resolve_association(db, "S2", "S1")
     assert first == second and first.status == SL.ASSOC_OK
     assert db.read_bytes() == before            # read-only, byte-identical
+
+
+def test_association_equal_missing_id_is_not_proof(tmp_path):
+    db = _db(tmp_path, [])
+    assert SL.resolve_association(db, "missing", "missing").status == SL.MISSING
+
+
+def test_association_multi_hop_compression_chain(tmp_path):
+    db = _db(tmp_path, [("S1", None, "api_server", "compression", {}),
+                        ("S2", "S1", "api_server", "compression", {}),
+                        ("S3", "S2", "api_server", None, {})])
+    result = SL.resolve_association(db, "S3", "S1")
+    assert result.status == SL.ASSOC_OK and result.segments == ("S1", "S2", "S3")

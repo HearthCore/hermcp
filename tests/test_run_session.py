@@ -6,7 +6,10 @@ path for the admission-time record, ``RunWatcher.tick`` for the reconciliation p
 """
 
 import json
+import os
 import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +20,8 @@ from hermcp.app import create_app
 from hermcp.scopes import Scopes
 from hermcp.settings import load_settings
 from hermcp.tools import chat
+
+_REAL_START, _REAL_OBSERVE = chat._start_run, chat._observe
 
 SESSIONS_DDL = """
 CREATE TABLE sessions (
@@ -42,7 +47,7 @@ def _sessions(home, rows, profile="default"):
 
 def _app(home):
     (home / "gateway_state.json").write_text(json.dumps({
-        "pid": 4242, "start_time": 1, "gateway_state": "running", "platforms": {},
+        "pid": os.getpid(), "start_time": 1, "gateway_state": "running", "platforms": {},
         "served_profiles": ["default"]}))
     app = create_app(load_settings({"HERMES_HOME": str(home), "HERMCP_ALLOWED_HOSTS": "testserver,127.0.0.1"}))
     return app, TestClient(app.app)
@@ -74,9 +79,9 @@ def box_record(rig, ws_id, *, run_id, session_id, member_session=None, reset=Fal
     box = chat.get_inbox(rig.app.settings)
     if reset:
         with sqlite3.connect(box.path) as con:
-            con.execute("UPDATE ws_nodes SET session_id=NULL, session_scope='continued' WHERE kind='run' AND ref=?",
+            con.execute("UPDATE ws_nodes SET session_id=NULL, session_proof=NULL, session_scope='continued' WHERE kind='run' AND ref=?",
                         (run_id,))
-    return run_session._record(box, ws_id, rig.key_id, run_id, session_id, "continued", "default", member_session)
+    return run_session._record(box, ws_id, rig.key_id, run_id, session_id, "default")
 
 
 def _node(chat_rig, run_id):
@@ -101,12 +106,12 @@ def rig(home, monkeypatch):
         started.append(rid)
         idem[key] = rid
         # The gateway mints run_id for a fresh chat and echoes the named id for a continuation.
-        answers[rid] = {"status": "queued", "session_id": body.get("session_id") or rid}
+        answers.setdefault(rid, {"status": "queued", "session_id": body.get("session_id") or rid})
         return {"run_id": rid, "status": "queued", "session_id": answers[rid]["session_id"]}, False
 
     def fake_fetch(profile, run_id):
         st = answers.get(run_id)
-        return (200, dict(st)) if st else (404, {"error": "not found"})
+        return (200, {"run_id": run_id, **st}) if st else (404, {"error": "not found"})
 
     monkeypatch.setattr(chat, "require_served", lambda profile: None)
     monkeypatch.setattr(chat, "_start_run", fake_start)
@@ -162,7 +167,6 @@ def test_named_continuation_records_the_same_session(rig):
 def test_rotated_continuation_is_recorded_as_continued_beyond(rig):
     """The caller named S1; the native store proves the run's session S2 is its compression continuation."""
     _sessions(rig.home, [("S1", None, "api_server", "compression", {}), ("S2", "S1", "api_server", None, {})])
-    rig.answers["run_1"] = {"status": "queued", "session_id": "S2"}
     ok, r = rig.call("chat_send", message="more", session_id="S1", workstream="ws-s6b-4")
     assert ok, r
     # the admission step records what the start answer named (the request here), not the rotated tip
@@ -209,7 +213,7 @@ def test_foreign_parent_marker_is_never_adopted(rig):
     assert ok, r
     rig.answers["run_1"] = {"status": "queued", "session_id": "F2"}
     out = run_session.observe(chat.get_inbox(rig.app.settings), "ws-s6b-7", rig.key_id, run_id="run_1",
-                              session_id="F2", profile="default", member_scope="continued", member_session="S1")
+                              session_id="F2", profile="default")
     assert out["bound"] is False and out["status"] == "foreign"
     assert _node(rig, "run_1")["session_id"] == "S1"
 
@@ -243,14 +247,14 @@ def test_replay_and_restart_are_idempotent(rig):
 def test_ledger_refuses_a_second_session_for_one_run(rig):
     """The first proven association stays; a conflicting one is refused with nothing changed."""
     box = chat.get_inbox(rig.app.settings)
-    box.ws_open("ws-s6b-10", rig.key_id, "alpha")
-    box.ws_bind("ws-s6b-10", rig.key_id, "run", "run_x", scope="default", profile="default", session_id="S1")
-    assert box.ws_bind_session("ws-s6b-10", rig.key_id, "run_x", "S1", scope="default",
+    _sessions(rig.home, [("S1", None, "api_server", None, {})])
+    assert rig.call("chat_send", message="one", session_id="S1", workstream="ws-s6b-10")[0]
+    assert box.ws_bind_session("ws-s6b-10", rig.key_id, "run_1", "S1", scope="default",
                                session_scope="continued") == {"bound": True, "new": False}
     with pytest.raises(Exception) as exc:
-        box.ws_bind_session("ws-s6b-10", rig.key_id, "run_x", "OTHER", scope="default", session_scope="new")
+        box.ws_bind_session("ws-s6b-10", rig.key_id, "run_1", "OTHER", scope="default", session_scope="new")
     assert getattr(exc.value, "code", "") == "conflict"
-    assert box.ws_node_session("default", "run_x")["session_id"] == "S1"
+    assert box.ws_node_session("default", "run_1")["session_id"] == "S1"
 
 
 def test_a_foreign_key_cannot_record_a_session(rig):
@@ -277,17 +281,19 @@ def test_two_compression_continuations_stay_ambiguous(rig):
 
 def test_reconcile_fills_a_missing_association_but_never_guesses(rig):
     """A member admitted without a native row is filled in once the store proves it — and only then."""
-    _sessions(rig.home, [("run_1", None, "api_server", None, {})])
     # Admission happens while the profile's session row does not exist yet (the turn has not persisted):
     # the gateway answer carries no session id, so nothing may be recorded at admission.
     rig.answers["run_1"] = {"status": "queued", "session_id": None}
     ok, r = rig.call("chat_send", message="hi", workstream="ws-s6b-13")
     assert ok, r
-    real = rig.answers["run_1"]
     assert _node(rig, "run_1")["session_id"] is None
-    rig.answers["run_1"] = real
+    rig.answers["run_1"] = {"status": "running", "session_id": "run_1"}
+    from hermcp.adapters.run_watcher import RunWatcher
     box = chat.get_inbox(rig.app.settings)
-    assert run_session.reconcile(box, rig.app.settings, rig.fetch) == 1
+    RunWatcher(rig.app.settings, fetch=rig.fetch, clock=lambda: 1.0).tick()
+    assert _node(rig, "run_1")["session_id"] is None
+    _sessions(rig.home, [("run_1", None, "api_server", None, {})])
+    RunWatcher(rig.app.settings, fetch=rig.fetch, clock=lambda: 32.0).tick()
     assert _node(rig, "run_1") == {"session_id": "run_1", "session_scope": "new", "scope": "default"}
     assert run_session.reconcile(box, rig.app.settings, rig.fetch) == 0
 
@@ -325,3 +331,93 @@ def test_chat_send_without_workstream_is_untouched(rig):
     assert ok, r
     assert "workstream" not in r and "native_session" not in r
     assert _q(chat.get_inbox(rig.app.settings).path, "SELECT COUNT(*) AS n FROM ws_nodes") == [{"n": 0}]
+
+
+def test_delayed_continuation_does_not_forget_original_request(rig):
+    _sessions(rig.home, [("S1", None, "api_server", None, {}), ("S9", None, "api_server", None, {})])
+    rig.answers["run_1"] = {"status": "queued", "session_id": None}
+    assert rig.call("chat_send", message="more", session_id="S1", request_key="req-delayed", workstream="ws-delay")[0]
+    box = chat.get_inbox(rig.app.settings)
+    rig.answers["run_1"] = {"status": "running", "session_id": "S9"}
+    assert run_session.reconcile(box, rig.app.settings, rig.fetch) == 0
+    assert _node(rig, "run_1")["session_id"] is None
+    ok, _ = rig.call("chat_send", message="more", session_id="S9", request_key="req-delayed", workstream="ws-delay")
+    assert not ok
+    rig.answers["run_1"] = {"status": "running", "session_id": "S1"}
+    assert run_session.reconcile(box, rig.app.settings, rig.fetch) == 1
+    assert _node(rig, "run_1")["session_id"] == "S1"
+
+
+def test_reconcile_requires_exact_run_identity_and_profile(rig):
+    _sessions(rig.home, [("run_1", None, "api_server", None, {})])
+    rig.answers["run_1"] = {"status": "queued", "session_id": None}
+    assert rig.call("chat_send", message="one", workstream="ws-profile")[0]
+    box = chat.get_inbox(rig.app.settings)
+    assert box.ws_unbound_session_runs("other") == []
+    assert run_session.reconcile(box, rig.app.settings,
+                                 lambda p, r: (200, {"run_id": "run_other", "session_id": r})) == 0
+    assert _node(rig, "run_1")["session_id"] is None
+
+
+def test_fresh_admission_cannot_claim_unrelated_existing_session(rig):
+    _sessions(rig.home, [("S9", None, "api_server", None, {})])
+    rig.answers["run_1"] = {"status": "queued", "session_id": "S9"}
+    ok, response = rig.call("chat_send", message="one", workstream="ws-fresh")
+    assert ok
+    assert response["workstream"]["native_session"]["bound"] is False
+    assert _node(rig, "run_1")["session_id"] is None
+
+
+def test_native_post_without_session_is_proven_by_exact_status_admission_readback(rig):
+    """Pinned native POST has no session_id; exact GET status supplies it, using the real MCP call."""
+    _sessions(rig.home, [("run_native", None, "api_server", None, {})])
+    calls = []
+
+    class Gateway(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def reply(self, code, payload):
+            data = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            calls.append(("POST", self.path, self.headers.get("Idempotency-Key")))
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.reply(202, {"run_id": "run_native", "status": "queued", "replayed": False})
+
+        def do_GET(self):
+            calls.append(("GET", self.path, None))
+            self.reply(200, {"object": "hermes.run", "run_id": "run_native", "status": "completed",
+                             "session_id": "run_native", "output": "synthetic"})
+
+    with HTTPServer(("127.0.0.1", 0), Gateway) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            rig.app.settings.hermes_api_url = f"http://127.0.0.1:{server.server_port}"
+            rig.monkey.setattr(chat, "_start_run", _REAL_START)
+            rig.monkey.setattr(chat, "_observe", _REAL_OBSERVE)
+            ok, response = rig.call("chat_send", message="one", workstream="ws-native")
+            assert ok, response
+            assert response["workstream"]["native_session"]["bound"] is True
+            assert _node(rig, "run_native")["session_id"] == "run_native"
+            assert calls[0][:2] == ("POST", "/v1/runs") and calls[0][2]
+            assert ("GET", "/v1/runs/run_native", None) in calls
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_fresh_compressed_target_requires_run_id_root(rig):
+    _sessions(rig.home, [("run_1", None, "api_server", "compression", {}),
+                         ("S2", "run_1", "api_server", None, {})])
+    rig.answers["run_1"] = {"status": "queued", "session_id": "S2"}
+    ok, response = rig.call("chat_send", message="one", workstream="ws-fresh-compressed")
+    assert ok
+    assert response["workstream"]["native_session"]["bound"] is True
+    assert _node(rig, "run_1")["session_id"] == "S2"

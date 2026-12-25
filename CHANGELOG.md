@@ -6,6 +6,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+- **Workstream run provenance:** retain exact native run-to-session evidence at admission and retry safely after restart, without inferring delegated membership ([#177](https://github.com/HearthCore/hermcp/issues/177)).
+
+- Native, durable lifecycle event subscriptions for authorized operators (H.E.R.MCP service recovery, gateway restart requests/recovery, observed host boot change and native Hermes update outcomes) ([#191](https://github.com/HearthCore/hermcp/issues/191)).
+
 ## [0.2.0]
 
 ### Release highlights

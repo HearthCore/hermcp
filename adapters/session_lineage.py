@@ -237,8 +237,6 @@ def _resolve(con: sqlite3.Connection, member: str) -> Lineage:
 
 def _association(con: sqlite3.Connection, a: str, b: str) -> Lineage:
     """Classify two session ids of ONE profile against each other. Raises sqlite3.Error on a read failure."""
-    if a == b:
-        return Lineage(ASSOC_OK, a, (a,), (), detail="same native session id")
     ra, rb = read_row(con, a), read_row(con, b)
     if ra is None or rb is None:
         missing = a if ra is None else b
@@ -246,12 +244,24 @@ def _association(con: sqlite3.Connection, a: str, b: str) -> Lineage:
     if not ra.config_ok or not rb.config_ok:
         return Lineage(UNREADABLE, a if not ra.config_ok else b, (), (), detail="model_config unreadable")
 
+    if a == b:
+        return Lineage(ASSOC_OK, a, (a,), (), detail="same native session id")
+
     def _parent_named(row: SessionRow) -> str:
         for key in MARKERS:
             value = row.markers.get(key)
             if isinstance(value, str) and value:
                 return value
         return row.parent_session_id or ""
+
+    # The existing S6a reader supplies the bounded, unique forward chain, including multi-hop rotations.
+    for root, target in ((b, a), (a, b)):
+        lineage = _resolve(con, root)
+        if lineage.status == OK and target in lineage.segments:
+            return Lineage(ASSOC_OK, target, lineage.segments[:lineage.segments.index(target)+1], (),
+                           detail="native compression continuation")
+        if lineage.status in (AMBIGUOUS, TRUNCATED):
+            return Lineage(lineage.status, root, detail=lineage.detail)
 
     # The more specific side is the one that names a parent. Its claim is checked, never assumed.
     for child, parent, parent_row in ((ra, b, rb), (rb, a, ra)):
@@ -296,7 +306,7 @@ def resolve_association(db_path: "str | Path", run_session_id: str, member_sessi
     branch/delegate sibling; otherwise the non-ok read status above. Ids are only carried on ``ok``.
     """
     for value in (run_session_id, member_session_id):
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(value, str) or not value.strip() or value != value.strip():
             return Lineage(MISSING, str(value), detail="no session id")
     a, b = run_session_id.strip(), member_session_id.strip()
     con = open_readonly(db_path)

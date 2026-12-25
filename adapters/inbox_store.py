@@ -355,12 +355,19 @@ class Inbox:
         # Lineage audit (hermcp #175, S5): an inherited card names the native parent it joined through and
         # how (creator or decompose). Explicit members keep both NULL; the columns are additive.
         ws_cols = {r[1] for r in db.execute("PRAGMA table_info(ws_nodes)")}
-        for name in ("lineage_from", "lineage_via"):
+        for name in ("lineage_from", "lineage_via", "session_proof"):
             if name not in ws_cols:
                 db.execute(f"ALTER TABLE ws_nodes ADD COLUMN {name} TEXT")
+        if "session_retry_at" not in ws_cols:
+            db.execute("ALTER TABLE ws_nodes ADD COLUMN session_retry_at REAL")
         db.execute("""CREATE TABLE IF NOT EXISTS ws_admissions (
             idem TEXT PRIMARY KEY, workstream_id TEXT NOT NULL, owner_key_id TEXT NOT NULL,
             profile TEXT NOT NULL, run_id TEXT, reserved_at REAL NOT NULL)""")
+        admission_cols = {r[1] for r in db.execute("PRAGMA table_info(ws_admissions)")}
+        for name in ("requested_session_id", "request_scope"):
+            if name not in admission_cols:
+                db.execute(f"ALTER TABLE ws_admissions ADD COLUMN {name} TEXT")
+
 
     @staticmethod
     def _backfill_failed_runs(db: sqlite3.Connection) -> None:
@@ -1543,39 +1550,47 @@ class Inbox:
                        (now, now + WS_IDLE_DAYS * 86400, ws_id))
         return {"bound": True, "new": cur.rowcount == 1}
 
+    def ws_session_admission(self, scope: str, run_id: str) -> dict[str, Any] | None:
+        """Only an exact, current reservation and member can supply provenance; legacy rows cannot."""
+        with self._session() as db:
+            rows = db.execute(
+                "SELECT n.workstream_id, n.owner_key_id, n.scope, n.ref, n.session_id, n.session_proof, "
+                "a.requested_session_id, a.request_scope FROM ws_nodes n "
+                "JOIN workstreams w ON w.id=n.workstream_id AND w.owner_key_id=n.owner_key_id "
+                "JOIN ws_admissions a ON a.run_id=n.ref AND a.profile=n.scope "
+                "AND a.workstream_id=n.workstream_id AND a.owner_key_id=n.owner_key_id "
+                "WHERE n.kind='run' AND n.scope=? AND n.profile=? AND n.ref=? AND w.expires_at>? "
+                "AND a.request_scope IS NOT NULL LIMIT 2", (scope, scope, run_id, time.time())).fetchall()
+        return dict(rows[0]) if len(rows) == 1 else None
+
     def ws_bind_session(self, ws_id: str, key_id: str, run_id: str, session_id: str, *,
                         scope: str, session_scope: str, continue_from: str | None = None) -> dict[str, Any]:
-        """Record the native session a run PROVABLY ran in, on the run's own ``ws_nodes`` row.
-
-        Called only with a gateway-authoritative session id that the native store associated with the run, so
-        it fills the one column the admission-time bind could not know. Idempotent: the same value is a no-op,
-        and an equal value on the row of the same run this key holds is accepted. A different value already
-        recorded, a run that is not this workstream's, or a run owned by another key is refused with nothing
-        changed — the first proven answer stays.
-        """
-        if not session_id:
-            raise ToolError("invalid_arguments", "a session association needs the native session id; nothing was bound")
-        if session_scope not in WS_SESSION_SCOPES:
-            raise ToolError("invalid_arguments", f"unknown session scope {session_scope!r}")
+        """Persist a proven first association, or a proven forward continuation of that exact association."""
+        if not session_id or session_scope not in WS_SESSION_SCOPES:
+            raise ToolError("invalid_arguments", "invalid native session association")
         with self._session() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                row = db.execute("SELECT workstream_id, owner_key_id, session_id, session_scope FROM ws_nodes "
-                                 "WHERE kind='run' AND scope=? AND ref=?", (scope, run_id)).fetchone()
+                row = db.execute(
+                    "SELECT n.workstream_id,n.owner_key_id,n.session_id,n.session_proof "
+                    "FROM ws_nodes n JOIN workstreams w ON w.id=n.workstream_id "
+                    "AND w.owner_key_id=n.owner_key_id "
+                    "WHERE n.kind='run' AND n.scope=? AND n.profile=? AND n.ref=? AND w.expires_at>? "
+                    "AND 1=(SELECT COUNT(*) FROM ws_admissions a WHERE a.run_id=n.ref AND a.profile=n.scope "
+                    "AND a.workstream_id=n.workstream_id AND a.owner_key_id=n.owner_key_id "
+                    "AND a.request_scope IS NOT NULL)", (scope, scope, run_id, time.time())).fetchone()
                 if row is None or row["workstream_id"] != ws_id or row["owner_key_id"] != key_id:
-                    raise ToolError("not_found", f"run {run_id} is not a member of workstream {ws_id}; nothing was "
-                                                 "bound")
-                if row["session_id"] and row["session_id"] != session_id and row["session_id"] != continue_from:
-                    # A replacement is allowed only for the exact id the caller proved the new one continues
-                    # (a rotated turn); an unrelated second answer never overwrites the first.
-                    raise ToolError("conflict", f"run {run_id} is already recorded with another session; the first "
-                                                "proven association stays. Nothing was changed.")
-                if row["session_id"] == session_id:
+                    raise ToolError("not_found", "no exact current admission for this run member")
+                prior = row["session_id"] if row["session_proof"] else None
+                if prior and prior != session_id and prior != continue_from:
+                    raise ToolError("conflict", "the first proven association stays")
+                if prior == session_id:
                     result = {"bound": True, "new": False}
                 else:
-                    cur = db.execute("UPDATE ws_nodes SET session_id=?, session_scope=? WHERE kind='run' AND scope=? "
-                                     "AND ref=? AND (session_id IS NULL OR session_id='' OR session_id=?)",
-                                     (session_id, session_scope, scope, run_id, continue_from or ""))
+                    cur = db.execute(
+                        "UPDATE ws_nodes SET session_id=?,session_scope=?,session_proof='gateway_state_db' "
+                        "WHERE kind='run' AND scope=? AND ref=?",
+                        (session_id, session_scope, scope, run_id))
                     result = {"bound": True, "new": cur.rowcount == 1}
                 db.execute("COMMIT")
             except Exception:
@@ -1584,38 +1599,35 @@ class Inbox:
         return result
 
     def ws_node_session(self, scope: str, run_id: str) -> dict[str, Any] | None:
-        """Read-only: the recorded binding of one run member (``session_id``, ``session_scope``) or None."""
+        """Read-only: only a proven native session can be returned as an association."""
         with self._session() as db:
-            row = db.execute("SELECT workstream_id, owner_key_id, session_id, session_scope FROM ws_nodes "
-                             "WHERE kind='run' AND scope=? AND ref=?", (scope, run_id)).fetchone()
+            row = db.execute("SELECT workstream_id, owner_key_id, "
+                             "CASE WHEN session_proof IS NOT NULL THEN session_id END AS session_id, "
+                             "session_scope FROM ws_nodes WHERE kind='run' AND scope=? AND ref=?",
+                             (scope, run_id)).fetchone()
         return dict(row) if row else None
 
-    def ws_nodes_of_session(self, session_id: str, *, limit: int = 8) -> list[dict[str, Any]]:
-        """Read-only: run members of this ledger recorded with exactly this native session id, oldest first."""
-        if not session_id:
-            return []
-        with self._session() as db:
-            rows = db.execute("SELECT workstream_id, owner_key_id, profile, ref, bound_at FROM ws_nodes "
-                              "WHERE kind='run' AND session_id=? ORDER BY bound_at, ref LIMIT ?",
-                              (session_id, max(1, min(limit, 64)))).fetchall()
-        return [dict(r) for r in rows]
-
-    def ws_unbound_session_runs(self, profile: str, *, limit: int = 25) -> list[dict[str, Any]]:
-        """Read-only: live members of one profile whose native session was never recorded, oldest first.
-
-        Only runs of a workstream that is still open qualify; each row names the admission facts the session
-        association needs (workstream, owner, member scope, the id bound at admission — NULL for a new chat).
-        """
+    def ws_unbound_session_runs(self, profile: str, *, limit: int = 25, now: float | None = None) -> list[dict[str, Any]]:
+        """Only exact, unproven admissions in the requested profile; never legacy/requested-only rows."""
         with self._session() as db:
             rows = db.execute(
-                "SELECT n.workstream_id, n.owner_key_id, n.scope, n.ref, n.session_id, n.session_scope "
-                "FROM ws_nodes n JOIN workstreams w ON w.id=n.workstream_id "
-                "WHERE n.kind='run' AND w.expires_at > ? AND (n.session_id IS NULL OR n.session_id='') "
-                "ORDER BY n.bound_at, n.ref LIMIT ?",
-                (time.time(), max(1, min(limit, 200)))).fetchall()
+                "SELECT n.ref FROM ws_nodes n JOIN workstreams w ON w.id=n.workstream_id "
+                "AND w.owner_key_id=n.owner_key_id WHERE n.kind='run' AND n.scope=? AND n.profile=? "
+                "AND w.expires_at>? AND n.session_proof IS NULL "
+                "AND (? IS NULL OR n.session_retry_at IS NULL OR n.session_retry_at<=?) "
+                "AND 1=(SELECT COUNT(*) FROM ws_admissions a WHERE a.run_id=n.ref AND a.profile=n.scope "
+                "AND a.workstream_id=n.workstream_id AND a.owner_key_id=n.owner_key_id "
+                "AND a.request_scope IS NOT NULL) ORDER BY COALESCE(n.session_retry_at,0),n.bound_at,n.ref LIMIT ?",
+                (profile, profile, time.time(), now, now, max(1, min(limit, 200)))).fetchall()
         return [dict(r) for r in rows]
 
-    def ws_reserve(self, ws_id: str, key_id: str, idem: str, profile: str) -> bool:
+    def ws_defer_session_probe(self, profile: str, run_id: str, retry_at: float) -> None:
+        with self._session() as db:
+            db.execute("UPDATE ws_nodes SET session_retry_at=? WHERE kind='run' AND scope=? AND profile=? "
+                       "AND ref=? AND session_proof IS NULL", (retry_at, profile, profile, run_id))
+
+    def ws_reserve(self, ws_id: str, key_id: str, idem: str, profile: str, *,
+                   requested_session_id: str | None = None, request_scope: str | None = None) -> bool:
         """Reserve a start request for this workstream before the gateway is called.
 
         Returns True when this call created the reservation, False when the same workstream and key already
@@ -1623,13 +1635,17 @@ class Inbox:
         """
         now = time.time()
         with self._session() as db:
-            cur = db.execute("INSERT OR IGNORE INTO ws_admissions(idem, workstream_id, owner_key_id, profile, reserved_at) "
-                             "VALUES (?,?,?,?,?)", (idem, ws_id, key_id, profile, now))
-            row = db.execute("SELECT workstream_id, owner_key_id, profile FROM ws_admissions WHERE idem=?",
+            cur = db.execute("INSERT OR IGNORE INTO ws_admissions(idem, workstream_id, owner_key_id, profile, reserved_at, "
+                             "requested_session_id, request_scope) VALUES (?,?,?,?,?,?,?)",
+                             (idem, ws_id, key_id, profile, now, requested_session_id, request_scope))
+            row = db.execute("SELECT workstream_id, owner_key_id, profile, requested_session_id, request_scope FROM ws_admissions WHERE idem=?",
                              (idem,)).fetchone()
             if row["workstream_id"] != ws_id or row["owner_key_id"] != key_id or row["profile"] != profile:
                 raise ToolError("conflict", "this request_key is already reserved by another workstream. Nothing was "
                                             "changed; use a new request_key.")
+            if row["request_scope"] is not None and (row["requested_session_id"] != requested_session_id
+                                                     or row["request_scope"] != request_scope):
+                raise ToolError("conflict", "request_key was reserved for a different native session; use a new key")
         return cur.rowcount == 1
 
     def ws_release(self, ws_id: str, idem: str) -> None:

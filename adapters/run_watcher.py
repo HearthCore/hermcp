@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from . import hapi
@@ -58,6 +59,10 @@ class RunWatcher:
         self.settings, self.clock = settings, clock
         self.fetch: Fetch = fetch or self._http_fetch
         self._gw_fail, self._gw_next = 0, 0.0
+        # Set by the serving CLI once it owns a real Uvicorn listener. An app
+        # lifespan alone does not establish that the HTTP server is listening.
+        self.lifecycle_ready = None
+        self._lifecycle_next = 0.0
         self._next: dict[str, float] = {}
         self._nf: dict[str, tuple[int, float]] = {}      # run_id -> (consecutive 404s, first at)
         self._act: dict[str, tuple[str, float]] = {}     # run_id -> (activity label, gateway time last written)
@@ -69,16 +74,6 @@ class RunWatcher:
     def tick(self) -> int:
         now = self.clock()
         box = get_inbox(self.settings)
-        # Native session provenance (hermcp #177, S6b): a member bound at admission without a recorded native
-        # session (the "new chat" case, or a gateway answer that carried none) gets it once this profile's own
-        # state.db proves the association. Idempotent, restart-safe, and it never invents a session: an
-        # unproven read writes nothing and the next tick asks again.
-        try:
-            from . import run_session
-
-            run_session.reconcile(box, self.settings, self.fetch)
-        except Exception:  # noqa: BLE001 - provenance must never stop the watcher
-            log.debug("session reconciliation failed", exc_info=True)
         # Watch TTL housekeeping before the gateway gate: it is local, idempotent and time-determined, so
         # it never needs the gateway. Behind the backoff gate an overdue watch would keep `done=0` and be
         # listed as an open run for up to MAX_BACKOFF (60 s) instead of one watcher interval.
@@ -100,6 +95,16 @@ class RunWatcher:
             cron_events.ingest(box)
         except Exception:  # noqa: BLE001 - a cron ledger problem must never stop the watcher
             log.debug("cron run event ingestion failed", exc_info=True)
+        try:
+            if self.lifecycle_ready and self.lifecycle_ready() and self.settings.mcp_events:
+                from . import lifecycle_events
+
+                lifecycle_events.ingest_service(box, observed_at=now)
+                if self.settings.hermes_home and now >= self._lifecycle_next:
+                    lifecycle_events.ingest_environment(box, home=Path(self.settings.hermes_home), observed_at=now)
+                    self._lifecycle_next = now + 5.0
+        except Exception:  # noqa: BLE001 - retry reconciliation without stopping the watcher
+            log.debug("lifecycle event ingestion failed", exc_info=True)
         if now < self._gw_next:
             return 0
         emitted = 0
@@ -136,6 +141,15 @@ class RunWatcher:
                 continue
             self._nf.pop(rid, None)
             emitted += self._handle(box, w, body)
+        # Reconcile durable admissions even when a watch could not be registered or already settled.
+        # At most five extra status reads, each pending member deferred for 30 seconds; respect gateway backoff.
+        if now >= self._gw_next:
+            try:
+                from . import run_session
+
+                run_session.reconcile(box, self.settings, self.fetch, now=now)
+            except Exception:  # noqa: BLE001
+                log.debug("session reconciliation failed", exc_info=True)
         if emitted:                     # a run just ended: settle the failures its session moved past
             box.settle_failures()
         return emitted
@@ -145,6 +159,14 @@ class RunWatcher:
         status = str(st.get("status") or "")
         sid = st.get("session_id") if isinstance(st.get("session_id"), str) else None
         box.update_watch(w["run_id"], last_status=status, session_id=sid)
+        try:
+            from . import run_session
+
+            run_session.observe_status(box, w["profile"], w["run_id"], st)
+            box.ws_defer_session_probe(w["profile"], w["run_id"], self.clock() + 30.0)
+        except Exception:  # noqa: BLE001
+            log.debug("session observation failed", exc_info=True)
+
         self._note_activity(box, w["run_id"], status, st)
         if status != "waiting_for_approval":
             # The run moved on, so the approval it showed was decided natively or timed out. It must stop
