@@ -95,10 +95,13 @@ FLAT_SELECTORS: dict[str, dict[tuple[str, ...], str]] = {
     # Sorted argument names: flat_selector_kind matches tuple(sorted(arguments)).
     "hermes.cron.run.settled": {("job_id", "profile"): "cron_job"},
     "hermes.workstream.updated": {("workstream_id",): "workstream"},
-    **{name: {("instance_id",): "lifecycle_instance",
-              ("instance_id", "to_status"): "lifecycle_instance:to_status"}
-       for name in ("hermcp.service.recovered", "hermes.gateway.lifecycle_changed",
-                    "hermes.host.rebooted", "hermes.update.status_changed")},
+    "availability.status_changed": {
+        ("instance_id", "target_kind"): "availability_target",
+        ("instance_id", "target_kind", "to_status"): "availability_target:to_status",
+    },
+    "update.status_changed": {
+        ("instance_id",): "update_instance", ("instance_id", "to_status"): "update_instance:to_status",
+    },
 }
 
 

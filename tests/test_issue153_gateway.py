@@ -318,7 +318,7 @@ def test_lifecycle_readback_is_opt_in_and_global_admin_only(home, monkeypatch):
     r = rig(home)
     _state(home)
     snapshot = {"instance_id": "local", "service": {"incarnation": "a" * 64},
-                "host_boot": None, "gateway": None, "recent_update_receipts": []}
+                "gateway": None, "recent_update_receipts": []}
     calls = []
 
     def readback(path, *, now):

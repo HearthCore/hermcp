@@ -43,25 +43,46 @@ class EventsService:
         from . import lifecycle_events
 
         allowed = self._available_lifecycle(record)
-        result["events"] = [e for e in result["events"]
-                            if e["name"] not in lifecycle_events.STATUSES or e["name"] in allowed]
+        events = []
+        for entry in result["events"]:
+            name = entry["name"]
+            if name not in lifecycle_events.STATUSES:
+                events.append(entry)
+            elif name in allowed:
+                if name == lifecycle_events.AVAILABILITY_CHANGED:
+                    targets = allowed[name]
+                    schema = entry["inputSchema"]
+                    props = schema["properties"]
+                    # Never mutate the shared catalog's schema when only one
+                    # target has a producer baseline.
+                    visible_status = frozenset().union(*(lifecycle_events.TARGET_STATUSES[t] for t in targets))
+                    entry = {**entry, "inputSchema": {**schema, "properties": {
+                        **props, "target_kind": {**props["target_kind"], "enum": sorted(targets)},
+                        "to_status": {**props["to_status"], "enum": sorted(visible_status)}}}}
+                events.append(entry)
+        result["events"] = events
         return result
 
     def _available_lifecycle(self, record):
         from . import lifecycle_events
 
         if not lifecycle_events.can_monitor(record) or not self.lifecycle_ready:
-            return frozenset()
+            return {}
         if not mcp_events.authorized(self.lifecycle_ready):
-            return frozenset()
-        return lifecycle_events.available_events(self.inbox)
+            return {}
+        return lifecycle_events.available_sources(self.inbox)
 
-    def _require_lifecycle(self, record, types) -> None:
+    def _require_lifecycle(self, record, types, keys) -> None:
         from . import lifecycle_events
 
         requested = set(types) & lifecycle_events.STATUSES.keys()
-        if requested and not requested <= self._available_lifecycle(record):
-            raise PermissionError("lifecycle producer unavailable or baseline not initialized")
+        if not requested:
+            return
+        available = self._available_lifecycle(record)
+        for name in requested:
+            if (name not in available or name == lifecycle_events.AVAILABILITY_CHANGED
+                    and keys.get("target_kind") not in available[name]):
+                raise PermissionError("lifecycle producer unavailable or baseline not initialized")
 
     def _record(self, principal):
         if principal is None:
@@ -105,7 +126,7 @@ class EventsService:
                 raise PermissionError("run is not an owned watch")
         else:
             kind, keys, types, definition = typed
-            self._require_lifecycle(record, types)
+            self._require_lifecycle(record, types, keys)
             if not mcp_events.authorized(definition.authorize_subscribe, self.inbox, record, keys, types, now):
                 raise PermissionError("selector is not authorized")
         if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
@@ -152,7 +173,7 @@ class EventsService:
                     raise PermissionError("subscription authorization changed")
             else:
                 kind, keys, types, definition = typed
-                self._require_lifecycle(fresh, types)
+                self._require_lifecycle(fresh, types, keys)
                 if not mcp_events.authorized(definition.authorize_subscribe, self.inbox, fresh, keys, types, now):
                     raise PermissionError("subscription authorization changed")
                 self.inbox.upsert_subscription(subscription_id=sub_id, owner_key_id=fresh.id,

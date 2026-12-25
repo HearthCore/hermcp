@@ -5,6 +5,7 @@ missing identity is not evidence that a service stopped, restarted or upgraded.
 """
 from __future__ import annotations
 
+import fcntl
 import functools
 import hashlib
 import json
@@ -20,20 +21,23 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-SERVICE_RECOVERED = "hermcp.service.recovered"
-GATEWAY_CHANGED = "hermes.gateway.lifecycle_changed"
-HOST_REBOOTED = "hermes.host.rebooted"
-UPDATE_CHANGED = "hermes.update.status_changed"
+AVAILABILITY_CHANGED = "availability.status_changed"
+UPDATE_CHANGED = "update.status_changed"
+TARGET_STATUSES = {
+    "hermcp": frozenset({"recovered"}),
+    "hermes_gateway": frozenset({"restart_requested", "recovered"}),
+}
 STATUSES = {
-    SERVICE_RECOVERED: frozenset({"recovered"}),
-    GATEWAY_CHANGED: frozenset({"restart_requested", "recovered"}),
-    HOST_REBOOTED: frozenset({"boot_changed"}),
+    AVAILABILITY_CHANGED: frozenset().union(*TARGET_STATUSES.values()),
     UPDATE_CHANGED: frozenset({"started", "completed", "partial", "failed", "refused", "interrupted", "unknown"}),
 }
 INSTANCE = "local"
-KIND = "lifecycle_instance"
-STATUS_KIND = "lifecycle_instance:to_status"
-KEYS = frozenset({"instance_id"})
+AVAILABILITY_KIND = "availability_target"
+AVAILABILITY_STATUS_KIND = "availability_target:to_status"
+UPDATE_KIND = "update_instance"
+UPDATE_STATUS_KIND = "update_instance:to_status"
+AVAILABILITY_KEYS = frozenset({"instance_id", "target_kind"})
+UPDATE_KEYS = frozenset({"instance_id"})
 _TOKEN = re.compile(r"[a-f0-9]{64}")
 _VERSION = re.compile(r"[A-Za-z0-9._+-]{1,80}")
 _PROCESS_NONCE = uuid.uuid4().hex
@@ -42,6 +46,8 @@ _UPDATE_ID = re.compile(r"[a-f0-9]{32}")
 _RECEIPT_FILE = re.compile(r"update_[0-9]{8}_[0-9]{6}_[0-9]+_([a-f0-9]{32})\.json")
 _RECEIPT_LIMIT = 512 * 1024
 _GATEWAY_LIMIT = 1024 * 1024
+_GATEWAY_OWNER_LIMIT = 64 * 1024
+_GATEWAY_HEARTBEAT_TTL = 120.0  # native gateway/runtime status: twice its 60-second heartbeat
 
 
 def _shared():
@@ -99,14 +105,29 @@ def _version(value: Any) -> str | None:
     return value if isinstance(value, str) and _VERSION.fullmatch(value) else None
 
 
-def validate_selector(keys: Any) -> bool:
-    return isinstance(keys, dict) and keys == {"instance_id": INSTANCE}
+def _valid_availability(keys: Any, *, filtered: bool = False) -> bool:
+    required = AVAILABILITY_KEYS | ({"to_status"} if filtered else set())
+    if not isinstance(keys, dict) or set(keys) != required or keys["instance_id"] != INSTANCE:
+        return False
+    target = keys["target_kind"]
+    return (isinstance(target, str) and target in TARGET_STATUSES
+            and (not filtered or isinstance(keys["to_status"], str)
+                 and keys["to_status"] in TARGET_STATUSES[target]))
 
 
-def validate_status_selector(keys: Any) -> bool:
-    return (isinstance(keys, dict) and set(keys) == {"instance_id", "to_status"}
-            and keys["instance_id"] == INSTANCE and isinstance(keys["to_status"], str)
-            and any(keys["to_status"] in allowed for allowed in STATUSES.values()))
+def _valid_update(keys: Any, *, filtered: bool = False) -> bool:
+    required = UPDATE_KEYS | ({"to_status"} if filtered else set())
+    if not isinstance(keys, dict) or set(keys) != required or keys["instance_id"] != INSTANCE:
+        return False
+    return not filtered or (isinstance(keys["to_status"], str) and keys["to_status"] in STATUSES[UPDATE_CHANGED])
+
+
+def _selector_event(keys: Any) -> str | None:
+    if _valid_availability(keys) or _valid_availability(keys, filtered=True):
+        return AVAILABILITY_CHANGED
+    if _valid_update(keys) or _valid_update(keys, filtered=True):
+        return UPDATE_CHANGED
+    return None
 
 
 def can_monitor(record) -> bool:
@@ -117,30 +138,25 @@ def can_monitor(record) -> bool:
 
 
 def authorize_subscribe(inbox, record, keys, event_types, now) -> bool:
-    return (can_monitor(record) and (validate_selector(keys) or validate_status_selector(keys))
-            and bool(event_types) and all(t in STATUSES and ("to_status" not in keys or
-                keys["to_status"] in STATUSES[t]) for t in event_types))
+    name = _selector_event(keys)
+    return can_monitor(record) and name is not None and set(event_types) == {name}
 
 
 def authorize_delivery(inbox, record, keys, event_name, payload, now) -> bool:
-    return (can_monitor(record) and (validate_selector(keys) or validate_status_selector(keys))
+    return (can_monitor(record) and _selector_event(keys) == event_name
             and _validate(event_name, payload) and payload["instance_id"] == keys["instance_id"]
+            and (event_name != AVAILABILITY_CHANGED or payload["target_kind"] == keys["target_kind"])
             and ("to_status" not in keys or payload["status"] == keys["to_status"]))
 
 
 def _validate(name: str, payload: Any) -> bool:
     required = {"instance_id", "status"}
-    optional = set()
+    optional = {"version", "previous_version"}
     if name == UPDATE_CHANGED:
         required |= {"update_id", "evidence"}
-        optional |= {"version", "previous_version"}
-    elif name == GATEWAY_CHANGED:
-        required |= {"incarnation"}
-        optional |= {"previous_incarnation", "version", "previous_version"}
-    elif name in (SERVICE_RECOVERED, HOST_REBOOTED):
-        required |= {"incarnation", "previous_incarnation"}
-        if name == SERVICE_RECOVERED:
-            optional |= {"version", "previous_version"}
+    elif name == AVAILABILITY_CHANGED:
+        required |= {"target_kind", "incarnation"}
+        optional |= {"previous_incarnation"}
     else:
         return False
     if not isinstance(payload, dict) or not required <= payload.keys() <= required | optional:
@@ -154,7 +170,9 @@ def _validate(name: str, payload: Any) -> bool:
                 and payload["evidence"] == evidence):
             return False
     else:
-        if not _token(payload["incarnation"]):
+        target = payload["target_kind"]
+        if (not isinstance(target, str) or target not in TARGET_STATUSES
+                or payload["status"] not in TARGET_STATUSES[target] or not _token(payload["incarnation"])):
             return False
         previous = payload.get("previous_incarnation")
         if payload["status"] == "restart_requested":
@@ -165,63 +183,76 @@ def _validate(name: str, payload: Any) -> bool:
     return all(_version(payload[k]) is not None for k in ("version", "previous_version") if k in payload)
 
 
-def validate_payload(payload: Any) -> bool:
-    return _validate(SERVICE_RECOVERED, payload)
-
-
 def _schema(name: str) -> dict:
     token = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
     version = {"type": "string", "pattern": "^[A-Za-z0-9._+-]{1,80}$"}
     props = {"instance_id": {"type": "string", "enum": [INSTANCE]},
-             "status": {"type": "string", "enum": sorted(STATUSES[name])}}
-    required = list(props)
+             "status": {"type": "string", "enum": sorted(STATUSES[name])},
+             "version": version, "previous_version": version}
+    inputs = {"instance_id": {"type": "string", "enum": [INSTANCE]},
+              "to_status": {"type": "string", "enum": sorted(STATUSES[name])}}
+    required = ["instance_id", "status"]
+    required_input = ["instance_id"]
+    conditions = []
     if name == UPDATE_CHANGED:
         props.update(update_id={"type": "string", "pattern": "^[a-f0-9]{32}$"},
-                     evidence={"type": "string", "enum": ["native_receipt", "unverified_receipt"]},
-                     version=version, previous_version=version)
+                     evidence={"type": "string", "enum": ["native_receipt", "unverified_receipt"]})
         required += ["update_id", "evidence"]
+        description = "A native Hermes updater receipt changed outcome; unknown means completion is unproven."
     else:
-        props.update(incarnation=token, previous_incarnation=token)
-        required.append("incarnation")
-        if name != GATEWAY_CHANGED:
-            required.append("previous_incarnation")
-        if name != HOST_REBOOTED:
-            props.update(version=version, previous_version=version)
-    descriptions = {
-        SERVICE_RECOVERED: "The local H.E.R.MCP service became ready in a different process incarnation.",
-        GATEWAY_CHANGED: "A native gateway restart request or a different verified serving gateway process.",
-        HOST_REBOOTED: "The observed local Linux kernel boot identity changed.",
-        UPDATE_CHANGED: "A native Hermes updater receipt changed outcome; unknown means completion is unproven.",
-    }
-    return {
-        "description": descriptions[name] + " A live read-back is still required before proceeding.",
-        "inputSchema": {"type": "object", "properties": {
-            "instance_id": {"type": "string", "enum": [INSTANCE]},
-            "to_status": {"type": "string", "enum": sorted(STATUSES[name])}},
-            "required": ["instance_id"], "additionalProperties": False},
-        "payloadSchema": {"type": "object", "properties": props, "required": required,
-                          "additionalProperties": False},
-    }
-
-
-def _events():
-    shared = _shared()
-    return {name: shared.EventDefinition(_schema(name), lambda payload, n=name: _validate(n, payload))
-            for name in STATUSES}
+        target = {"type": "string", "enum": sorted(TARGET_STATUSES)}
+        props.update(target_kind=target, incarnation=token, previous_incarnation=token)
+        inputs["target_kind"] = target
+        required += ["target_kind", "incarnation"]
+        required_input.append("target_kind")
+        # A recovered event always carries the previous incarnation. Only the
+        # gateway can report restart_requested; that state is not readiness.
+        conditions = [
+            {"if": {"properties": {"status": {"const": "recovered"}}},
+             "then": {"required": ["previous_incarnation"]}},
+            {"if": {"properties": {"status": {"const": "restart_requested"}}},
+             "then": {"properties": {"target_kind": {"const": "hermes_gateway"}},
+                      "not": {"required": ["previous_incarnation"]}}},
+        ]
+        description = ("A local target recovered in a different verified serving process incarnation; "
+                       "a native gateway restart request is only a request, never proof of readiness or network reachability.")
+    payload_schema = {"type": "object", "properties": props, "required": required, "additionalProperties": False}
+    if conditions:
+        payload_schema["allOf"] = conditions
+    input_schema = {"type": "object", "properties": inputs, "required": required_input, "additionalProperties": False}
+    if name == AVAILABILITY_CHANGED:
+        input_schema["allOf"] = [{"if": {"properties": {"target_kind": {"const": "hermcp"}}},
+                                  "then": {"properties": {"to_status": {"enum": ["recovered"]}}}}]
+    return {"description": description + " A live read-back is still required before proceeding.",
+            "inputSchema": input_schema, "payloadSchema": payload_schema}
 
 
 def registrations() -> dict:
     shared = _shared()
-    events = _events()
+    availability = {AVAILABILITY_CHANGED: shared.EventDefinition(
+        _schema(AVAILABILITY_CHANGED), lambda payload: _validate(AVAILABILITY_CHANGED, payload))}
+    update = {UPDATE_CHANGED: shared.EventDefinition(
+        _schema(UPDATE_CHANGED), lambda payload: _validate(UPDATE_CHANGED, payload))}
     return {
-        KIND: shared.SelectorDefinition(KEYS, validate_selector, authorize_subscribe, authorize_delivery, events),
-        STATUS_KIND: shared.SelectorDefinition(KEYS | {"to_status"}, validate_status_selector,
-                                               authorize_subscribe, authorize_delivery, events),
+        AVAILABILITY_KIND: shared.SelectorDefinition(
+            AVAILABILITY_KEYS, _valid_availability, authorize_subscribe, authorize_delivery, availability),
+        AVAILABILITY_STATUS_KIND: shared.SelectorDefinition(
+            AVAILABILITY_KEYS | {"to_status"}, lambda keys: _valid_availability(keys, filtered=True),
+            authorize_subscribe, authorize_delivery, availability),
+        UPDATE_KIND: shared.SelectorDefinition(
+            UPDATE_KEYS, _valid_update, authorize_subscribe, authorize_delivery, update),
+        UPDATE_STATUS_KIND: shared.SelectorDefinition(
+            UPDATE_KEYS | {"to_status"}, lambda keys: _valid_update(keys, filtered=True),
+            authorize_subscribe, authorize_delivery, update),
     }
 
 
-def _selectors(status: str) -> dict:
-    return {KIND: {"instance_id": INSTANCE}, STATUS_KIND: {"instance_id": INSTANCE, "to_status": status}}
+def _selectors(status: str, target: str | None = None) -> dict:
+    if target is None:
+        return {UPDATE_KIND: {"instance_id": INSTANCE},
+                UPDATE_STATUS_KIND: {"instance_id": INSTANCE, "to_status": status}}
+    keys = {"instance_id": INSTANCE, "target_kind": target}
+    return {AVAILABILITY_KIND: keys, AVAILABILITY_STATUS_KIND: {**keys, "to_status": status}}
 
 
 def _baseline_table(db) -> None:
@@ -241,7 +272,7 @@ def _write_baseline(db, source: str, incarnation: str, observed_at: float, versi
                (source, incarnation, observed_at, version))
 
 
-def _reconcile(box, db, source: str, name: str, status: str, *, incarnation: str,
+def _reconcile(box, db, source: str, target: str, *, incarnation: str,
                observed_at: float, version: str | None = None) -> str | None:
     if not _token(incarnation) or not math.isfinite(observed_at) or observed_at <= 0:
         raise ValueError("invalid lifecycle observation")
@@ -252,14 +283,14 @@ def _reconcile(box, db, source: str, name: str, status: str, *, incarnation: str
     _write_baseline(db, source, incarnation, observed_at, version)
     if old is None:
         return None
-    payload = {"instance_id": INSTANCE, "status": status, "incarnation": incarnation,
-               "previous_incarnation": old["incarnation"]}
+    payload = {"instance_id": INSTANCE, "target_kind": target, "status": "recovered",
+               "incarnation": incarnation, "previous_incarnation": old["incarnation"]}
     if version:
         payload["version"] = version
     if _version(old["version"]):
         payload["previous_version"] = old["version"]
-    return box.append_typed_event(name=name, identity=incarnation,
-                                  observed_at=observed_at, selectors=_selectors(status), payload=payload, db=db)
+    return box.append_typed_event(name=AVAILABILITY_CHANGED, identity=target + ":" + incarnation,
+                                  observed_at=observed_at, selectors=_selectors("recovered", target), payload=payload, db=db)
 
 
 def reconcile_service(box, *, incarnation: str, observed_at: float, version: str | None = None) -> str | None:
@@ -267,7 +298,7 @@ def reconcile_service(box, *, incarnation: str, observed_at: float, version: str
     with box._session() as db:
         db.execute("BEGIN IMMEDIATE")
         _baseline_table(db)
-        return _reconcile(box, db, "service", SERVICE_RECOVERED, "recovered",
+        return _reconcile(box, db, "service", "hermcp",
                           incarnation=incarnation, observed_at=observed_at, version=version)
 
 
@@ -321,12 +352,60 @@ def _boot_epoch(proc: Path) -> int | None:
     return None
 
 
-def gateway_observation(home: Path, proc: Path = Path("/proc")) -> dict | None:
-    """Exact gateway PID birth + current kernel boot, not mere PID liveness.
+def _held_gateway_owner(home: Path, boot_epoch: int) -> dict | None:
+    """Read the actual per-home ownership record while its exclusive flock is held.
 
-    A stale pre-boot state file cannot be used even if a PID and birth tick
-    happen to repeat. A non-verifiable or foreign namespace yields no claim.
+    Hermes writes the complete identity to gateway.lock even when its status
+    writer merges an older state file without home/namespace stamps. A shared
+    nonblocking probe never writes, creates or removes the native lock. An
+    unreadable, inactive, replaced, torn or maintenance lock cannot prove
+    gateway ownership.
     """
+    path = home / "gateway.lock"
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_size > _GATEWAY_OWNER_LIMIT
+                    or before.st_mtime < boot_epoch):
+                return None
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass  # the writer holds its exclusive native ownership flock
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                return None
+            raw = stream.read(_GATEWAY_OWNER_LIMIT + 1)
+            after = os.fstat(stream.fileno())
+            current = path.lstat()
+            if (len(raw) > _GATEWAY_OWNER_LIMIT or not stat.S_ISREG(current.st_mode)
+                    or (before.st_dev, before.st_ino, before.st_mtime_ns) !=
+                    (after.st_dev, after.st_ino, after.st_mtime_ns)
+                    or (after.st_dev, after.st_ino) != (current.st_dev, current.st_ino)):
+                return None
+        value = json.loads(raw)
+        return value if isinstance(value, dict) and not value.get("purpose") else None
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def gateway_observation(home: Path, proc: Path = Path("/proc"), *, now: float | None = None) -> dict | None:
+    """Join native runtime readiness to the verified held gateway identity.
+
+    The native status writer refreshes PID/birth and state but may inherit
+    missing home/namespace fields from a pre-upgrade file. Only the matching,
+    current, held native gateway.lock may supply those stamps. A contradictory
+    status stamp, stale heartbeat or unprovable process yields no observation.
+    """
+    import time
+
+    now = time.time() if now is None else now
     path = home / "gateway_state.json"
     record = _read_json(path, _GATEWAY_LIMIT)
     boot, boot_epoch = boot_identity(proc), _boot_epoch(proc)
@@ -335,22 +414,34 @@ def gateway_observation(home: Path, proc: Path = Path("/proc")) -> dict | None:
     if record.get("kind") != "hermes-gateway":
         return None
     pid, recorded_birth = record.get("pid"), record.get("start_time")
-    if type(pid) is not int or type(recorded_birth) is not int or recorded_birth <= 0:
+    if type(pid) is not int or pid <= 0 or type(recorded_birth) is not int or recorded_birth <= 0:
         return None
     stamp = _epoch(record.get("updated_at"))
-    if stamp is None or stamp < boot_epoch:
+    if stamp is None or stamp < boot_epoch or now - stamp > _GATEWAY_HEARTBEAT_TTL or stamp > now + 5.0:
+        return None
+    owner = _held_gateway_owner(home, boot_epoch)
+    if (owner is None or owner.get("kind") != "hermes-gateway"
+            or type(owner.get("pid")) is not int or owner["pid"] != pid
+            or type(owner.get("start_time")) is not int or owner["start_time"] != recorded_birth):
         return None
     try:
         if path.stat().st_mtime < boot_epoch:
             return None
-        recorded_home, namespace = record.get("hermes_home"), record.get("pidns")
-        if not isinstance(recorded_home, str) or not recorded_home or Path(recorded_home).resolve() != home.resolve():
+        canonical_home = home.resolve()
+        recorded_home, namespace = owner.get("hermes_home"), owner.get("pidns")
+        if not isinstance(recorded_home, str) or not recorded_home or Path(recorded_home).resolve() != canonical_home:
             return None
         if not isinstance(namespace, str) or not namespace.isdecimal():
             return None
         if namespace != str((proc / "self/ns/pid").stat().st_ino):
             return None
         if namespace != str((proc / str(pid) / "ns/pid").stat().st_ino):
+            return None
+        status_home, status_ns = record.get("hermes_home"), record.get("pidns")
+        if status_home is not None and (not isinstance(status_home, str) or not status_home
+                                        or Path(status_home).resolve() != canonical_home):
+            return None
+        if status_ns is not None and status_ns != namespace:
             return None
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
@@ -364,14 +455,6 @@ def gateway_observation(home: Path, proc: Path = Path("/proc")) -> dict | None:
             "version": _version(record.get("code_version"))}
 
 
-def reconcile_host(box, *, incarnation: str, observed_at: float) -> str | None:
-    with box._session() as db:
-        db.execute("BEGIN IMMEDIATE")
-        _baseline_table(db)
-        return _reconcile(box, db, "host", HOST_REBOOTED, "boot_changed",
-                          incarnation=incarnation, observed_at=observed_at)
-
-
 def reconcile_gateway(box, observation: dict, *, observed_at: float) -> list[str]:
     incarnation, version = observation["incarnation"], _version(observation.get("version"))
     if not _token(incarnation):
@@ -381,7 +464,7 @@ def reconcile_gateway(box, observation: dict, *, observed_at: float) -> list[str
         db.execute("BEGIN IMMEDIATE")
         _baseline_table(db)
         if observation.get("ready") is True:
-            event = _reconcile(box, db, "gateway", GATEWAY_CHANGED, "recovered",
+            event = _reconcile(box, db, "gateway", "hermes_gateway",
                                incarnation=incarnation, observed_at=observed_at, version=version)
             if event:
                 emitted.append(event)
@@ -393,12 +476,13 @@ def reconcile_gateway(box, observation: dict, *, observed_at: float) -> list[str
             # An explicit native request flag is not completion. It has no
             # request ID, so emit at most once per verified incarnation.
             _write_baseline(db, "gateway_restart_request", incarnation, observed_at, None)
-            payload = {"instance_id": INSTANCE, "status": "restart_requested", "incarnation": incarnation}
+            payload = {"instance_id": INSTANCE, "target_kind": "hermes_gateway",
+                       "status": "restart_requested", "incarnation": incarnation}
             if version:
                 payload["version"] = version
             emitted.append(box.append_typed_event(
-                name=GATEWAY_CHANGED, identity=incarnation + ":restart_requested",
-                observed_at=observed_at, selectors=_selectors("restart_requested"), payload=payload, db=db))
+                name=AVAILABILITY_CHANGED, identity="hermes_gateway:" + incarnation + ":restart_requested",
+                observed_at=observed_at, selectors=_selectors("restart_requested", "hermes_gateway"), payload=payload, db=db))
     return emitted
 
 
@@ -531,10 +615,7 @@ def reconcile_updates(box, observations: list[tuple[str, str, float, dict]], *, 
 
 def ingest_environment(box, *, home: Path, observed_at: float, proc: Path = Path("/proc")) -> None:
     """Read local sources; this runs under the existing watcher, not a new loop."""
-    boot = boot_identity(proc)
-    if boot:
-        reconcile_host(box, incarnation=boot, observed_at=observed_at)
-    observation = gateway_observation(home, proc)
+    observation = gateway_observation(home, proc, now=observed_at)
     if observation is not None:
         reconcile_gateway(box, observation, observed_at=observed_at)
     receipts = update_observations(home, proc, observed_at)
@@ -549,27 +630,25 @@ def status_snapshot(home: Path, *, now: float, proc: Path = Path("/proc")) -> di
     records = update_observations(home, proc, now)
     service = {"incarnation": service_identity(), "version": _version(__version__)}
     return {"instance_id": INSTANCE, "service": service,
-            "host_boot": boot_identity(proc), "gateway": gateway_observation(home, proc),
+            "gateway": gateway_observation(home, proc, now=now),
             "recent_update_receipts": None if records is None else [
                 {**payload, "timestamp": stamp} for _, _, stamp, payload in records[-5:]]}
 
 
-def available_events(box) -> frozenset[str]:
-    """Only advertise sources with a durable baseline for a serving producer.
-
-    A previous service process's baseline is not initialization of the current
-    producer. Once this process is reconciled, each available source has an
-    immutable baseline row before it can admit a subscription. This closes the
-    first-poll/restart gap without emitting a fictitious first observation.
-    """
-    sources = {"service": SERVICE_RECOVERED, "gateway": GATEWAY_CHANGED,
-               "host": HOST_REBOOTED, "updates": UPDATE_CHANGED}
+def available_sources(box) -> dict[str, frozenset[str]]:
+    """Only sources with a durable baseline for a serving producer may admit subscriptions."""
     try:
         with box._session() as db:
             rows = {r["source"]: r["incarnation"] for r in db.execute(
                 "SELECT source,incarnation FROM lifecycle_baseline")}
     except sqlite3.Error:
-        return frozenset()
+        return {}
     if rows.get("service") != service_identity():
-        return frozenset()
-    return frozenset(name for source, name in sources.items() if _token(rows.get(source)))
+        return {}
+    targets = {"hermcp"}
+    if _token(rows.get("gateway")):
+        targets.add("hermes_gateway")
+    available = {AVAILABILITY_CHANGED: frozenset(targets)}
+    if _token(rows.get("updates")):
+        available[UPDATE_CHANGED] = frozenset({INSTANCE})
+    return available
