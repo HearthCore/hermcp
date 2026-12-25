@@ -1,4 +1,5 @@
 """Isolated lifecycle observations and the existing signed delivery path."""
+import fcntl
 import json
 import os
 import socket
@@ -191,7 +192,7 @@ def _events(box):
             "SELECT kind,event_payload FROM events WHERE origin='mcp_event' ORDER BY id")]
 
 
-def test_gateway_and_host_reconcile_exact_birth_not_stale_pid(tmp_path):
+def test_gateway_and_host_reconcile_exact_birth_not_stale_pid(tmp_path, request):
     proc = _proc(tmp_path)
     home = tmp_path / "home"
     home.mkdir()
@@ -202,13 +203,39 @@ def test_gateway_and_host_reconcile_exact_birth_not_stale_pid(tmp_path):
              "pid": 123, "start_time": 100, "gateway_state": "running", "updated_at": _iso(now),
              "code_version": "1.1.1", "argv": ["private", "data"]}
     _birth(proc, 100)
+    owner = (home / "gateway.lock").open("w+")
+    request.addfinalizer(owner.close)
+    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def publish_owner(**override):
+        owner.seek(0)
+        owner.truncate()
+        json.dump({k: state[k] for k in ("kind", "hermes_home", "pidns", "pid", "start_time")} | override, owner)
+        owner.flush()
+
+    publish_owner()
     path.write_text(json.dumps(state))
     for key in ("kind", "hermes_home", "pidns"):
         path.write_text(json.dumps({k: v for k, v in state.items() if k != key}))
-        assert life.gateway_observation(home, proc) is None
+        # Only missing inherited status home/namespace can be supplied by a
+        # matching, current native lock. The refreshed status kind is required.
+        assert bool(life.gateway_observation(home, proc)) == (key != "kind")
     path.write_text(json.dumps({**state, "pidns": "1"}))
     assert life.gateway_observation(home, proc) is None
+    path.write_text(json.dumps({**state, "hermes_home": str(tmp_path / "foreign")}))
+    assert life.gateway_observation(home, proc) is None
+    path.write_text(json.dumps({**state, "updated_at": _iso(now - 121)}))
+    assert life.gateway_observation(home, proc, now=now) is None
     path.write_text(json.dumps(state))
+    # A full status record does not replace the authority of a held lock.
+    fcntl.flock(owner, fcntl.LOCK_UN)
+    assert life.gateway_observation(home, proc) is None
+    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for wrong in ({"pid": 124}, {"start_time": 99}, {"purpose": "maintenance"},
+                  {"kind": "other"}, {"pidns": "1"}, {"hermes_home": str(tmp_path / "foreign")}):
+        publish_owner(**wrong)
+        assert life.gateway_observation(home, proc) is None
+    publish_owner()
     first = life.gateway_observation(home, proc)
     assert first and first["ready"] and set(first) == {"incarnation", "ready", "restart_requested", "version"}
     box = Inbox(tmp_path / "db")
@@ -222,6 +249,7 @@ def test_gateway_and_host_reconcile_exact_birth_not_stale_pid(tmp_path):
     _birth(proc, 200)
     assert life.gateway_observation(home, proc) is None
     state.update(start_time=200, restart_requested=False, gateway_state="starting")
+    publish_owner()
     path.write_text(json.dumps(state))
     assert life.reconcile_gateway(box, life.gateway_observation(home, proc), observed_at=now + 3) == []
     state["gateway_state"] = "running"
@@ -541,3 +569,91 @@ def test_service_identity_survives_transient_unreadable_process_metadata(monkeyp
         assert life.service_identity() == identity
     finally:
         life._service_identity_for_pid.cache_clear()
+
+
+def test_real_native_gateway_writer_legacy_state_and_recovery(tmp_path):
+    """Use actual Hermes status/ownership producers, not a reconstruction.
+
+    Both v1.1.1 and the deployed 110042b2e12d producer refresh kind, PID and
+    birth in a loaded state file but may retain absent home/namespace stamps.
+    A future native writer can add those fields without changing this test.
+    """
+    home = tmp_path / "native-home"
+    home.mkdir()
+    status_file = home / "gateway_state.json"
+    status_file.write_text(json.dumps({"gateway_state": "starting"}))
+    # Child exercises the installed upstream producer and real exclusive lock
+    # on an isolated home. No actual Hermes model/API/gateway turn is started.
+    script = """
+import os, time
+from pathlib import Path
+from gateway import status
+from gateway.runtime_ownership import process_ownership
+home = Path(os.environ["HERMES_HOME"])
+process_ownership.reserve([home])
+assert status.write_runtime_status(gateway_state="running", wait_timeout=5)
+while True:
+    time.sleep(.5)
+"""
+    command = [sys.executable, "-c", script]
+    env = dict(os.environ, HOME=str(home), HERMES_HOME=str(home), PYTHONDONTWRITEBYTECODE="1")
+    cwd = Path(__file__).resolve().parents[2]
+
+    @contextmanager
+    def producer(index):
+        with (tmp_path / f"native-{index}.log").open("wb") as log:
+            child = subprocess.Popen(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
+            try:
+                until = time.monotonic() + 15
+                while time.monotonic() < until:
+                    if child.poll() is not None:
+                        pytest.fail(f"isolated native state producer exited: {child.returncode}")
+                    observation = life.gateway_observation(home)
+                    if observation and observation["ready"]:
+                        yield observation
+                        return
+                    time.sleep(.1)
+                pytest.fail("native gateway observation never became ready")
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=5)
+
+    box = Inbox(tmp_path / "native.db")
+    keys = KeyStore(tmp_path / "native-keys.json")
+    key, _ = keys.create("operator", Scopes(access="admin"))
+    with producer(1) as first:
+        state = json.loads(status_file.read_text())
+        held = json.loads((home / "gateway.lock").read_text())
+        assert state["pid"] == held["pid"] and state["start_time"] == held["start_time"]
+        assert held["hermes_home"] and held["pidns"]
+        assert life.reconcile_gateway(box, first, observed_at=time.time()) == []
+        life.ingest_service(box, observed_at=time.time())
+        assert life.GATEWAY_CHANGED in life.available_events(box)
+        # Exact native RPC admission with a synthetic signed receiver.
+        service = EventsService(box, keys, lifecycle_ready=lambda: True, post=lambda _u, body, _h, **_kw: (
+            200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()))
+        principal = Principal(key.id, key.name, key.scopes)
+        subscription = service.subscribe(principal, {
+            "name": life.GATEWAY_CHANGED, "arguments": {**SELECTOR, "to_status": "recovered"},
+            "delivery": {"mode": "webhook", "url": "https://callback.example/events", "secret": SECRET}})
+        assert subscription["id"]
+
+    assert life.gateway_observation(home) is None
+    with producer(2) as second:
+        assert second["incarnation"] != first["incarnation"] and second["version"] == first["version"]
+        assert len(life.reconcile_gateway(Inbox(box.path), second, observed_at=time.time())) == 1
+        assert life.reconcile_gateway(Inbox(box.path), second, observed_at=time.time()) == []
+        sent = []
+        worker = DeliveryWorker(Inbox(box.path), keys, post=lambda _u, body, _h, **_kw: (
+            sent.append(json.loads(body)) or 200, b""))
+        assert worker.tick()
+        assert not worker.tick()
+        [event] = sent
+        assert event["name"] == life.GATEWAY_CHANGED and event["data"]["status"] == "recovered"
+        assert event["data"]["previous_incarnation"] == first["incarnation"]
+        assert event["data"]["incarnation"] == second["incarnation"]

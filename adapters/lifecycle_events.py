@@ -5,6 +5,7 @@ missing identity is not evidence that a service stopped, restarted or upgraded.
 """
 from __future__ import annotations
 
+import fcntl
 import functools
 import hashlib
 import json
@@ -42,6 +43,8 @@ _UPDATE_ID = re.compile(r"[a-f0-9]{32}")
 _RECEIPT_FILE = re.compile(r"update_[0-9]{8}_[0-9]{6}_[0-9]+_([a-f0-9]{32})\.json")
 _RECEIPT_LIMIT = 512 * 1024
 _GATEWAY_LIMIT = 1024 * 1024
+_GATEWAY_OWNER_LIMIT = 64 * 1024
+_GATEWAY_HEARTBEAT_TTL = 120.0  # native gateway/runtime status: twice its 60-second heartbeat
 
 
 def _shared():
@@ -321,12 +324,60 @@ def _boot_epoch(proc: Path) -> int | None:
     return None
 
 
-def gateway_observation(home: Path, proc: Path = Path("/proc")) -> dict | None:
-    """Exact gateway PID birth + current kernel boot, not mere PID liveness.
+def _held_gateway_owner(home: Path, boot_epoch: int) -> dict | None:
+    """Read the actual per-home ownership record while its exclusive flock is held.
 
-    A stale pre-boot state file cannot be used even if a PID and birth tick
-    happen to repeat. A non-verifiable or foreign namespace yields no claim.
+    Hermes writes the complete identity to gateway.lock even when its status
+    writer merges an older state file without home/namespace stamps. A shared
+    nonblocking probe never writes, creates or removes the native lock. An
+    unreadable, inactive, replaced, torn or maintenance lock cannot prove
+    gateway ownership.
     """
+    path = home / "gateway.lock"
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_size > _GATEWAY_OWNER_LIMIT
+                    or before.st_mtime < boot_epoch):
+                return None
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass  # the writer holds its exclusive native ownership flock
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                return None
+            raw = stream.read(_GATEWAY_OWNER_LIMIT + 1)
+            after = os.fstat(stream.fileno())
+            current = path.lstat()
+            if (len(raw) > _GATEWAY_OWNER_LIMIT or not stat.S_ISREG(current.st_mode)
+                    or (before.st_dev, before.st_ino, before.st_mtime_ns) !=
+                    (after.st_dev, after.st_ino, after.st_mtime_ns)
+                    or (after.st_dev, after.st_ino) != (current.st_dev, current.st_ino)):
+                return None
+        value = json.loads(raw)
+        return value if isinstance(value, dict) and not value.get("purpose") else None
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def gateway_observation(home: Path, proc: Path = Path("/proc"), *, now: float | None = None) -> dict | None:
+    """Join native runtime readiness to the verified held gateway identity.
+
+    The native status writer refreshes PID/birth and state but may inherit
+    missing home/namespace fields from a pre-upgrade file. Only the matching,
+    current, held native gateway.lock may supply those stamps. A contradictory
+    status stamp, stale heartbeat or unprovable process yields no observation.
+    """
+    import time
+
+    now = time.time() if now is None else now
     path = home / "gateway_state.json"
     record = _read_json(path, _GATEWAY_LIMIT)
     boot, boot_epoch = boot_identity(proc), _boot_epoch(proc)
@@ -335,22 +386,34 @@ def gateway_observation(home: Path, proc: Path = Path("/proc")) -> dict | None:
     if record.get("kind") != "hermes-gateway":
         return None
     pid, recorded_birth = record.get("pid"), record.get("start_time")
-    if type(pid) is not int or type(recorded_birth) is not int or recorded_birth <= 0:
+    if type(pid) is not int or pid <= 0 or type(recorded_birth) is not int or recorded_birth <= 0:
         return None
     stamp = _epoch(record.get("updated_at"))
-    if stamp is None or stamp < boot_epoch:
+    if stamp is None or stamp < boot_epoch or now - stamp > _GATEWAY_HEARTBEAT_TTL or stamp > now + 5.0:
+        return None
+    owner = _held_gateway_owner(home, boot_epoch)
+    if (owner is None or owner.get("kind") != "hermes-gateway"
+            or type(owner.get("pid")) is not int or owner["pid"] != pid
+            or type(owner.get("start_time")) is not int or owner["start_time"] != recorded_birth):
         return None
     try:
         if path.stat().st_mtime < boot_epoch:
             return None
-        recorded_home, namespace = record.get("hermes_home"), record.get("pidns")
-        if not isinstance(recorded_home, str) or not recorded_home or Path(recorded_home).resolve() != home.resolve():
+        canonical_home = home.resolve()
+        recorded_home, namespace = owner.get("hermes_home"), owner.get("pidns")
+        if not isinstance(recorded_home, str) or not recorded_home or Path(recorded_home).resolve() != canonical_home:
             return None
         if not isinstance(namespace, str) or not namespace.isdecimal():
             return None
         if namespace != str((proc / "self/ns/pid").stat().st_ino):
             return None
         if namespace != str((proc / str(pid) / "ns/pid").stat().st_ino):
+            return None
+        status_home, status_ns = record.get("hermes_home"), record.get("pidns")
+        if status_home is not None and (not isinstance(status_home, str) or not status_home
+                                        or Path(status_home).resolve() != canonical_home):
+            return None
+        if status_ns is not None and status_ns != namespace:
             return None
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
@@ -534,7 +597,7 @@ def ingest_environment(box, *, home: Path, observed_at: float, proc: Path = Path
     boot = boot_identity(proc)
     if boot:
         reconcile_host(box, incarnation=boot, observed_at=observed_at)
-    observation = gateway_observation(home, proc)
+    observation = gateway_observation(home, proc, now=observed_at)
     if observation is not None:
         reconcile_gateway(box, observation, observed_at=observed_at)
     receipts = update_observations(home, proc, observed_at)
@@ -549,7 +612,7 @@ def status_snapshot(home: Path, *, now: float, proc: Path = Path("/proc")) -> di
     records = update_observations(home, proc, now)
     service = {"incarnation": service_identity(), "version": _version(__version__)}
     return {"instance_id": INSTANCE, "service": service,
-            "host_boot": boot_identity(proc), "gateway": gateway_observation(home, proc),
+            "host_boot": boot_identity(proc), "gateway": gateway_observation(home, proc, now=now),
             "recent_update_receipts": None if records is None else [
                 {**payload, "timestamp": stamp} for _, _, stamp, payload in records[-5:]]}
 
