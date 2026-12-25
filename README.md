@@ -16,6 +16,8 @@
 
 [Get started](#get-started) · [Connect an AI client](#connect-an-ai-client) · [Live collaboration](#live-collaboration) · [Documentation](#documentation) · [Release history](CHANGELOG.md)
 
+For native Marketplace packaging, SDK compatibility, and the independently installable guided setup skill, see [Marketplace and setup skill](docs/marketplace.md). Marketplace availability requires a separate upstream review; this repository is not itself a catalog listing.
+
 ## Why H.E.R.MCP?
 
 **Keep your self-hosted agents. Choose how you work with them.** H.E.R.MCP is the controlled collaboration layer between your existing Hermes installation and the human or AI clients you already use. It connects a personal assistant, coding agent or another Hermes instance to real ongoing work without moving the execution environment or handing the client unrestricted host access.
