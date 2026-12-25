@@ -95,6 +95,10 @@ FLAT_SELECTORS: dict[str, dict[tuple[str, ...], str]] = {
     # Sorted argument names: flat_selector_kind matches tuple(sorted(arguments)).
     "hermes.cron.run.settled": {("job_id", "profile"): "cron_job"},
     "hermes.workstream.updated": {("workstream_id",): "workstream"},
+    **{name: {("instance_id",): "lifecycle_instance",
+              ("instance_id", "to_status"): "lifecycle_instance:to_status"}
+       for name in ("hermcp.service.recovered", "hermes.gateway.lifecycle_changed",
+                    "hermes.host.rebooted", "hermes.update.status_changed")},
 }
 
 
@@ -231,3 +235,8 @@ if f"{__package__}.kanban_events" not in _sys.modules:
     from . import kanban_events as _kanban_events  # noqa: E402
 
     _kanban_events._install_selector_kinds()
+
+# Local lifecycle registrations (#191).
+from . import lifecycle_events  # noqa: E402
+
+SELECTORS.update(lifecycle_events.registrations())

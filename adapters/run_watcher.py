@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from . import hapi
@@ -58,6 +59,10 @@ class RunWatcher:
         self.settings, self.clock = settings, clock
         self.fetch: Fetch = fetch or self._http_fetch
         self._gw_fail, self._gw_next = 0, 0.0
+        # Set by the serving CLI once it owns a real Uvicorn listener. An app
+        # lifespan alone does not establish that the HTTP server is listening.
+        self.lifecycle_ready = None
+        self._lifecycle_next = 0.0
         self._next: dict[str, float] = {}
         self._nf: dict[str, tuple[int, float]] = {}      # run_id -> (consecutive 404s, first at)
         self._act: dict[str, tuple[str, float]] = {}     # run_id -> (activity label, gateway time last written)
@@ -90,6 +95,16 @@ class RunWatcher:
             cron_events.ingest(box)
         except Exception:  # noqa: BLE001 - a cron ledger problem must never stop the watcher
             log.debug("cron run event ingestion failed", exc_info=True)
+        try:
+            if self.lifecycle_ready and self.lifecycle_ready() and self.settings.mcp_events:
+                from . import lifecycle_events
+
+                lifecycle_events.ingest_service(box, observed_at=now)
+                if self.settings.hermes_home and now >= self._lifecycle_next:
+                    lifecycle_events.ingest_environment(box, home=Path(self.settings.hermes_home), observed_at=now)
+                    self._lifecycle_next = now + 5.0
+        except Exception:  # noqa: BLE001 - retry reconciliation without stopping the watcher
+            log.debug("lifecycle event ingestion failed", exc_info=True)
         if now < self._gw_next:
             return 0
         emitted = 0
