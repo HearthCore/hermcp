@@ -69,6 +69,16 @@ class RunWatcher:
     def tick(self) -> int:
         now = self.clock()
         box = get_inbox(self.settings)
+        # Native session provenance (hermcp #177, S6b): a member bound at admission without a recorded native
+        # session (the "new chat" case, or a gateway answer that carried none) gets it once this profile's own
+        # state.db proves the association. Idempotent, restart-safe, and it never invents a session: an
+        # unproven read writes nothing and the next tick asks again.
+        try:
+            from . import run_session
+
+            run_session.reconcile(box, self.settings, self.fetch)
+        except Exception:  # noqa: BLE001 - provenance must never stop the watcher
+            log.debug("session reconciliation failed", exc_info=True)
         # Watch TTL housekeeping before the gateway gate: it is local, idempotent and time-determined, so
         # it never needs the gateway. Behind the backoff gate an overdue watch would keep `done=0` and be
         # listed as an open run for up to MAX_BACKOFF (60 s) instead of one watcher interval.

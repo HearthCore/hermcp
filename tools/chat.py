@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 
-from ..adapters import approval_ledger, hapi, named_chats, session_queue
+from ..adapters import approval_ledger, hapi, named_chats, run_session, session_queue
 from ..adapters.inbox_store import WS_ID_PATTERN, get_inbox
 from ..adapters.run_approval import pending_approval
 from ..adapters.served import annotate, reachable, require_served
@@ -217,16 +217,28 @@ WORKSTREAM = {"type": "string", "pattern": WS_ID_PATTERN,
                              "Not used with mode=steer (it starts no run)."}
 
 
-def _bind_run(box, ws_id, ctx, run_id, session_id, scope) -> dict:
+def _bind_run(box, ws_id, ctx, run_id, session_id, scope, member_session=None) -> dict:
     info = {"id": ws_id, "session_scope": scope}
     try:
         res = box.ws_bind(ws_id, ctx.principal.id, "run", run_id, scope=ctx.profile, profile=ctx.profile,
-                          session_id=session_id, session_scope=scope)
-        return {**info, "bound": True, "run_id": run_id, "new": res["new"]}
+                          session_id=None, session_scope=scope)
+        out = {**info, "bound": True, "run_id": run_id, "new": res["new"]}
     except ToolError as exc:
         return {**info, "bound": False, "run_id": run_id, "reason": exc.code, "note": exc.message}
     except Exception as exc:  # noqa: BLE001 - the run exists; never lose the run_id over a ledger write
         return {**info, "bound": False, "run_id": run_id, "reason": type(exc).__name__}
+    # Provenance (S6b): the member was bound; the native session it provably ran in is recorded separately, and
+    # only when this profile's own store proves the association. `session_id` here is the gateway's answer.
+    native = session_id
+    if isinstance(native, str) and native:
+        try:
+            assoc = run_session.observe(box, ws_id, ctx.principal.id, run_id=run_id, session_id=native,
+                                        profile=ctx.profile, member_scope=scope, member_session=member_session)
+        except Exception:  # noqa: BLE001 - never lose an admission over the provenance record
+            assoc = None
+        if assoc:
+            out["native_session"] = assoc
+    return out
 
 
 @reg.tool("chat_send", toolset="chat", access="write", profile_aware=True, core=True,
@@ -351,11 +363,15 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
     run_id = run["run_id"]
     out = {**base, "run_id": run_id, "status": str(run.get("status") or "queued"),
            **({"replayed": True} if replayed else {})}
+    # The gateway's own answer names the session this run actually converged on. It is the only value the
+    # provenance step may use — never the requested `session_id`, which is None for a new chat.
+    gateway_session = run.get("session_id") if isinstance(run.get("session_id"), str) else None
     if workstream:
         # Only the exact recorded admission of this reservation may bind; a replayed answer is never trusted by itself.
         verdict = box_ws.ws_admit(workstream, ctx.principal.id, idem, ctx.profile, run_id, bool(replayed))
         if verdict in ("proven", "recorded"):
-            out["workstream"] = _bind_run(box_ws, workstream, ctx, run_id, session_id, scope)
+            out["workstream"] = _bind_run(box_ws, workstream, ctx, run_id, gateway_session, scope,
+                                          member_session=session_id)
         else:
             if verdict == "unproven" and reserved_new:
                 box_ws.ws_release(workstream, idem)     # our own empty reservation: nothing was proven, free it

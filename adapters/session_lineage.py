@@ -1,8 +1,16 @@
 """Native session lineage (hermcp #177, S6): read-only, fail-closed provenance from a profile's state.db.
 
-This module only READS. It answers one question for one session id: which delegated child sessions and
-which compression continuations does the native store prove belong to it? It writes no ledger row, emits
-no event and registers no hook; membership and delivery are later slices (see docs/session-lineage-s6.md).
+This module only READS. It answers two questions about one native session id, both read-only and both
+fail-closed:
+
+* :func:`resolve` -- which delegated child sessions and which compression continuations does the native
+  store prove belong to a member session?
+* :func:`resolve_association` -- given the session a *run* was started for (a gateway-authoritative run
+  binding, S6b) and the session a *member* is bound by, is the run's session provably the SAME native
+  conversation, a provable continuation of it, or does it provably belong to someone else?
+
+It writes no ledger row, emits no event and registers no hook; membership and delivery are later slices
+(see docs/session-lineage-s6.md).
 
 Source contract, proven against the installed Hermes tree (read 2026-12-23, no Core change):
 
@@ -40,6 +48,10 @@ UNREADABLE = "unreadable"
 MISSING = "missing"
 AMBIGUOUS = "ambiguous"
 TRUNCATED = "truncated"
+
+# Association verdicts (S6b): is a run's gateway session provably the member's conversation?
+ASSOC_OK = "ok"  # the run's session is the member session (or its proven compression continuation)
+FOREIGN = "foreign"  # the more specific side provably continues a different native session
 
 
 @dataclass(frozen=True)
@@ -211,3 +223,88 @@ def _resolve(con: sqlite3.Connection, member: str) -> Lineage:
             return Lineage(UNREADABLE, member, detail="child model_config unreadable")
         delegates.extend(k.session_id for k in kids if is_delegate_child(k, segment))
     return Lineage(OK, member, tuple(segments), tuple(delegates))
+
+
+# -- run-to-member association (S6b) ---------------------------------------------------------------------------
+#
+# Two session ids meet here. One is the gateway's own answer for a run (the native id the agent actually wrote
+# to, bound under the run in the ledger), the other is the session a workstream member was bound by at admission
+# time. Neither is trusted as text: the store decides. The two ids may be the same string, or one may be the
+# proven compression continuation of the other (a turn rotated the conversation, or a run was resumed from a
+# pre-rotation id and adopted the tip). Everything else is unproven, and only a positive native contradiction
+# (a marker that names a DIFFERENT parent) is `foreign`.
+
+
+def _association(con: sqlite3.Connection, a: str, b: str) -> Lineage:
+    """Classify two session ids of ONE profile against each other. Raises sqlite3.Error on a read failure."""
+    if a == b:
+        return Lineage(ASSOC_OK, a, (a,), (), detail="same native session id")
+    ra, rb = read_row(con, a), read_row(con, b)
+    if ra is None or rb is None:
+        missing = a if ra is None else b
+        return Lineage(MISSING, missing, (), (), detail="session not in this profile's store")
+    if not ra.config_ok or not rb.config_ok:
+        return Lineage(UNREADABLE, a if not ra.config_ok else b, (), (), detail="model_config unreadable")
+
+    def _parent_named(row: SessionRow) -> str:
+        for key in MARKERS:
+            value = row.markers.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return row.parent_session_id or ""
+
+    # The more specific side is the one that names a parent. Its claim is checked, never assumed.
+    for child, parent, parent_row in ((ra, b, rb), (rb, a, ra)):
+        if child.parent_session_id is None and not any(child.markers.get(k) for k in MARKERS):
+            continue
+        named = _parent_named(child)
+        if named != parent:
+            return Lineage(FOREIGN, child.session_id, (), (),
+                           detail="continues a different native session")
+        if any(child.markers.get(key) == parent for key in MARKERS):
+            # a branch, a delegate child or a reset is a DISTINCT native session, not this conversation
+            return Lineage(FOREIGN, child.session_id, (), (), detail="branched or delegated sibling")
+        if not is_compression_child(child, parent_row):
+            return Lineage(UNREADABLE, child.session_id, (), (),
+                           detail=f"parented row without a native continuation (end_reason={parent_row.end_reason!r})")
+        # A parent with two compression children cannot say which one this run wrote: the store has no answer.
+        kids, truncated = _children(con, parent)
+        if truncated:
+            return Lineage(TRUNCATED, child.session_id, (), (), detail="too many children to walk")
+        if any(not k.config_ok for k in kids):
+            return Lineage(UNREADABLE, child.session_id, (), (), detail="child model_config unreadable")
+        tips = [k for k in kids if is_compression_child(k, parent_row)]
+        if len(tips) != 1:
+            return Lineage(AMBIGUOUS, child.session_id, (), (), detail="two compression continuations")
+        return Lineage(ASSOC_OK, child.session_id, (parent, child.session_id), (),
+                       detail="native compression continuation")
+
+    # Two roots with different ids: this store offers no edge between them.
+    return Lineage(UNREADABLE, a, (), (), detail="no native edge between the two sessions")
+
+
+def _association_snapshot(con: sqlite3.Connection, a: str, b: str) -> Lineage:
+    con.execute("BEGIN")  # one consistent, read-only snapshot for both rows
+    return _association(con, a, b)
+
+
+def resolve_association(db_path: "str | Path", run_session_id: str, member_session_id: str) -> Lineage:
+    """Proven relation between a run's session and a member's session, read-only and deterministic.
+
+    ``status`` is ``ok`` only when the store proves they are the same native conversation (equal id, or one a
+    proven compression continuation of the other); ``foreign`` when one names a different parent or is a
+    branch/delegate sibling; otherwise the non-ok read status above. Ids are only carried on ``ok``.
+    """
+    for value in (run_session_id, member_session_id):
+        if not isinstance(value, str) or not value.strip():
+            return Lineage(MISSING, str(value), detail="no session id")
+    a, b = run_session_id.strip(), member_session_id.strip()
+    con = open_readonly(db_path)
+    if con is None:
+        return Lineage(UNREADABLE, a, detail="state.db not readable")
+    try:
+        return _association_snapshot(con, a, b)
+    except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
+        return Lineage(UNREADABLE, a, detail=f"read failed: {type(exc).__name__}")
+    finally:
+        con.close()
