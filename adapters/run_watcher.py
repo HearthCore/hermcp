@@ -58,6 +58,9 @@ class RunWatcher:
         self.settings, self.clock = settings, clock
         self.fetch: Fetch = fetch or self._http_fetch
         self._gw_fail, self._gw_next = 0, 0.0
+        # Set by the serving CLI once it owns a real Uvicorn listener. An app
+        # lifespan alone does not establish that the HTTP server is listening.
+        self.lifecycle_ready = None
         self._next: dict[str, float] = {}
         self._nf: dict[str, tuple[int, float]] = {}      # run_id -> (consecutive 404s, first at)
         self._act: dict[str, tuple[str, float]] = {}     # run_id -> (activity label, gateway time last written)
@@ -90,6 +93,13 @@ class RunWatcher:
             cron_events.ingest(box)
         except Exception:  # noqa: BLE001 - a cron ledger problem must never stop the watcher
             log.debug("cron run event ingestion failed", exc_info=True)
+        try:
+            if self.lifecycle_ready and self.lifecycle_ready() and self.settings.mcp_events:
+                from . import lifecycle_events
+
+                lifecycle_events.ingest_service(box, observed_at=now)
+        except Exception:  # noqa: BLE001 - retry reconciliation without stopping the watcher
+            log.debug("lifecycle event ingestion failed", exc_info=True)
         if now < self._gw_next:
             return 0
         emitted = 0

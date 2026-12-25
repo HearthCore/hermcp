@@ -6,6 +6,8 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+- Native, durable H.E.R.MCP service-recovery event subscriptions for authorized operators ([#191](https://github.com/HearthCore/hermcp/issues/191)).
+
 ## [0.2.0]
 
 ### Release highlights

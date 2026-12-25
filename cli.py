@@ -319,12 +319,19 @@ def _serve(args) -> int:
     log_config.setdefault("filters", {})["oidc_callback"] = {"()": RedactOIDCCallback}
     log_config["handlers"]["access"]["filters"] = ["oidc_callback"]
     try:
-        uvicorn.run(create_app(s).app, log_config=log_config, host=s.host, port=s.port, log_level=args.log_level,
+        app = create_app(s)
+        config = uvicorn.Config(app.app, log_config=log_config, host=s.host, port=s.port, log_level=args.log_level,
                     # uvicorn's own XFF rewriting is off by default and only ever
                     # allowed for the configured trusted proxies: the authoritative
                     # resolution is hermcp.client_ip, not uvicorn's scope rewrite.
                     proxy_headers=bool(s.trusted_proxies),
                     forwarded_allow_ips=",".join(s.trusted_proxies) if s.trusted_proxies else None)
+        server = uvicorn.Server(config)
+        if app.watcher is not None:
+            app.watcher.lifecycle_ready = lambda: server.started
+        server.run()
+        if not server.started:
+            return 1
     finally:
         lock.release()
     return 0
