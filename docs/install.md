@@ -6,6 +6,8 @@ Everything the five-step install holds: the runtime `.env`, the systemd managers
 
 ---
 
+The native SDK entrypoint requires Hermes Agent v1.1.1 or later. Confirm compatibility before installing or upgrading; use an older compatible H.E.R.MCP release if Hermes cannot be updated. An independent setup skill can be installed before the plugin, see [Marketplace and setup skill](marketplace.md).
+
 Four steps: clone it, enable the plugin, configure `.env`, run it as a service. Then create one key
 and verify the install.
 

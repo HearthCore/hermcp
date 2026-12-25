@@ -22,18 +22,21 @@ assert importlib.util.find_spec("hermcp") is None
 from hermes_cli.plugins import PluginManager
 from hermes_cli.plugins_context import PluginContext
 from hermes_cli.plugins_manifest import PluginManifest
+from hermes_cli.plugin_sdk import registration
 
 manifest = PluginManifest(name="hermcp", key="hermcp", source="user", path=plugin_dir)
 manager = PluginManager()
 module = manager._load_directory_module(manifest, module_name=module_name or None)
-module.register(PluginContext(manifest, manager))
+native = registration(module)
+assert native is not None and not hasattr(module, 'register')
+native(PluginContext(manifest, manager))
 
 # Verify the installed plugin makes the same bundled guide discoverable through
 # Hermes' real skill registry, even under the namespaced loader.
 skill = manager.find_plugin_skill("hermcp:setup")
 assert skill is not None, "setup skill was not registered"
 assert skill.resolve() == Path(plugin_dir).resolve() / "skills" / "setup" / "SKILL.md"
-assert "name: setup" in skill.read_text(encoding="utf-8")
+assert "name: hermcp-setup" in skill.read_text(encoding="utf-8")
 assert "setup" in manager.list_plugin_skills("hermcp")
 assert any(entry["name"] == "hermcp:setup" and entry["description"]
            for entry in manager.list_plugin_skill_metadata())

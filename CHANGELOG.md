@@ -6,6 +6,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+### Added
+
+- Native Marketplace catalog-entry preparation, a standalone `hermcp-setup` skill, SDK entrypoint and strict upstream admission checks for pull requests and release candidates. [#187](https://github.com/HearthCore/hermcp/issues/187), [#186](https://github.com/HearthCore/hermcp/issues/186), [#190](https://github.com/HearthCore/hermcp/issues/190), [#188](https://github.com/HearthCore/hermcp/issues/188).
+
 ## [0.2.0]
 
 ### Release highlights

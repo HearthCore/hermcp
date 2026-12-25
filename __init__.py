@@ -1,11 +1,17 @@
 """hermcp — H.E.R.MCP: remote MCP server for the Hermes control surface.
 
-Hermes loads this package as a plugin (``register``) that registers the ``hermes hermcp`` CLI,
+Hermes loads this package's public SDK declaration (``plugin``), which registers the ``hermes hermcp`` CLI,
 a setup skill and gateway observers. The server runs separately: ``python -m hermcp serve``.
 """
 __version__ = "0.2.0"
 
 from pathlib import Path
+
+from hermes_sdk import Plugin, approval, gateway, turn
+
+from .native_cli import declare_cli
+
+plugin = Plugin()
 
 
 def _start_bridge(**_kw) -> None:
@@ -77,55 +83,59 @@ def _ensure_gateway_watcher() -> None:
         _watcher.start()
 
 
-def register(ctx) -> None:
-    # Native plugin skills are available to active Hermes profiles without copying files
-    # into the user's skills directory. Older hosts retain the direct-file setup route.
-    register_skill = getattr(ctx, "register_skill", None)
-    if callable(register_skill):
-        try:
-            register_skill("setup", Path(__file__).resolve().parent / "skills" / "setup" / "SKILL.md")
-        except Exception:  # noqa: BLE001 - a skill must never break the gateway
-            import logging
-            logging.getLogger("hermcp").exception("setup skill not registered")
-    # Approval hooks: observers only (Hermes ignores their return values), they mirror pending/resolved
-    # approvals into the inbox so an agent notices from any session. Answering stays with approvals_pending.
-    try:
-        from . import approvals_hook
-        approvals_hook.register_hooks(ctx)
-    except Exception:  # noqa: BLE001 - a plugin must never break the agent
-        import logging
-        logging.getLogger("hermcp").exception("approval inbox hooks not registered")
-    # Session-turn events (#130, #149): one observer on the turn-end path. `on_session_end` fires once per
-    # turn (completed / failed / interrupted) for typed, API and native Kanban-return turns alike.
-    try:
-        from .adapters import session_events
-        session_events.register_hooks(ctx)
-    except Exception:  # noqa: BLE001
-        import logging
-        logging.getLogger("hermcp").exception("session turn events not registered")
-    # Kanban events: the bounded task_events ingestion adapter is driven by the Run Watcher tick, so
-    # there is nothing to register here; the import only proves the module loads in this process.
-    try:
-        from . import kanban_events_hook  # noqa: F401
-    except Exception:  # noqa: BLE001 - a plugin must never break the agent
-        import logging
-        logging.getLogger("hermcp").exception("kanban event adapter not importable")
-    # `pre_gateway_dispatch` fires only inside a gateway process, so the CLI never opens the socket.
-    # The first inbound message starts the bridge (idempotent, fail-open: returns None = "allow").
-    try:
-        ctx.register_hook("pre_gateway_dispatch", lambda **kw: _start_bridge() or None)
-    except Exception:  # noqa: BLE001
-        pass
-    import sys
-    if "gateway.run" in sys.modules:   # gateway already up when plugins load: start right away
-        _start_bridge()
-    else:                              # still booting (or a CLI process): the watcher decides by gateway_state.json
-        _ensure_gateway_watcher()
-    from .cli import dispatch, setup_parser
-    ctx.register_cli_command(
-        name="hermcp",
-        help="H.E.R.MCP remote MCP server: keys, serve, doctor",
-        setup_fn=setup_parser,
-        handler_fn=dispatch,
-        description="Manage and run the hermcp remote MCP server.",
-    )
+
+# The SDK is the sole native entrypoint. Keep the existing observers' logic and
+# redaction; translate only the typed payload fields they actually consume.
+plugin.skill("setup", "skills/setup/SKILL.md",
+             description="Guide a human through secure H.E.R.MCP installation and setup.")
+
+
+def _approval_payload(event) -> dict:
+    fields = ("session_key", "surface", "command", "description", "pattern_key",
+              "pattern_keys", "session_id", "turn_id", "tool_call_id", "tool_name",
+              "coalesced", "request_id")
+    return {key: getattr(event, key) for key in fields}
+
+
+@plugin.on(approval.requested)
+def _approval_requested(_ctx, event) -> None:
+    from .approvals_hook import handle_pre_approval_request
+
+    handle_pre_approval_request(**_approval_payload(event))
+
+
+@plugin.on(approval.resolved)
+def _approval_resolved(_ctx, event) -> None:
+    from .approvals_hook import handle_post_approval_response
+
+    # The public ApprovalReported snapshot does not provide user/chat IDs.
+    # Never infer them from the session key or a free-text source.
+    handle_post_approval_response(**_approval_payload(event), choice=event.choice)
+
+
+@plugin.on(turn.end)
+def _turn_ended(_ctx, event) -> None:
+    from .adapters.session_events import handle_turn_end
+
+    handle_turn_end(session_id=event.session_id, task_id=event.task_id,
+                    turn_id=event.turn_id, platform=event.platform,
+                    completed=event.completed, failed=event.failed,
+                    interrupted=event.interrupted)
+
+
+@plugin.on(gateway.before_dispatch)
+def _gateway_dispatch(_ctx, _event) -> None:
+    # Only the actual gateway process can host its approvals bridge.
+    # The watcher checks the process PID against gateway_state.json before
+    # binding, including when a plugin is delivered events out of process.
+    _ensure_gateway_watcher()
+
+
+@plugin.setup
+def _activate(_ctx) -> None:
+    # Do not open the bridge just because plugin code was imported or probed.
+    # The bounded watcher starts it only once this PID is the running gateway.
+    _ensure_gateway_watcher()
+
+
+declare_cli(plugin)
