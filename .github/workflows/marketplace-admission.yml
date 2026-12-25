@@ -24,8 +24,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      HERMES_HOME: ${{ runner.temp }}/hermcp-admission-home
-      HERMCP_ENV_FILE: ${{ runner.temp }}/no-hermcp-config/.env
       HERMES_API_URL: http://127.0.0.1:1
       HERMCP_PORT: "1"
       GIT_TERMINAL_PROMPT: "0"
@@ -50,6 +48,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export HERMES_HOME="$RUNNER_TEMP/hermcp-admission-home"
+          export HERMCP_ENV_FILE="$RUNNER_TEMP/no-hermcp-config/.env"
+          printf 'HERMES_HOME=%s\nHERMCP_ENV_FILE=%s\n' "$HERMES_HOME" "$HERMCP_ENV_FILE" >> "$GITHUB_ENV"
           mkdir -p "$HERMES_HOME" "$RUNNER_TEMP/admission-results"
           printf '{}\n' > "$HERMES_HOME/config.yaml"
           test -z "$(git -C hermcp status --porcelain)"
