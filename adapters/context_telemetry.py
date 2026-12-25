@@ -56,11 +56,14 @@ def _label(value: Any) -> str | None:
 
 def session_read_allowed(registry, scopes, profile: str) -> bool:
     """Extra telemetry is equivalent to sessions_get: scope/deny filtering BEFORE reads."""
-    tool = registry.tools.get("sessions_get")
-    return bool(tool and scopes.profile_allowed(profile) and scopes.tool_allowed(tool)[0])
+    try:
+        tool = registry.tools.get("sessions_get")
+        return bool(tool and scopes.profile_allowed(profile) and scopes.tool_allowed(tool)[0])
+    except Exception:  # noqa: BLE001
+        return False
 
 
-def _db_path(settings, profile: str) -> Path | None:
+def session_db_path(settings, profile: str) -> Path | None:
     if (not settings.hermes_home or not isinstance(profile, str) or not PROFILE_RE.fullmatch(profile)
             or profile in settings.profiles_ignore):
         return None
@@ -264,7 +267,7 @@ class Reader:
 
     def read_many(self, profile: str, session_ids: Iterable[Any]) -> dict[str, dict[str, Any] | None]:
         ids = list(dict.fromkeys(s for s in session_ids if isinstance(s, str) and 0 < len(s) <= 256))
-        path = _db_path(self.settings, profile)
+        path = session_db_path(self.settings, profile)
         if path is None or not path.is_file():
             return {}
         pending = [sid for sid in ids if (profile, sid) not in self._seen][:self.budget.sessions]
@@ -297,3 +300,70 @@ def compact(view: dict[str, Any], *, phase: str | None = None, route_override: b
     if phase:
         data["phase"] = phase
     return data
+
+
+def native_run_targets(settings, profile: str, run_ids: Iterable[str]) -> dict[str, str]:
+    """Native authority exact API admission targets, no watch-requested-session fallback."""
+    ids = list(dict.fromkeys(r for r in run_ids if isinstance(r, str) and 0 < len(r) <= 120))[:MAX_SESSIONS]
+    path = session_db_path(settings, profile)
+    if not ids or path is None or not path.is_file():
+        return {}
+    try:
+        ensure_hermes_importable()
+        from persistence_assembly import open_persistence_reader
+
+        result: dict[str, str] = {}
+        with open_persistence_reader(path, patience_s=0.15, record_init_error=False) as store:
+            for rid in ids:
+                rows = store.admissions.match(principal_id="api", request_id=rid)
+                if len(rows) == 1 and isinstance(rows[0].target_session_id, str) and rows[0].target_session_id:
+                    result[rid] = rows[0].target_session_id
+        return result
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def run_session_id(box, profile: str, run_id: str, owner_key_id: str, *, observed: str | None) -> str | None:
+    """The established run member may never be widened by a conflicting native target.
+
+    For ordinary (not workstream) runs, the caller provides exact authenticated GET or native
+    admission-table evidence. The caller must previously authorize profile and owner/admin.
+    """
+    if not observed:
+        return None
+    try:
+        node = box.ws_node_session(profile, run_id)
+        if node is None:
+            return observed
+        proof = box.ws_session_admission(profile, run_id)
+        return observed if (proof and proof.get("session_proof") and proof.get("owner_key_id") == owner_key_id
+                            and proof.get("session_id") == observed and node.get("session_id") == observed) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def status_usage(status: dict[str, Any]) -> dict[str, Any] | None:
+    """Native authority receipts contain per-turn prompt/completion deltas; legacy agent counters do not."""
+    raw = status.get("usage")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    counts = {k: _integer(raw.get(k)) for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")}
+    if counts["input_tokens"] is None or counts["output_tokens"] is None:
+        return None
+    authority = isinstance(status.get("admission_id"), str) and type(status.get("execution_generation")) is int
+    if authority:
+        counts["cache_read_tokens"] = counts["cache_write_tokens"] = None
+    # Authority's captured usage is prompt delta; legacy _run_usage is agent-instance prompt total.
+    # Both input fields include cache. Only known legacy read count admits a ratio, never inferred writes.
+    hit = None
+    if not authority and counts["cache_read_tokens"] is not None and counts["input_tokens"] > 0:
+        if counts["cache_read_tokens"] <= counts["input_tokens"]:
+            hit = round(counts["cache_read_tokens"] / counts["input_tokens"] * 100, 1)
+    return {**counts, "scope": "run" if authority else "agent_instance_cumulative",
+            "source": "native_authority_receipt" if authority else "native_run_status",
+            "input_excludes_cache": False, "cache_hit_pct": hit}
+
+
+def pre_admission(reader: Reader, profile: str, sid: str | None, *, route_override: bool) -> dict[str, Any]:
+    view = reader.read(profile, sid) if sid else None
+    return compact(view or _unknown(reader.now), phase="pre_admission", route_override=route_override)

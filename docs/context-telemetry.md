@@ -30,3 +30,34 @@ rows). The full priced prefix must match. A request-local budget limits observat
 sessions, 1,000 active rows and 2 MB per session, at most 4,000 rows/4 MB total; beyond the
 budget occupancy/cache stay unknown. Two revision/row checks reject concurrent mutations.
 No read output contains raw prompts, cache-route endpoint URLs, credentials or anchor hashes.
+
+
+## Existing tools (additive opt-in)
+
+Pass `include_context: true` to an existing tool. Defaults preserve the legacy responses.
+The key must also be authorized for `sessions_get` (profile, toolset and explicit deny rules).
+No hidden fields or joins are read for a key without this permission.
+
+- `sessions_get`: full `context` for the exact resolved session id.
+- `sessions_list`: compact `context` on at most the bounded request budget's sessions.
+- `runs_active`: compact current-session observations, only for the run owner or an authorized
+  admin, using exact native API admission targets or proven workstream run/session association.
+  Requested-only watch/session names never establish provenance; unknown targets are omitted.
+- `chat_run_status`: full `context` for an exact, authorized GET run response and matching
+  member proof when applicable. It describes the session at read time, not historical
+  execution state. Existing `usage` remains unchanged; optional `context.run_status_usage` labels
+  the native authority's per-run deltas (prompt total includes cache, cache split unreported)
+  or legacy agent-instance cumulative counters. Neither is used as context occupancy.
+- `chat_send`: compact `context_snapshot`, phase `pre_admission`, sampled before POST for an
+  exact existing session or unknown for a new session. Queued and resumed turns do not promise
+  next-execution state. Requested route/options suppress the cache hint; replayed or unconfirmed
+  admissions, dry-run and steer do not return a newly sampled snapshot as original evidence.
+
+For example, after a native persisted reading with a confirmed window:
+
+```json
+{"session_id":"example","context":{"used_tokens":25500,"window_tokens":100000,"utilization_pct":25.5,"source":"provider_usage","cache_state":"warm","cache_remaining_seconds":1700,"cache_confidence":"declared","compaction_remaining_tokens":null}}
+```
+
+A missing/invalid observation is omitted or has explicit unknown values; it never becomes a
+zero-token or zero-TTL claim. This does not change run admission, execution or event identities.

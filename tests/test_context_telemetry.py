@@ -1,12 +1,19 @@
 """Native store, usage-anchor and prompt-cache producer fixtures; no model calls."""
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from hermcp.adapters import context_telemetry as CT
 from hermcp.adapters.common import ensure_hermes_importable
+from hermcp.adapters.inbox_store import get_inbox
+from hermcp.app import create_app
+from hermcp.scopes import Scopes
+from hermcp.tools import chat, inbox
+from starlette.testclient import TestClient
 from hermcp.settings import load_settings
 
 SID = "session-context"
@@ -148,3 +155,111 @@ def test_explicit_instance_profile_scope_and_budget(home, tmp_path, monkeypatch)
     reader.budget.rows = 0
     assert reader.read("worker", SID)["used_tokens"] is None
     assert not Path(home / "state.db").exists()
+
+
+@pytest.fixture()
+def tool_rig(home, monkeypatch):
+    _seed(home)
+    (home / "gateway_state.json").write_text(json.dumps({"pid": os.getpid(), "served_profiles": ["default"]}))
+    app = create_app(load_settings({"HERMES_HOME": str(home), "HERMCP_ALLOWED_HOSTS": "testserver,127.0.0.1"}))
+    client = TestClient(app.app)
+    key, token = app.keystore.create("alpha", Scopes(access="write", toolsets=["chat", "sessions", "inbox"]))
+    foreign, foreign_token = app.keystore.create("beta", Scopes(access="write", toolsets=["chat", "sessions", "inbox"]))
+    _, limited_token = app.keystore.create("limited", Scopes(access="write", toolsets=["chat", "inbox"]))
+    _, denied_token = app.keystore.create("denied", Scopes(access="write", toolsets=["chat", "sessions", "inbox"],
+                                                          deny_tools=["sessions_get"]))
+    monkeypatch.setattr(CT, "time", SimpleNamespace(time=lambda: NOW))
+    def call(tool, args=None, *, auth=token):
+        res = client.post("/mcp", headers={"Authorization": f"Bearer {auth}"},
+                          json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": tool, "arguments": args or {}}}).json()["result"]
+        data = json.loads(res["content"][0]["text"])
+        assert not res["isError"], data
+        return data["result"]
+    return app, key, foreign, limited_token, foreign_token, denied_token, call
+
+
+def test_existing_session_tools_opt_in_and_explicit_scope(tool_rig, monkeypatch, tmp_path):
+    app, _, _, _, _, denied, call = tool_rig
+    legacy = call("sessions_get", {"session_id": SID})
+    assert "context" not in legacy
+    got = call("sessions_get", {"session_id": SID, "include_context": True})
+    assert got["context"]["used_tokens"] == 25500
+    assert set(got) == set(legacy) | {"context"}
+    assert {k: v for k, v in got.items() if k not in ("context", "_meta")} == {
+        k: v for k, v in legacy.items() if k != "_meta"}
+    rows = call("sessions_list", {"include_context": True})["sessions"]
+    assert rows[0]["context"]["cache_state"] == "warm"
+    assert "context" not in call("sessions_list")["sessions"][0]
+    assert "context" not in call("sessions_list", {"include_context": True}, auth=denied)["sessions"][0]
+    wrong = tmp_path / "process-other"
+    _seed(wrong, provider_tokens=42)
+    monkeypatch.setenv("HERMES_HOME", str(wrong))
+    assert call("sessions_get", {"session_id": SID, "include_context": True})["context"]["used_tokens"] == 25500
+    assert app.settings.hermes_home != str(wrong)
+
+
+def test_chat_send_pre_admission_only_new_not_replayed_or_denied(tool_rig, monkeypatch):
+    _, _, _, limited, _, denied, call = tool_rig
+    order = []
+    real = CT.Reader.read
+    def read(self, profile, sid):
+        order.append("read")
+        return real(self, profile, sid)
+    def start(ctx, body, idem):
+        order.append("post")
+        return {"run_id": "run_ctx", "status": "queued"}, len([x for x in order if x == "post"]) > 1
+    monkeypatch.setattr(CT.Reader, "read", read)
+    monkeypatch.setattr(chat, "_start_run", start)
+    monkeypatch.setattr(chat, "_observe", lambda *a, **k: None)
+    monkeypatch.setattr(chat, "_queued_ahead", lambda *a, **k: {})
+    args = {"message": "synthetic", "session_id": SID, "request_key": "req-ctx-123", "include_context": True}
+    got = call("chat_send", args)
+    assert got["context_snapshot"]["phase"] == "pre_admission"
+    assert got["context_snapshot"]["used_tokens"] == 25500 and order == ["read", "post"]
+    assert "context_snapshot" not in call("chat_send", args)
+    before = order.count("read")
+    assert "context_snapshot" not in call("chat_send", args, auth=limited)
+    assert "context_snapshot" not in call("chat_send", args, auth=denied)
+    assert order.count("read") == before
+    assert "context_snapshot" not in call("chat_send", {**args, "dry_run": True})
+    assert order.count("read") == before
+
+
+def test_run_status_exact_owner_and_observed_id(tool_rig, monkeypatch):
+    app, key, foreign, limited, foreign_token, denied, call = tool_rig
+    box = get_inbox(app.settings)
+    box.add_watch(run_id="r1", profile="default", session_id="unproven-request", key_id=key.id, key_name="alpha")
+    native = {"run_id": "r1", "session_id": SID, "status": "completed", "admission_id": "a1",
+              "execution_generation": 1, "usage": {"input_tokens": 123, "output_tokens": 10}}
+    monkeypatch.setattr(chat.hapi, "request", lambda *a, **k: native.copy())
+    got = call("chat_run_status", {"run_id": "r1", "include_context": True})
+    assert got["context"]["used_tokens"] == 25500
+    assert got["context"]["run_status_usage"]["scope"] == "run"
+    assert got["context"]["run_status_usage"]["cache_read_tokens"] is None
+    assert got["usage"] == native["usage"]
+    assert "context" not in call("chat_run_status", {"run_id": "r1"})
+    for token in (foreign_token, limited, denied):
+        assert "context" not in call("chat_run_status", {"run_id": "r1", "include_context": True}, auth=token)
+    native["run_id"] = "wrong-run"
+    assert "context" not in call("chat_run_status", {"run_id": "r1", "include_context": True})
+
+
+def test_runs_active_uses_exact_native_admission_not_requested_watch_sid(tool_rig, monkeypatch):
+    app, key, foreign, _, foreign_token, _, call = tool_rig
+    box = get_inbox(app.settings)
+    with _store(Path(app.settings.hermes_home)) as store:
+        epoch = store.runtime.begin_epoch(instance_id="synthetic-gateway")
+        store.admissions.admit(epoch=epoch, principal_id="api", session_id=SID, request_id="r1", payload={"text": "test"})
+        store.admissions.admit(epoch=epoch, principal_id="other", session_id=SID, request_id="r2", payload={"text": "test"})
+    box.add_watch(run_id="r1", profile="default", session_id="wrong-request", key_id=key.id, key_name="alpha")
+    box.add_watch(run_id="r2", profile="default", session_id=SID, key_id=key.id, key_name="alpha")
+    box.add_watch(run_id="r3", profile="default", session_id=SID, key_id=foreign.id, key_name="beta")
+    monkeypatch.setattr(inbox, "_gateway_progress", lambda *a: None)
+    monkeypatch.setattr(inbox, "_queue_positions", lambda *a: None)
+    rows = {r["run_id"]: r for r in call("runs_active", {"include_context": True})["runs"]}
+    assert rows["r1"]["context"]["used_tokens"] == 25500
+    assert "context" not in rows["r2"] and "context" not in rows["r3"]
+    rows = {r["run_id"]: r for r in call("runs_active", {"include_context": True}, auth=foreign_token)["runs"]}
+    assert "context" not in rows["r1"]
+    assert all("context" not in r for r in call("runs_active")["runs"])
