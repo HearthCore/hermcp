@@ -6,9 +6,9 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
-- Verify native gateway readiness against its current held ownership record even when the status file inherits missing identity stamps ([#194](https://github.com/HearthCore/hermcp/issues/194)).
+- Verify native gateway readiness against its current held ownership record, consolidate lifecycle into filtered availability/update event families, and document explicit resubscription (breaking old lifecycle names) ([#194](https://github.com/HearthCore/hermcp/issues/194)).
 
-- Native, durable lifecycle event subscriptions for authorized operators (H.E.R.MCP service recovery, gateway restart requests/recovery, observed host boot change and native Hermes update outcomes) ([#191](https://github.com/HearthCore/hermcp/issues/191)).
+- Native, durable lifecycle event subscriptions for authorized operators (H.E.R.MCP service recovery, gateway restart requests/recovery and native Hermes update outcomes) ([#191](https://github.com/HearthCore/hermcp/issues/191)).
 
 ## [0.2.0]
 
