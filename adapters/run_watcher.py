@@ -162,7 +162,7 @@ class RunWatcher:
         try:
             from . import run_session
 
-            run_session.observe_status(box, w["profile"], w["run_id"], st)
+            run_session.observe_status(box, self.settings, w["profile"], w["run_id"], st)
             box.ws_defer_session_probe(w["profile"], w["run_id"], self.clock() + 30.0)
         except Exception:  # noqa: BLE001
             log.debug("session observation failed", exc_info=True)

@@ -60,7 +60,8 @@ No hook, no ledger table, no event, no tool, no CLI, no config. Nothing runs in 
 - Hermes 1.1.1 source (`110042b2e12d`), `gateway/platforms/api_server_runs.py`: the accepted POST at
   lines 602–612 does not include a session id; its status at lines 936–961 records the resolved target, with
   the new run id as the fresh session id. GET at lines 1360–1363 returns this status. Admission observes that
-  exact run status; the run watcher retries when status or the native profile's state.db row was not yet present.
+  exact run status; the run watcher retries when status or the native profile's state.db row was not yet present. The configured server home is used explicitly,
+  not the surrounding process environment; ignored profiles are excluded.
   Admission evidence is not proof of execution or completion.
 - The Ledger persists the proven native id separately from the original reservation. A fresh run must match
   the native fresh-session id or its unique proven forward compression chain; a continued run must equal the requested row or a unique forward compression
@@ -69,6 +70,9 @@ No hook, no ledger table, no event, no tool, no CLI, no config. Nothing runs in 
   in this slice, even when two admitted runs refer to the same session.
 - The watcher reuses normal run status and makes at most five additional exact recovery reads per pass,
   deferring a pending member for 30 seconds; existing gateway backoff remains intact. No new event family.
+- As in S3, a crash between recording an admission and binding its member can leave a reservation without
+  a member. Reconciliation never creates membership from that gap; an exact same-request retry can recover
+  a recorded admission. A replay whose original admission was never recorded remains unproven.
 
 ## Boundary and follow-up slices (S6c and later, not in this PR)
 

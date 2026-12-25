@@ -145,7 +145,10 @@ def is_compression_child(child: SessionRow, parent: Optional[SessionRow]) -> boo
         return False
     if child.source == "tool":
         return False
-    if any(child.markers.get(key) == parent.session_id for key in MARKERS):
+    # Compression copies model_config; an inherited marker must agree with the parent's own marker.
+    # A new contradictory branch/delegate/reset claim is not evidence of a continuation.
+    if any(value == parent.session_id or parent.markers.get(key) != value
+           for key, value in child.markers.items()):
         return False
     return parent.end_reason == "compression"
 
@@ -277,17 +280,8 @@ def _association(con: sqlite3.Connection, a: str, b: str) -> Lineage:
         if not is_compression_child(child, parent_row):
             return Lineage(UNREADABLE, child.session_id, (), (),
                            detail=f"parented row without a native continuation (end_reason={parent_row.end_reason!r})")
-        # A parent with two compression children cannot say which one this run wrote: the store has no answer.
-        kids, truncated = _children(con, parent)
-        if truncated:
-            return Lineage(TRUNCATED, child.session_id, (), (), detail="too many children to walk")
-        if any(not k.config_ok for k in kids):
-            return Lineage(UNREADABLE, child.session_id, (), (), detail="child model_config unreadable")
-        tips = [k for k in kids if is_compression_child(k, parent_row)]
-        if len(tips) != 1:
-            return Lineage(AMBIGUOUS, child.session_id, (), (), detail="two compression continuations")
-        return Lineage(ASSOC_OK, child.session_id, (parent, child.session_id), (),
-                       detail="native compression continuation")
+        # This edge alone is insufficient if the bounded S6a snapshot above did not prove the chain.
+        return Lineage(UNREADABLE, child.session_id, detail="native continuation chain not proven")
 
     # Two roots with different ids: this store offers no edge between them.
     return Lineage(UNREADABLE, a, (), (), detail="no native edge between the two sessions")

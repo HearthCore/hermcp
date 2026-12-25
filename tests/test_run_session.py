@@ -81,7 +81,7 @@ def box_record(rig, ws_id, *, run_id, session_id, member_session=None, reset=Fal
         with sqlite3.connect(box.path) as con:
             con.execute("UPDATE ws_nodes SET session_id=NULL, session_proof=NULL, session_scope='continued' WHERE kind='run' AND ref=?",
                         (run_id,))
-    return run_session._record(box, ws_id, rig.key_id, run_id, session_id, "default")
+    return run_session._record(box, rig.app.settings, ws_id, rig.key_id, run_id, session_id, "default")
 
 
 def _node(chat_rig, run_id):
@@ -212,7 +212,7 @@ def test_foreign_parent_marker_is_never_adopted(rig):
     ok, r = rig.call("chat_send", message="more", session_id="S1", workstream="ws-s6b-7")
     assert ok, r
     rig.answers["run_1"] = {"status": "queued", "session_id": "F2"}
-    out = run_session.observe(chat.get_inbox(rig.app.settings), "ws-s6b-7", rig.key_id, run_id="run_1",
+    out = run_session.observe(chat.get_inbox(rig.app.settings), rig.app.settings, "ws-s6b-7", rig.key_id, run_id="run_1",
                               session_id="F2", profile="default")
     assert out["bound"] is False and out["status"] == "foreign"
     assert _node(rig, "run_1")["session_id"] == "S1"
@@ -421,3 +421,53 @@ def test_fresh_compressed_target_requires_run_id_root(rig):
     assert ok
     assert response["workstream"]["native_session"]["bound"] is True
     assert _node(rig, "run_1")["session_id"] == "S2"
+
+
+def test_explicit_instance_home_never_proves_session_from_process_home(rig, tmp_path):
+    wrong_home = tmp_path / "another-hermes-home"
+    _sessions(wrong_home, [("run_1", None, "api_server", None, {})])
+    rig.monkey.setenv("HERMES_HOME", str(wrong_home))
+    ok, response = rig.call("chat_send", message="one", workstream="ws-home")
+    assert ok
+    assert response["workstream"]["native_session"]["bound"] is False
+    box = chat.get_inbox(rig.app.settings)
+    assert run_session.reconcile(box, rig.app.settings, rig.fetch) == 0
+    assert _node(rig, "run_1")["session_id"] is None
+    _sessions(rig.home, [("run_1", None, "api_server", None, {})])
+    assert run_session.reconcile(box, rig.app.settings, rig.fetch) == 1
+    assert _node(rig, "run_1")["session_id"] == "run_1"
+
+
+def test_legacy_requested_only_row_is_not_proof(rig):
+    box = chat.get_inbox(rig.app.settings)
+    _sessions(rig.home, [("S1", None, "api_server", None, {})])
+    box.ws_open("ws-legacy", rig.key_id, "alpha")
+    box.ws_reserve("ws-legacy", rig.key_id, "legacy-idem", "default")
+    assert box.ws_admit("ws-legacy", rig.key_id, "legacy-idem", "default", "run_old", False) == "recorded"
+    box.ws_bind("ws-legacy", rig.key_id, "run", "run_old", scope="default", profile="default",
+                session_id="S1", session_scope="continued")
+    assert box.ws_node_session("default", "run_old")["session_id"] is None
+    assert box.ws_unbound_session_runs("default") == []
+    assert run_session.observe_status(box, rig.app.settings, "default", "run_old",
+                                      {"run_id": "run_old", "session_id": "S1"}) is None
+
+
+@pytest.mark.parametrize("marker", ["_branched_from", "_delegate_from", "_reset_from"])
+def test_conflicting_native_marker_never_writes_ledger_association(rig, marker):
+    _sessions(rig.home, [("S1", None, "api_server", "compression", {}),
+                         ("S2", "S1", "api_server", None, {marker: "other-parent"})])
+    rig.answers["run_1"] = {"status": "queued", "session_id": "S2"}
+    ok, response = rig.call("chat_send", message="more", session_id="S1", workstream="ws-conflict")
+    assert ok
+    assert response["workstream"]["native_session"]["bound"] is False
+    assert _node(rig, "run_1")["session_id"] is None
+    assert run_session.reconcile(chat.get_inbox(rig.app.settings), rig.app.settings, rig.fetch) == 0
+
+
+def test_named_chat_records_resolved_scope(rig):
+    _sessions(rig.home, [("S1", None, "api_server", None, {})])
+    rig.monkey.setattr(chat, "_resolve_named_chat", lambda ctx, name: "S1")
+    ok, response = rig.call("chat_send", message="more", named_chat="alpha", workstream="ws-named")
+    assert ok, response
+    assert response["workstream"]["native_session"]["session_scope"] == "resolved"
+    assert _node(rig, "run_1")["session_scope"] == "resolved"

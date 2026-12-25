@@ -395,3 +395,11 @@ def test_association_multi_hop_compression_chain(tmp_path):
                         ("S3", "S2", "api_server", None, {})])
     result = SL.resolve_association(db, "S3", "S1")
     assert result.status == SL.ASSOC_OK and result.segments == ("S1", "S2", "S3")
+
+
+def test_compression_with_uninherited_foreign_marker_is_not_a_continuation(tmp_path):
+    db = _db(tmp_path, [("S1", None, "api_server", "compression", {}),
+                        ("S2", "S1", "api_server", None, {"_branched_from": "other-parent"})])
+    assert SL.resolve(db, "S1").segments == ("S1",)
+    result = SL.resolve_association(db, "S2", "S1")
+    assert result.status != SL.ASSOC_OK and result.segments == ()

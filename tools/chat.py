@@ -232,7 +232,7 @@ def _bind_run(box, ws_id, ctx, run_id, session_id, scope) -> dict:
     native = session_id
     if isinstance(native, str) and native:
         try:
-            assoc = run_session.observe(box, ws_id, ctx.principal.id, run_id=run_id, session_id=native,
+            assoc = run_session.observe(box, ctx.settings, ws_id, ctx.principal.id, run_id=run_id, session_id=native,
                                         profile=ctx.profile)
         except Exception:  # noqa: BLE001 - never lose an admission over the provenance record
             assoc = None
@@ -308,7 +308,7 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
                             open_runs=open_runs, limit=limit)
     request_key = request_key or "req-" + uuid.uuid4().hex[:24]
     ws_extra: dict = {}
-    scope = "continued" if session_id else "new"
+    scope = "resolved" if named_chat is not None else "continued" if session_id else "new"
     if workstream:
         box_ws = get_inbox(ctx.settings)
         if ctx.dry_run:
@@ -756,7 +756,7 @@ def _observe(ctx, out: dict, wait: int, started: float, window: float = 0.0, str
         if code == 200 and isinstance(st, dict):
             if out.get("workstream", {}).get("bound"):
                 try:
-                    assoc = run_session.observe_status(get_inbox(ctx.settings), ctx.profile, run_id, st)
+                    assoc = run_session.observe_status(get_inbox(ctx.settings), ctx.settings, ctx.profile, run_id, st)
                     if assoc:
                         out["workstream"]["native_session"] = assoc
                 except Exception:  # noqa: BLE001

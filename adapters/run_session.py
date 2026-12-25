@@ -18,10 +18,10 @@ No event, no membership, no hook, no tool: delivery and delegate membership rema
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 from . import session_lineage as SL
-from .common import profile_home
 from .served import served_info
 
 log = logging.getLogger("hermcp.events")
@@ -30,22 +30,32 @@ log = logging.getLogger("hermcp.events")
 UNVERIFIABLE = "unverifiable"
 
 
-def _db_path(profile: str):
-    return profile_home(profile) / "state.db"
+def _db_path(settings, profile: str) -> Path:
+    """Never use the surrounding process HERMES_HOME for an explicitly configured server."""
+    if not settings.hermes_home:
+        raise ValueError("no configured Hermes home")
+    home = Path(settings.hermes_home).expanduser()
+    if profile == "default":
+        return home / "state.db"
+    if (not profile or profile.startswith(".") or Path(profile).name != profile
+            or profile in settings.profiles_ignore):
+        raise ValueError("invalid or ignored profile")
+    return home / "profiles" / profile / "state.db"
 
 
-def _record(box, ws_id: str, key_id: str, run_id: str, session_id: str, profile: str) -> dict[str, Any]:
+def _record(box, settings, ws_id: str, key_id: str, run_id: str, session_id: str, profile: str) -> dict[str, Any]:
     """Record the exact original admission's proven native association; never trust retry input."""
     base = {"run_id": run_id, "session_id": session_id}
     try:
         admission = box.ws_session_admission(profile, run_id)
         if (not admission or admission["workstream_id"] != ws_id or admission["owner_key_id"] != key_id):
             return {**base, "bound": False, "status": UNVERIFIABLE, "detail": "no exact admission"}
+        db_path = _db_path(settings, profile)
         member_session = admission["requested_session_id"]
         prior = admission["session_id"] if admission["session_proof"] else None
         if member_session:
             # The caller named a session: only the store may say the run's session is that conversation.
-            res = SL.resolve_association(_db_path(profile), session_id, member_session)
+            res = SL.resolve_association(db_path, session_id, member_session)
             if res.status != SL.ASSOC_OK:
                 return {**base, "bound": False, "status": res.status, "detail": res.detail}
             if res.segments[0] != member_session:
@@ -56,14 +66,14 @@ def _record(box, ws_id: str, key_id: str, run_id: str, session_id: str, profile:
         else:
             # Nothing was named at admission: the member's native conversation IS the gateway's answer.
             # Existence in this profile's store is what makes that answer more than a string.
-            res = SL.resolve_association(_db_path(profile), session_id, run_id)
+            res = SL.resolve_association(db_path, session_id, run_id)
             if res.status != SL.ASSOC_OK:
                 return {**base, "bound": False, "status": res.status, "detail": res.detail}
             if res.segments[0] != run_id:
                 return {**base, "bound": False, "status": UNVERIFIABLE, "detail": "not a proven fresh-run lineage"}
             scope = "new" if session_id == run_id else "continued_beyond"
         if prior and prior != session_id:
-            forward = SL.resolve_association(_db_path(profile), session_id, prior)
+            forward = SL.resolve_association(db_path, session_id, prior)
             if forward.status != SL.ASSOC_OK or forward.segments[0] != prior:
                 return {**base, "bound": False, "status": UNVERIFIABLE, "detail": "not a proven forward continuation"}
         out = box.ws_bind_session(ws_id, key_id, run_id, session_id, scope=profile, session_scope=scope,
@@ -74,14 +84,14 @@ def _record(box, ws_id: str, key_id: str, run_id: str, session_id: str, profile:
         return {**base, "bound": False, "status": UNVERIFIABLE, "detail": f"ledger error ({type(exc).__name__})"}
 
 
-def observe(box, ws_id: str, key_id: str, *, run_id: str, session_id: str | None, profile: str) -> dict[str, Any] | None:
+def observe(box, settings, ws_id: str, key_id: str, *, run_id: str, session_id: str | None, profile: str) -> dict[str, Any] | None:
     """Optional session field on a gateway acceptance; the persisted reservation remains authoritative."""
     if not session_id or not isinstance(session_id, str):
         return None
-    return _record(box, ws_id, key_id, run_id, session_id, profile)
+    return _record(box, settings, ws_id, key_id, run_id, session_id, profile)
 
 
-def observe_status(box, profile: str, run_id: str, status: dict) -> dict[str, Any] | None:
+def observe_status(box, settings, profile: str, run_id: str, status: dict) -> dict[str, Any] | None:
     """Only native exact run status can prove the gateway's session identity."""
     if status.get("run_id") != run_id:
         return None
@@ -91,7 +101,7 @@ def observe_status(box, profile: str, run_id: str, status: dict) -> dict[str, An
     admission = box.ws_session_admission(profile, run_id)
     if not admission:
         return None
-    return _record(box, admission["workstream_id"], admission["owner_key_id"], run_id, sid, profile)
+    return _record(box, settings, admission["workstream_id"], admission["owner_key_id"], run_id, sid, profile)
 
 
 def reconcile(box, settings, fetch, *, now: float | None = None, limit: int = 5) -> int:
@@ -127,7 +137,7 @@ def reconcile(box, settings, fetch, *, now: float | None = None, limit: int = 5)
             sid = body.get("session_id")
             if not isinstance(sid, str) or not sid:
                 continue
-            out = observe_status(box, profile, run_id, body)
+            out = observe_status(box, settings, profile, run_id, body)
             if out and out.get("bound") and out.get("new"):
                 changed += 1
     return changed
@@ -136,10 +146,12 @@ def reconcile(box, settings, fetch, *, now: float | None = None, limit: int = 5)
 def _profiles(settings) -> list[str]:
     """The served profiles whose members this ledger may hold — read once per pass, deduplicated, ordered."""
     try:
-        info = served_info(getattr(settings, "hermes_home", None))
+        if not settings.hermes_home:
+            return []
+        info = served_info(Path(settings.hermes_home))
         if info.get("status") != "known":
             return []
-        return sorted({str(p) for p in info.get("served") or [] if str(p).strip()})
+        return sorted({str(p) for p in info.get("served") or [] if str(p).strip() and p not in settings.profiles_ignore})
     except Exception:  # noqa: BLE001 - no roster: nothing to reconcile, never a guessed profile
         log.debug("served roster unreadable; session reconciliation skipped", exc_info=True)
         return []
