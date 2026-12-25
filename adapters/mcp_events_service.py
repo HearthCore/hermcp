@@ -35,7 +35,15 @@ class EventsService:
         self._verification_lock = threading.Lock()
 
     def list(self, principal):
-        return mcp_events.catalog() if self._record(principal) else None
+        record = self._record(principal)
+        if record is None:
+            return None
+        result = mcp_events.catalog()
+        from . import lifecycle_events
+
+        if not lifecycle_events.can_monitor(record):
+            result["events"] = [e for e in result["events"] if e["name"] not in lifecycle_events.STATUSES]
+        return result
 
     def _record(self, principal):
         if principal is None:

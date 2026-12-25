@@ -6,7 +6,7 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
-- Native, durable H.E.R.MCP service-recovery event subscriptions for authorized operators ([#191](https://github.com/HearthCore/hermcp/issues/191)).
+- Native, durable lifecycle event subscriptions for authorized operators (H.E.R.MCP service recovery, gateway restart requests/recovery, observed host boot change and native Hermes update outcomes) ([#191](https://github.com/HearthCore/hermcp/issues/191)).
 
 ## [0.2.0]
 

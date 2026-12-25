@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from . import hapi
@@ -61,6 +62,7 @@ class RunWatcher:
         # Set by the serving CLI once it owns a real Uvicorn listener. An app
         # lifespan alone does not establish that the HTTP server is listening.
         self.lifecycle_ready = None
+        self._lifecycle_next = 0.0
         self._next: dict[str, float] = {}
         self._nf: dict[str, tuple[int, float]] = {}      # run_id -> (consecutive 404s, first at)
         self._act: dict[str, tuple[str, float]] = {}     # run_id -> (activity label, gateway time last written)
@@ -98,6 +100,9 @@ class RunWatcher:
                 from . import lifecycle_events
 
                 lifecycle_events.ingest_service(box, observed_at=now)
+                if self.settings.hermes_home and now >= self._lifecycle_next:
+                    lifecycle_events.ingest_environment(box, home=Path(self.settings.hermes_home), observed_at=now)
+                    self._lifecycle_next = now + 5.0
         except Exception:  # noqa: BLE001 - retry reconciliation without stopping the watcher
             log.debug("lifecycle event ingestion failed", exc_info=True)
         if now < self._gw_next:

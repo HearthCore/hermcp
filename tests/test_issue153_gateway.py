@@ -310,3 +310,28 @@ def test_ledger_next_omits_gateway_when_the_key_cannot_call_it(home):
     out = r.ok("ledger", principal=Principal("k", "k", Scopes(access="admin", toolsets=["status"],
                                                              deny_tools=["gateway"])))
     assert "gateway" not in out["next"]
+
+
+def test_lifecycle_readback_is_opt_in_and_global_admin_only(home, monkeypatch):
+    from hermcp.adapters import lifecycle_events
+
+    r = rig(home)
+    _state(home)
+    snapshot = {"instance_id": "local", "service": {"incarnation": "a" * 64},
+                "host_boot": None, "gateway": None, "recent_update_receipts": []}
+    calls = []
+
+    def readback(path, *, now):
+        calls.append(path)
+        return snapshot
+
+    monkeypatch.setattr(lifecycle_events, "status_snapshot", readback)
+    assert "lifecycle" not in r.ok("gateway", debug=True)
+    r.st.mcp_events = True
+    assert "lifecycle" not in r.ok("gateway", detail=True)
+    restricted = Principal("restricted", "restricted", Scopes(access="admin", profiles=["default", PROFILE]))
+    assert "lifecycle" not in r.ok("gateway", principal=restricted, debug=True)
+    status_only = Principal("monitor", "monitor", Scopes(access="admin", toolsets=["status"]))
+    assert "lifecycle" not in r.ok("gateway", principal=status_only, debug=True)
+    assert r.ok("gateway", debug=True)["lifecycle"] == snapshot
+    assert calls == [home]

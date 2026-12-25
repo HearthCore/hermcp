@@ -1,6 +1,11 @@
 """Isolated lifecycle observations and the existing signed delivery path."""
 import json
+import os
+import subprocess
+import sys
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +17,7 @@ from hermcp.adapters.mcp_events_worker import DeliveryWorker
 from hermcp.adapters.subscriptions import owner_fingerprint
 from hermcp.keys import KeyStore
 from hermcp.scopes import Scopes
+from hermcp.registry import Principal
 
 SECRET = "whsec_" + "YWFh" * 8
 SELECTOR = {"instance_id": "local"}
@@ -60,7 +66,8 @@ def test_ready_incarnation_survives_reopen_and_delivers_once(tmp_path):
 
 def test_baseline_and_outbox_share_transaction(tmp_path, monkeypatch):
     box = Inbox(tmp_path / "db")
-    life.reconcile_service(box, incarnation=FIRST, observed_at=1)
+    now = time.time()
+    life.reconcile_service(box, incarnation=FIRST, observed_at=now - 3)
     original = box.append_typed_event
 
     def fail(**_):
@@ -68,9 +75,9 @@ def test_baseline_and_outbox_share_transaction(tmp_path, monkeypatch):
 
     monkeypatch.setattr(box, "append_typed_event", fail)
     with pytest.raises(RuntimeError, match="simulated failure"):
-        life.reconcile_service(box, incarnation=SECOND, observed_at=2)
+        life.reconcile_service(box, incarnation=SECOND, observed_at=now - 2)
     monkeypatch.setattr(box, "append_typed_event", original)
-    assert life.reconcile_service(box, incarnation=SECOND, observed_at=3)
+    assert life.reconcile_service(box, incarnation=SECOND, observed_at=now - 1)
     with box._session() as db:
         assert db.execute("SELECT incarnation FROM lifecycle_baseline").fetchone()[0] == SECOND
         assert db.execute("SELECT COUNT(*) FROM events WHERE kind=?", (life.SERVICE_RECOVERED,)).fetchone()[0] == 1
@@ -141,7 +148,7 @@ def test_watcher_ingests_only_after_serving_even_during_gateway_backoff(tmp_path
     monkeypatch.setattr(run_watcher, "get_inbox", lambda _: box)
     monkeypatch.setattr(kanban_events_hook, "ingest", lambda _: None)
     monkeypatch.setattr(cron_events, "ingest", lambda _: None)
-    watcher = run_watcher.RunWatcher(SimpleNamespace(mcp_events=True), clock=lambda: 10)
+    watcher = run_watcher.RunWatcher(SimpleNamespace(mcp_events=True, hermes_home=""), clock=lambda: 10)
     watcher._gw_next = 20
     observations = []
     monkeypatch.setattr(life, "ingest_service", lambda *a, **kw: observations.append(kw))
@@ -149,3 +156,179 @@ def test_watcher_ingests_only_after_serving_even_during_gateway_backoff(tmp_path
     assert watcher.tick() == 0 and not observations
     watcher.lifecycle_ready = lambda: True
     assert watcher.tick() == 0 and observations == [{"observed_at": 10}]
+
+
+def _proc(tmp_path):
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    random = proc / "sys/kernel/random"
+    random.mkdir(parents=True)
+    (random / "boot_id").write_text("e3152c1a-0a4d-4412-b9dd-fc9fa5d1f6b6")
+    (proc / "stat").write_text("btime 1\n")
+    (proc / "123").mkdir()
+    return proc
+
+
+def _birth(proc, birth):
+    fields = ["S"] + ["0"] * 18 + [str(birth)]
+    (proc / "123/stat").write_text("123 (synthetic gateway) " + " ".join(fields))
+
+
+def _iso(number):
+    return datetime.fromtimestamp(number, timezone.utc).isoformat()
+
+
+def _events(box):
+    with box._session() as db:
+        return [(r["kind"], json.loads(r["event_payload"])) for r in db.execute(
+            "SELECT kind,event_payload FROM events WHERE origin='mcp_event' ORDER BY id")]
+
+
+def test_gateway_and_host_reconcile_exact_birth_not_stale_pid(tmp_path):
+    proc = _proc(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    path = home / "gateway_state.json"
+    state = {"pid": 123, "start_time": 100, "gateway_state": "running", "updated_at": _iso(now),
+             "code_version": "1.1.1", "argv": ["private", "data"]}
+    _birth(proc, 100)
+    path.write_text(json.dumps(state))
+    first = life.gateway_observation(home, proc)
+    assert first and first["ready"] and set(first) == {"incarnation", "ready", "restart_requested", "version"}
+    box = Inbox(tmp_path / "db")
+    assert life.reconcile_gateway(box, first, observed_at=now) == []
+    old_boot = life.boot_identity(proc)
+    assert life.reconcile_host(box, incarnation=old_boot, observed_at=now) is None
+    state["restart_requested"] = True
+    path.write_text(json.dumps(state))
+    assert len(life.reconcile_gateway(box, life.gateway_observation(home, proc), observed_at=now + 1)) == 1
+    assert life.reconcile_gateway(box, life.gateway_observation(home, proc), observed_at=now + 2) == []
+    _birth(proc, 200)
+    assert life.gateway_observation(home, proc) is None
+    state.update(start_time=200, restart_requested=False, gateway_state="starting")
+    path.write_text(json.dumps(state))
+    assert life.reconcile_gateway(box, life.gateway_observation(home, proc), observed_at=now + 3) == []
+    state["gateway_state"] = "running"
+    path.write_text(json.dumps(state))
+    second = life.gateway_observation(home, proc)
+    assert second["incarnation"] != first["incarnation"]
+    assert len(life.reconcile_gateway(box, second, observed_at=now + 4)) == 1
+    assert life.reconcile_gateway(box, second, observed_at=now + 5) == []
+    (proc / "sys/kernel/random/boot_id").write_text("ba3d346c-70c5-4970-818b-a8c0aaff63cd")
+    (proc / "stat").write_text(f"btime {int(now) + 10}\n")
+    assert life.gateway_observation(home, proc) is None  # pre-boot state file cannot be reused
+    assert life.reconcile_host(box, incarnation=life.boot_identity(proc), observed_at=now + 11)
+    assert [name for name, _ in _events(box)] == [life.GATEWAY_CHANGED, life.GATEWAY_CHANGED, life.HOST_REBOOTED]
+    payloads = [data for _, data in _events(box)]
+    assert [p["status"] for p in payloads] == ["restart_requested", "recovered", "boot_changed"]
+    assert not any("argv" in p or "pid" in p or "boot_id" in p for p in payloads)
+
+
+def _receipt(home, update_id, data):
+    directory = home / "logs/update_receipts"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"update_20261225_100000_123_{update_id}.json"
+    path.write_text(json.dumps({"kind": "update", "update_id": update_id, **data}))
+    return path
+
+
+def test_update_receipts_use_exact_archive_and_distinguish_outcomes(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = _proc(tmp_path)
+    _birth(proc, 200)
+    box = Inbox(tmp_path / "db")
+    now = time.time()
+    first_id = "1" * 32
+    old_id = "0" * 32
+    running = {"outcome": "running", "started_at": _iso(now), "finished_at": None,
+               "pid": 123, "pid_boot_start": 200 / os.sysconf("SC_CLK_TCK"),
+               "boot_id": "e3152c1a-0a4d-4412-b9dd-fc9fa5d1f6b6", "argv": ["hidden"]}
+    _receipt(home, old_id, {**running, "outcome": "success", "finished_at": _iso(now)})
+    assert life.reconcile_updates(box, life.update_observations(home, proc, now), observed_at=now) == []
+    archive = _receipt(home, first_id, running)
+    directory = archive.parent
+    (directory / "latest.json").write_text(json.dumps({**running, "outcome": "success", "update_id": first_id}))
+    assert len(life.reconcile_updates(box, life.update_observations(home, proc, now + 1), observed_at=now + 1)) == 1
+    assert life.reconcile_updates(box, life.update_observations(home, proc, now + 2), observed_at=now + 2) == []
+    _receipt(home, first_id, {**running, "outcome": "success", "finished_at": _iso(now + 3)})
+    assert len(life.reconcile_updates(Inbox(box.path), life.update_observations(home, proc, now + 3),
+                                      observed_at=now + 3)) == 1
+    _receipt(home, first_id, running)  # a stale running copy must not reopen an observed terminal result
+    assert life.reconcile_updates(box, life.update_observations(home, proc, now + 4), observed_at=now + 4) == []
+    for i, outcome in enumerate(("partial", "failed", "refused", "interrupted"), 2):
+        data = {**running, "outcome": outcome, "finished_at": _iso(now + 5)}
+        if outcome == "interrupted":
+            data.update(finished_at=None, interrupted_detected_at=_iso(now + 5))
+        _receipt(home, str(i) * 32, data)
+    _receipt(home, "6" * 32, {**running, "outcome": "success", "finished_at": None})
+    _receipt(home, "7" * 32, {**running, "boot_id": "ba3d346c-70c5-4970-818b-a8c0aaff63cd"})
+    assert len(life.reconcile_updates(box, life.update_observations(home, proc, now + 6), observed_at=now + 6)) == 6
+    statuses = [data["status"] for _, data in _events(box)]
+    assert statuses == ["started", "completed", "partial", "failed", "refused", "interrupted", "unknown", "unknown"]
+    for _, payload in _events(box):
+        assert "argv" not in payload and "pid" not in payload and "boot_id" not in payload
+
+
+def test_native_discovery_and_exact_status_delivery(tmp_path):
+    box = Inbox(tmp_path / "db")
+    keys = KeyStore(tmp_path / "keys.json")
+    admin, _ = keys.create("operator", Scopes(access="admin"))
+    read, _ = keys.create("read-only", Scopes(access="read"))
+    service = EventsService(box, keys, post=lambda _u, body, _h, **_kw: (
+        200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()))
+    allowed = Principal(admin.id, admin.name, admin.scopes)
+    denied = Principal(read.id, read.name, read.scopes)
+    assert set(life.STATUSES) <= {e["name"] for e in service.list(allowed)["events"]}
+    assert not set(life.STATUSES) & {e["name"] for e in service.list(denied)["events"]}
+    requested = {"name": life.UPDATE_CHANGED, "arguments": {**SELECTOR, "to_status": "completed"},
+                 "delivery": {"mode": "webhook", "url": "https://callback.example/events", "secret": SECRET}}
+    sub = service.subscribe(allowed, requested)
+    assert sub["id"].startswith("sub_")
+    with pytest.raises(PermissionError):
+        service.subscribe(denied, requested)
+    with pytest.raises(PermissionError):
+        service.subscribe(allowed, {**requested, "name": life.SERVICE_RECOVERED})
+    now = time.time()
+    life.reconcile_updates(box, [], observed_at=now - 3)
+    records = [(str(i) * 32, status, now - 1, {
+        "update_id": str(i) * 32, "status": status, "evidence": "native_receipt", "instance_id": "local"})
+        for i, status in ((1, "failed"), (2, "completed"))]
+    life.reconcile_updates(box, records, observed_at=now - 1)
+    sent = []
+    worker = DeliveryWorker(box, keys, post=lambda _u, body, _h, **_kw: (sent.append(json.loads(body)) or 200, b""))
+    assert worker.tick()
+    assert not worker.tick()
+    assert [e["data"]["status"] for e in sent] == ["completed"]
+
+
+def test_actual_new_process_incarnation_emits_after_restart(tmp_path):
+    path = tmp_path / "db"
+    script = ("import sys,time; from pathlib import Path; "
+              "from hermcp.adapters.inbox_store import Inbox; "
+              "from hermcp.adapters.lifecycle_events import ingest_service; "
+              "ingest_service(Inbox(Path(sys.argv[1])), observed_at=time.time())")
+    # Two real independent interpreter instances against the same temporary
+    # Ledger; no service, host or production process is touched.
+    command = [sys.executable, "-c", script, str(path)]
+    cwd = Path(__file__).resolve().parents[2]
+    subprocess.run(command, cwd=cwd, check=True, timeout=15)
+    assert _events(Inbox(path)) == []
+    subprocess.run(command, cwd=cwd, check=True, timeout=15)
+    [(name, data)] = _events(Inbox(path))
+    assert name == life.SERVICE_RECOVERED
+    assert data["incarnation"] != data["previous_incarnation"]
+
+
+def test_malformed_and_oversized_receipts_are_not_evidence(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = _proc(tmp_path)
+    now = time.time()
+    path = _receipt(home, "a" * 32, {"outcome": "success", "started_at": _iso(now),
+                                     "finished_at": _iso(now)})
+    path.write_text("x" * (life._RECEIPT_LIMIT + 1))
+    other = _receipt(home, "b" * 32, {"outcome": "success", "started_at": _iso(now)})
+    other.write_text('{"kind":"update","update_id":"wrong"}')
+    assert life.update_observations(home, proc, now) == []
