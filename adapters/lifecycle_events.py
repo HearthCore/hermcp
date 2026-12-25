@@ -5,6 +5,7 @@ missing identity is not evidence that a service stopped, restarted or upgraded.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -13,6 +14,7 @@ import re
 import sqlite3
 import stat
 import sys
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +37,7 @@ KEYS = frozenset({"instance_id"})
 _TOKEN = re.compile(r"[a-f0-9]{64}")
 _VERSION = re.compile(r"[A-Za-z0-9._+-]{1,80}")
 _PROCESS_NONCE = uuid.uuid4().hex
+_SERVICE_IDENTITY_LOCK = threading.Lock()
 _UPDATE_ID = re.compile(r"[a-f0-9]{32}")
 _RECEIPT_FILE = re.compile(r"update_[0-9]{8}_[0-9]{6}_[0-9]+_([a-f0-9]{32})\.json")
 _RECEIPT_LIMIT = 512 * 1024
@@ -71,14 +74,21 @@ def process_birth(pid: int, proc: Path = Path("/proc")) -> int | None:
         return None
 
 
-def service_identity() -> str:
-    boot, pid = boot_identity(), os.getpid()
+@functools.lru_cache(maxsize=1)
+def _service_identity_for_pid(pid: int) -> str:
+    # A failed later /proc read must never masquerade as another incarnation.
+    boot = boot_identity()
     birth = process_birth(pid)
     # A process-local nonce distinguishes a new interpreter even on a platform
     # without /proc; its opaque identity is not a host boot assertion.
     if boot is not None and birth is not None:
         return _opaque("hermcp", boot, pid, birth)
     return _opaque("hermcp", pid, _PROCESS_NONCE)
+
+
+def service_identity() -> str:
+    with _SERVICE_IDENTITY_LOCK:
+        return _service_identity_for_pid(os.getpid())
 
 
 def _token(value: Any) -> bool:

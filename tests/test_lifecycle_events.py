@@ -528,3 +528,16 @@ raise SystemExit(cli.main(["serve", "--log-level", "warning"]))
         assert event["name"] == life.SERVICE_RECOVERED and event["data"]["status"] == "recovered"
         assert event["data"]["incarnation"] != event["data"]["previous_incarnation"]
         assert _events(Inbox(data / "inbox.db")) == [(life.SERVICE_RECOVERED, event["data"])]
+
+
+def test_service_identity_survives_transient_unreadable_process_metadata(monkeypatch):
+    life._service_identity_for_pid.cache_clear()
+    try:
+        monkeypatch.setattr(life, "boot_identity", lambda: FIRST)
+        monkeypatch.setattr(life, "process_birth", lambda pid: 12345)
+        identity = life.service_identity()
+        monkeypatch.setattr(life, "boot_identity", lambda: None)
+        monkeypatch.setattr(life, "process_birth", lambda pid: None)
+        assert life.service_identity() == identity
+    finally:
+        life._service_identity_for_pid.cache_clear()
