@@ -27,12 +27,13 @@ class EventsService:
     def __init__(self, inbox, keystore, *, post: Callable = mcp_events_transport.post,
                  clock: Callable = time.time, challenge_ttl: float = 30.0,
                  verification_ttl: float = 300.0, default_ttl: float = 86400.0,
-                 max_ttl: float = 30 * 86400):
+                 max_ttl: float = 30 * 86400, lifecycle_ready: Callable[[], bool] | None = None):
         self.inbox, self.keystore, self.post, self.clock = inbox, keystore, post, clock
         self.challenge_ttl, self.verification_ttl = challenge_ttl, verification_ttl
         self.default_ttl, self.max_ttl = default_ttl, max_ttl
         self._verified: dict[tuple[str, str, str, str], float] = {}
         self._verification_lock = threading.Lock()
+        self.lifecycle_ready = lifecycle_ready
 
     def list(self, principal):
         record = self._record(principal)
@@ -41,9 +42,26 @@ class EventsService:
         result = mcp_events.catalog()
         from . import lifecycle_events
 
-        if not lifecycle_events.can_monitor(record):
-            result["events"] = [e for e in result["events"] if e["name"] not in lifecycle_events.STATUSES]
+        allowed = self._available_lifecycle(record)
+        result["events"] = [e for e in result["events"]
+                            if e["name"] not in lifecycle_events.STATUSES or e["name"] in allowed]
         return result
+
+    def _available_lifecycle(self, record):
+        from . import lifecycle_events
+
+        if not lifecycle_events.can_monitor(record) or not self.lifecycle_ready:
+            return frozenset()
+        if not mcp_events.authorized(self.lifecycle_ready):
+            return frozenset()
+        return lifecycle_events.available_events(self.inbox)
+
+    def _require_lifecycle(self, record, types) -> None:
+        from . import lifecycle_events
+
+        requested = set(types) & lifecycle_events.STATUSES.keys()
+        if requested and not requested <= self._available_lifecycle(record):
+            raise PermissionError("lifecycle producer unavailable or baseline not initialized")
 
     def _record(self, principal):
         if principal is None:
@@ -87,6 +105,7 @@ class EventsService:
                 raise PermissionError("run is not an owned watch")
         else:
             kind, keys, types, definition = typed
+            self._require_lifecycle(record, types)
             if not mcp_events.authorized(definition.authorize_subscribe, self.inbox, record, keys, types, now):
                 raise PermissionError("selector is not authorized")
         if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
@@ -133,6 +152,7 @@ class EventsService:
                     raise PermissionError("subscription authorization changed")
             else:
                 kind, keys, types, definition = typed
+                self._require_lifecycle(fresh, types)
                 if not mcp_events.authorized(definition.authorize_subscribe, self.inbox, fresh, keys, types, now):
                     raise PermissionError("subscription authorization changed")
                 self.inbox.upsert_subscription(subscription_id=sub_id, owner_key_id=fresh.id,

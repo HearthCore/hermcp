@@ -192,6 +192,7 @@ def test_serve_publishes_the_policy_before_it_serves(central, monkeypatch):
             pass
 
     watcher = SimpleNamespace(lifecycle_ready=None)
+    events_service = SimpleNamespace(lifecycle_ready=None)
 
     class FakeServer:
         def __init__(self, config):
@@ -200,18 +201,22 @@ def test_serve_publishes_the_policy_before_it_serves(central, monkeypatch):
         def run(self):
             seen["policy_before_serving"] = (central.data / "turn_emitter_policy.json").is_file()
             seen["readiness_before_bind"] = watcher.lifecycle_ready()
+            seen["events_ready_before_bind"] = events_service.lifecycle_ready()
             self.started = True
             seen["readiness_after_bind"] = watcher.lifecycle_ready()
+            seen["events_ready_after_bind"] = events_service.lifecycle_ready()
 
     monkeypatch.setattr(cli, "load_settings", lambda *a, **k: service)
     monkeypatch.setattr(lock_mod, "InstanceLock", FakeLock)
     monkeypatch.setattr(lock_mod, "port_owner", lambda host, port: {"bound": False, "healthy": False})
-    monkeypatch.setattr(app_mod, "create_app", lambda s: SimpleNamespace(app=None, watcher=watcher))
+    monkeypatch.setattr(app_mod, "create_app", lambda s: SimpleNamespace(app=None, watcher=watcher,
+                                                                          events_service=events_service))
     monkeypatch.setattr(uvicorn, "Server", FakeServer)
     monkeypatch.setattr(cli, "_docs", lambda args: None)
     rc = cli._serve(SimpleNamespace(host=None, port=None, log_level="warning"))
     assert rc == 0
-    assert seen == {"policy_before_serving": True, "readiness_before_bind": False, "readiness_after_bind": True}
+    assert seen == {"policy_before_serving": True, "readiness_before_bind": False, "readiness_after_bind": True,
+                    "events_ready_before_bind": False, "events_ready_after_bind": True}
 
     body = json.loads((central.data / "turn_emitter_policy.json").read_text(encoding="utf-8"))
     assert body["service_pid"] == os.getpid()

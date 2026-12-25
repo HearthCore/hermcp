@@ -1,9 +1,13 @@
 """Isolated lifecycle observations and the existing signed delivery path."""
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -165,7 +169,10 @@ def _proc(tmp_path):
     random.mkdir(parents=True)
     (random / "boot_id").write_text("e3152c1a-0a4d-4412-b9dd-fc9fa5d1f6b6")
     (proc / "stat").write_text("btime 1\n")
-    (proc / "123").mkdir()
+    (proc / "123/ns").mkdir(parents=True)
+    (proc / "self/ns").mkdir(parents=True)
+    (proc / "self/ns/pid").write_text("synthetic namespace identity")
+    os.link(proc / "self/ns/pid", proc / "123/ns/pid")
     return proc
 
 
@@ -190,9 +197,17 @@ def test_gateway_and_host_reconcile_exact_birth_not_stale_pid(tmp_path):
     home.mkdir()
     now = time.time()
     path = home / "gateway_state.json"
-    state = {"pid": 123, "start_time": 100, "gateway_state": "running", "updated_at": _iso(now),
+    state = {"kind": "hermes-gateway", "hermes_home": str(home),
+             "pidns": str((proc / "self/ns/pid").stat().st_ino),
+             "pid": 123, "start_time": 100, "gateway_state": "running", "updated_at": _iso(now),
              "code_version": "1.1.1", "argv": ["private", "data"]}
     _birth(proc, 100)
+    path.write_text(json.dumps(state))
+    for key in ("kind", "hermes_home", "pidns"):
+        path.write_text(json.dumps({k: v for k, v in state.items() if k != key}))
+        assert life.gateway_observation(home, proc) is None
+    path.write_text(json.dumps({**state, "pidns": "1"}))
+    assert life.gateway_observation(home, proc) is None
     path.write_text(json.dumps(state))
     first = life.gateway_observation(home, proc)
     assert first and first["ready"] and set(first) == {"incarnation", "ready", "restart_requested", "version"}
@@ -276,7 +291,12 @@ def test_native_discovery_and_exact_status_delivery(tmp_path):
     keys = KeyStore(tmp_path / "keys.json")
     admin, _ = keys.create("operator", Scopes(access="admin"))
     read, _ = keys.create("read-only", Scopes(access="read"))
-    service = EventsService(box, keys, post=lambda _u, body, _h, **_kw: (
+    now = time.time()
+    life.ingest_service(box, observed_at=now - 4)
+    life.reconcile_host(box, incarnation=FIRST, observed_at=now - 4)
+    life.reconcile_gateway(box, {"incarnation": FIRST, "ready": True}, observed_at=now - 4)
+    life.reconcile_updates(box, [], observed_at=now - 4)
+    service = EventsService(box, keys, lifecycle_ready=lambda: True, post=lambda _u, body, _h, **_kw: (
         200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()))
     allowed = Principal(admin.id, admin.name, admin.scopes)
     denied = Principal(read.id, read.name, read.scopes)
@@ -332,3 +352,179 @@ def test_malformed_and_oversized_receipts_are_not_evidence(tmp_path):
     other = _receipt(home, "b" * 32, {"outcome": "success", "started_at": _iso(now)})
     other.write_text('{"kind":"update","update_id":"wrong"}')
     assert life.update_observations(home, proc, now) == []
+
+
+def _service_request():
+    return {"name": life.SERVICE_RECOVERED, "arguments": SELECTOR,
+            "delivery": {"mode": "webhook", "url": "https://callback.example/events", "secret": SECRET}}
+
+
+def test_disabled_and_prebaseline_producer_cannot_admit_lifecycle(tmp_path):
+    box = Inbox(tmp_path / "db")
+    keys = KeyStore(tmp_path / "keys.json")
+    key, _ = keys.create("operator", Scopes(access="admin"))
+    principal = Principal(key.id, key.name, key.scopes)
+    ready = False
+
+    def post(url, body, headers, **kwargs):
+        return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()
+
+    service = EventsService(box, keys, post=post)
+    requested = _service_request()
+    assert life.SERVICE_RECOVERED not in {e["name"] for e in service.list(principal)["events"]}
+    with pytest.raises(PermissionError, match="producer unavailable"):
+        service.subscribe(principal, requested)
+    service.lifecycle_ready = lambda: ready
+    now = time.time()
+    life.reconcile_service(box, incarnation=FIRST, observed_at=now - 4)
+    # A previous process baseline is not initialization of the new serving
+    # producer, even after the socket has bound.
+    ready = True
+    assert not life.available_events(box)
+    with pytest.raises(PermissionError, match="producer unavailable"):
+        service.subscribe(principal, requested)
+    assert life.ingest_service(box, observed_at=now - 3)
+    assert life.available_events(box) == {life.SERVICE_RECOVERED}
+    assert life.SERVICE_RECOVERED in {e["name"] for e in service.list(principal)["events"]}
+    assert life.UPDATE_CHANGED not in {e["name"] for e in service.list(principal)["events"]}
+    assert service.subscribe(principal, requested)["id"]
+    life.reconcile_service(box, incarnation=SECOND, observed_at=now - 2)
+    sent = []
+    worker = DeliveryWorker(Inbox(box.path), keys, post=lambda _u, body, _h, **_kw: (
+        sent.append(json.loads(body)) or 200, b""))
+    assert worker.tick()
+    assert not worker.tick()
+    assert sent[0]["data"]["incarnation"] == SECOND
+
+
+def test_lifecycle_rechecks_readiness_after_callback_challenge(tmp_path):
+    box = Inbox(tmp_path / "db")
+    keys = KeyStore(tmp_path / "keys.json")
+    key, _ = keys.create("operator", Scopes(access="admin"))
+    principal = Principal(key.id, key.name, key.scopes)
+    life.ingest_service(box, observed_at=time.time())
+    ready = True
+
+    def stop_during_challenge(url, body, headers, **kwargs):
+        nonlocal ready
+        ready = False
+        return 200, json.dumps({"challenge": json.loads(body)["challenge"]}).encode()
+
+    service = EventsService(box, keys, lifecycle_ready=lambda: ready, post=stop_during_challenge)
+    with pytest.raises(PermissionError, match="producer unavailable"):
+        service.subscribe(principal, _service_request())
+    with box._session() as db:
+        assert db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0] == 0
+
+
+def test_disabled_watcher_disables_serving_event_service(home):
+    from hermcp.app import create_app
+    from hermcp.settings import load_settings
+
+    app = create_app(load_settings({"HERMES_HOME": str(home), "HERMCP_MCP_EVENTS": "1",
+                                    "HERMCP_INBOX_WATCHER": "0"}))
+    assert app.watcher is None and app.events_service is None
+
+
+def test_real_serving_process_restart_delivers_verified_callback(tmp_path):
+    """Actual Uvicorn processes and JSON-RPC, synthetic signed receiver only.
+
+    The test injects a receiver in the subprocess instead of weakening the
+    production HTTPS/SSRF policy to permit a localhost webhook.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    data = home / "plugin-data/hermcp"
+    keys = KeyStore(data / "keys.json")
+    _, token = keys.create("operator", Scopes(access="admin"))
+    sink = tmp_path / "callbacks.jsonl"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    command = [sys.executable, "-c", """
+import base64, hashlib, hmac, json, os
+from hermcp import app as app_module, cli
+original = app_module.create_app
+def callback(url, body, headers, **kwargs):
+    signed = b".".join((headers["webhook-id"].encode(), headers["webhook-timestamp"].encode(), body))
+    expected = "v1," + base64.b64encode(hmac.digest(b"a" * 24, signed, "sha256")).decode()
+    if not hmac.compare_digest(expected, headers["webhook-signature"]):
+        return 400, b""
+    event = json.loads(body)
+    if event.get("type") == "verification":
+        return 200, json.dumps({"challenge": event["challenge"]}).encode()
+    with open(os.environ["SYNTHETIC_LIFECYCLE_SINK"], "a") as out:
+        out.write(json.dumps(event) + "\\n")
+    return 200, b""
+def create(settings=None):
+    built = original(settings)
+    built.events_service.post = callback
+    built.delivery_worker.post = callback
+    return built
+app_module.create_app = create
+cli._docs = lambda args: None
+raise SystemExit(cli.main(["serve", "--log-level", "warning"]))
+"""]
+    env = dict(os.environ, HOME=str(home), HERMES_HOME=str(home),
+               HERMCP_ENV_FILE=str(tmp_path / "missing-env"), HERMCP_MCP_EVENTS="1",
+               HERMCP_INBOX_WATCHER="1", HERMCP_INBOX_WATCH_INTERVAL="0.5",
+               HERMCP_HOST="127.0.0.1", HERMCP_PORT=str(port), HERMCP_ALLOWED_HOSTS="127.0.0.1",
+               HERMES_API_URL="http://127.0.0.1:1", HERMCP_RATE_PER_MIN="0", HERMCP_RATE_READ_PER_MIN="0",
+               HERMCP_RATE_WRITE_PER_MIN="0", HERMCP_RATE_ADMIN_PER_MIN="0",
+               SYNTHETIC_LIFECYCLE_SINK=str(sink), PYTHONDONTWRITEBYTECODE="1")
+    cwd = Path(__file__).resolve().parents[2]
+
+    def rpc(method, params=None):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode()
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/mcp", data=body,
+                                         headers={"Authorization": f"Bearer {token}",
+                                                  "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=1) as response:
+            return json.load(response)
+
+    def await_condition(process, condition):
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            if process.poll() is not None:
+                pytest.fail(f"isolated test service exited with status {process.returncode}")
+            try:
+                if condition():
+                    return
+            except (OSError, ValueError, urllib.error.URLError):
+                pass
+            time.sleep(0.1)
+        pytest.fail("isolated service lifecycle condition not observed")
+
+    @contextmanager
+    def serving(index):
+        with (tmp_path / f"service-{index}.log").open("wb") as log:
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
+            try:
+                yield process
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+
+    def discover():
+        events = rpc("events/list").get("result", {}).get("events", [])
+        return any(e["name"] == life.SERVICE_RECOVERED for e in events)
+
+    with serving(1) as first:
+        await_condition(first, discover)
+        assert _events(Inbox(data / "inbox.db")) == []
+        subscribed = rpc("events/subscribe", _service_request())
+        assert subscribed["result"]["id"].startswith("sub_")
+        assert not sink.exists()
+
+    with serving(2) as second:
+        await_condition(second, lambda: sink.exists() and bool(sink.read_text().strip()))
+        await_condition(second, discover)
+        [event] = [json.loads(line) for line in sink.read_text().splitlines()]
+        assert event["name"] == life.SERVICE_RECOVERED and event["data"]["status"] == "recovered"
+        assert event["data"]["incarnation"] != event["data"]["previous_incarnation"]
+        assert _events(Inbox(data / "inbox.db")) == [(life.SERVICE_RECOVERED, event["data"])]

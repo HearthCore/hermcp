@@ -109,7 +109,7 @@ def gateway(ctx, detail=False, debug=False):
         out["profiles"] = _profile_config(reach if gw.get("state") == "running" else [])
     if debug:
         out.update(_debug_payload(gw, ctx, stale_raw) if raw_ok else _withheld(ctx))
-        if raw_ok and ctx.settings.mcp_events and ctx.settings.hermes_home:
+        if raw_ok and ctx.settings.mcp_events and ctx.settings.inbox_watcher and ctx.settings.hermes_home:
             from ..adapters import lifecycle_events
 
             if lifecycle_events.can_monitor(ctx.principal):

@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import stat
 import sys
 import uuid
@@ -75,7 +76,9 @@ def service_identity() -> str:
     birth = process_birth(pid)
     # A process-local nonce distinguishes a new interpreter even on a platform
     # without /proc; its opaque identity is not a host boot assertion.
-    return _opaque("hermcp", boot, pid, birth, _PROCESS_NONCE)
+    if boot is not None and birth is not None:
+        return _opaque("hermcp", boot, pid, birth)
+    return _opaque("hermcp", pid, _PROCESS_NONCE)
 
 
 def _token(value: Any) -> bool:
@@ -279,7 +282,7 @@ def _read_json(path: Path, limit: int) -> dict | None:
             return None
         value = json.loads(raw)
         return value if isinstance(value, dict) else None
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, UnicodeError, RecursionError):
         return None
     finally:
         if fd is not None:
@@ -319,6 +322,8 @@ def gateway_observation(home: Path, proc: Path = Path("/proc")) -> dict | None:
     boot, boot_epoch = boot_identity(proc), _boot_epoch(proc)
     if record is None or boot is None or boot_epoch is None:
         return None
+    if record.get("kind") != "hermes-gateway":
+        return None
     pid, recorded_birth = record.get("pid"), record.get("start_time")
     if type(pid) is not int or type(recorded_birth) is not int or recorded_birth <= 0:
         return None
@@ -328,9 +333,14 @@ def gateway_observation(home: Path, proc: Path = Path("/proc")) -> dict | None:
     try:
         if path.stat().st_mtime < boot_epoch:
             return None
-        if record.get("hermes_home") and Path(record["hermes_home"]).resolve() != home.resolve():
+        recorded_home, namespace = record.get("hermes_home"), record.get("pidns")
+        if not isinstance(recorded_home, str) or not recorded_home or Path(recorded_home).resolve() != home.resolve():
             return None
-        if record.get("pidns") is not None and str(record["pidns"]) != str((proc / "self/ns/pid").stat().st_ino):
+        if not isinstance(namespace, str) or not namespace.isdecimal():
+            return None
+        if namespace != str((proc / "self/ns/pid").stat().st_ino):
+            return None
+        if namespace != str((proc / str(pid) / "ns/pid").stat().st_ino):
             return None
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
@@ -531,4 +541,25 @@ def status_snapshot(home: Path, *, now: float, proc: Path = Path("/proc")) -> di
     return {"instance_id": INSTANCE, "service": service,
             "host_boot": boot_identity(proc), "gateway": gateway_observation(home, proc),
             "recent_update_receipts": None if records is None else [
-                {**payload, "recorded_at": stamp} for _, _, stamp, payload in records[-5:]]}
+                {**payload, "timestamp": stamp} for _, _, stamp, payload in records[-5:]]}
+
+
+def available_events(box) -> frozenset[str]:
+    """Only advertise sources with a durable baseline for a serving producer.
+
+    A previous service process's baseline is not initialization of the current
+    producer. Once this process is reconciled, each available source has an
+    immutable baseline row before it can admit a subscription. This closes the
+    first-poll/restart gap without emitting a fictitious first observation.
+    """
+    sources = {"service": SERVICE_RECOVERED, "gateway": GATEWAY_CHANGED,
+               "host": HOST_REBOOTED, "updates": UPDATE_CHANGED}
+    try:
+        with box._session() as db:
+            rows = {r["source"]: r["incarnation"] for r in db.execute(
+                "SELECT source,incarnation FROM lifecycle_baseline")}
+    except sqlite3.Error:
+        return frozenset()
+    if rows.get("service") != service_identity():
+        return frozenset()
+    return frozenset(name for source, name in sources.items() if _token(rows.get(source)))

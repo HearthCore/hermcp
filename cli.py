@@ -329,6 +329,8 @@ def _serve(args) -> int:
         server = uvicorn.Server(config)
         if app.watcher is not None:
             app.watcher.lifecycle_ready = lambda: server.started
+            if app.events_service is not None:
+                app.events_service.lifecycle_ready = app.watcher.lifecycle_ready
         server.run()
         if not server.started:
             return 1
