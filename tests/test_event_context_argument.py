@@ -411,9 +411,10 @@ def _reject_sink(tmp_path, per_min=30):
 
 def test_reject_diagnostic_emits_only_categorical_shape_no_values(tmp_path):
     import json as _json
+    import stat
 
     sink, path = _reject_sink(tmp_path)
-    principal = SimpleNamespace(id="keyf10f8f8b0000")
+    principal = SimpleNamespace(id="keyf10f8f8b0000", name="KEYNAME", key_fingerprint="FP123")
     secret_params = {
         "name": RUN,
         "arguments": {"run_id": "run_SECRETVALUE", "profile": "SECRETPROFILE",
@@ -425,13 +426,18 @@ def test_reject_diagnostic_emits_only_categorical_shape_no_values(tmp_path):
     sink(principal, secret_params, ValueError("include_context must be boolean"))
     rec = _json.loads(path.read_text().splitlines()[0])
     flat = _json.dumps(rec)
-    # No request value leaks: not the run id, profile, callback, token or secret.
-    for leaked in ("run_SECRETVALUE", "SECRETPROFILE", "secret.example", "SECRETTOKEN", "whsec_SECRET"):
+    # No request value or identifier leaks: not the run id, profile, callback, token, secret, key id,
+    # key name or fingerprint.
+    for leaked in ("run_SECRETVALUE", "SECRETPROFILE", "secret.example", "SECRETTOKEN", "whsec_SECRET",
+                   "keyf10f8f8b0000", "KEYNAME", "FP123"):
         assert leaked not in flat, leaked
-    # Only categorical facts survive.
+    # No identity field at all -- the record has no key/id/name/fingerprint key.
+    assert "key_id" not in rec and "id" not in rec and "name" not in rec
+    # Only categorical facts survive; error_type is a closed enum label, not a class name.
     assert rec["method"] == "events/subscribe"
     assert rec["reason"] == "include_context_not_bool"
-    assert rec["error_type"] == "ValueError"
+    assert rec["error_type"] == "value_error"
+    assert set(rec) == {"ts", "method", "reason", "error_type", "shape"}
     s = rec["shape"]
     assert s["arguments_type"] == "object" and s["flat_vs_typed"] == "flat"
     assert s["include_context_in_arguments"] == {"present": True, "type": "string"}
@@ -440,6 +446,25 @@ def test_reject_diagnostic_emits_only_categorical_shape_no_values(tmp_path):
     assert s["ttlMs_type"] == "string"
     # The diagnostic never records arbitrary key names from arguments.
     assert "run_id" not in s and "profile" not in s
+    # File is created owner-only.
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_reject_diagnostic_reason_and_error_type_are_closed_enums(tmp_path):
+    import json as _json
+
+    sink, path = _reject_sink(tmp_path, per_min=100)
+    p = SimpleNamespace(id="k1")
+    # A free-form exception message that matches no known category -> "other"; a non-listed class
+    # name -> "other". Nothing from the message or class is echoed.
+    sink(p, {"weird": {"x": 1}}, ValueError("totally novel SECRET detail here"))
+    sink(p, {"weird": {"x": 1}}, KeyError("SECRET key detail"))
+    recs = [_json.loads(line) for line in path.read_text().splitlines()]
+    from hermcp.adapters.mcp_events_diag import REASONS
+    for rec in recs:
+        assert rec["reason"] in REASONS
+        assert rec["error_type"] in ("value_error", "permission_error", "other")
+        assert "SECRET" not in _json.dumps(rec)
 
 
 def test_reject_diagnostic_is_bounded_per_minute(tmp_path):
@@ -449,3 +474,15 @@ def test_reject_diagnostic_is_bounded_per_minute(tmp_path):
         sink(principal, {"selector": "bad"}, ValueError("unsupported selector or event types"))
     lines = path.read_text().splitlines()
     assert len(lines) == 3  # bounded to the per-minute cap
+
+
+def test_reject_diagnostic_file_retention_is_bounded(tmp_path):
+    from hermcp import app as app_mod
+
+    sink, path = _reject_sink(tmp_path, per_min=1000)
+    p = SimpleNamespace(id="k1")
+    limit = app_mod.EVENTS_REJECT_MAX_LINES
+    for _ in range(limit + 25):
+        sink(p, {"selector": "bad"}, ValueError("unsupported selector or event types"))
+    lines = path.read_text().splitlines()
+    assert len(lines) == limit  # trimmed to the newest EVENTS_REJECT_MAX_LINES lines
