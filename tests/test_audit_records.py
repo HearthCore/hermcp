@@ -13,6 +13,8 @@ so nobody "fixes" it into a duplicate line later.
 import json
 import logging
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 from hermcp.audit import MAX_DETAIL, AuditLog, arg_keys
@@ -267,3 +269,141 @@ def test_bound_profile_refusal_records_the_requested_profile_and_no_other(happ):
     rec = one(happ, "gateway")
     assert rec["profile"] == "default" and rec["status"] == "forbidden"
     assert "detail" not in rec                                   # the code is the status; no scope listing
+
+
+# ---- decisions and shared-log visibility ----------------------------------------------
+@pytest.fixture()
+def short_home(monkeypatch):
+    """A short HERMES_HOME: AF_UNIX socket paths are limited to ~107 bytes."""
+    import shutil
+    import tempfile
+    from pathlib import Path
+    h = Path(tempfile.mkdtemp(prefix="ha", dir="/tmp"))
+    (h / "profiles" / "researcher").mkdir(parents=True)
+    (h / "config.yaml").write_text("model:\n  default: m\n")
+    monkeypatch.setenv("HERMES_HOME", str(h))
+    monkeypatch.setenv("HERMCP_HERMES_BIN", str(Path(__file__).with_name("fake_hermes.py")))
+    yield h
+    shutil.rmtree(h, ignore_errors=True)
+
+
+def _bridge(short_home, monkeypatch):
+    """Start the approvals bridge against a fake gateway module; returns (app, fake, socket)."""
+    import sys
+    import types
+    from hermcp import bridge
+    from hermcp.app import create_app
+    from hermcp.settings import load_settings
+
+    import threading
+
+    class Fake:
+        def __init__(self):
+            self.resolved = []
+            self._lock = threading.Lock()
+            self._gateway_queues = {"tg:900": [{"request_id": "req-secret-900",
+                                                "command": "systemctl restart demo200",
+                                                "description": "d", "pattern_key": "systemctl",
+                                                "allowed_choices": ["once", "session", "deny", "always"],
+                                                "timeout_seconds": 300}]}
+            self._q = self._gateway_queues
+
+        def list_gateway_approvals(self, key):
+            return [dict(e) for e in self._q.get(key, [])]
+
+        def resolve_gateway_approval(self, key, choice, resolve_all=False, reason=None, request_id=None):
+            hit = [e for e in self._q.get(key, []) if e["request_id"] == request_id]
+            for e in hit:
+                self._q[key].remove(e)
+            self.resolved.append((key, choice, request_id))
+            return len(hit)
+
+    fake = Fake()
+    pkg = types.ModuleType("tools")
+    pkg.approval = fake
+    monkeypatch.setitem(sys.modules, "tools", pkg)
+    monkeypatch.setitem(sys.modules, "tools.approval", fake)
+    path = bridge.start(short_home)
+    assert path is not None
+    app = create_app(load_settings({"HERMES_HOME": str(short_home), "HERMCP_ALLOWED_HOSTS": "testserver"}))
+    return app, fake, path
+
+
+def test_an_unrelated_admin_key_cannot_read_another_keys_approval_identifiers(short_home, monkeypatch):
+    """The point of the change: an admin key tailing the log learns the decision, never whose conversation it was."""
+    from hermcp import bridge
+    app, fake, _ = _bridge(short_home, monkeypatch)
+    try:
+        actor = app.keystore.create("actor", Scopes(access="admin", approvals=True, approvals_always=True))[1]
+        bystander = app.keystore.create("bystander", Scopes(access="admin"))[1]
+        c = TestClient(app.app)
+        ok, res = call(c, actor, "approvals_answer", session_key="tg:900", request_id="req-secret-900", choice="always")
+        assert ok and res["resolved"] == 1 and fake.resolved == [("tg:900", "always", "req-secret-900")]
+
+        # The bystander IS an admin key: it may read the log. It must not learn the identifiers or the payload.
+        ok, tail = call(c, bystander, "audit_tail", lines=50)
+        assert ok
+        seen = json.dumps(tail)
+        assert "tg:900" not in seen and "req-secret-900" not in seen
+        assert "systemctl restart demo200" not in seen and "session_key" not in seen and "request_id" not in seen
+        # ... but the decision itself is there, and it is attributable to the key that made it.
+        mine = [r for r in tail["records"] if r.get("tool") == "approvals_answer"]
+        assert mine and mine[-1]["decision"] == "always" and mine[-1]["key_name"] == "actor"
+        assert mine[-1]["access"] == "write" and mine[-1]["via"] == "tools_call"
+    finally:
+        bridge.stop()
+
+
+def test_bridge_socket_record_carries_the_decision_and_no_identifiers(short_home, monkeypatch):
+    """The socket entry point: same decision field, same withheld identifiers, answer unchanged."""
+    from hermcp import bridge
+    app, fake, path = _bridge(short_home, monkeypatch)
+    try:
+        assert bridge.call(path, {"op": "answer", "session_key": "tg:900", "request_id": "req-secret-900",
+                                  "choice": "deny", "key_id": "k-socket"})["ok"] is True
+        rec = [r for r in app.audit.tail(50) if r["tool"] == "bridge.answer"]
+        assert rec and rec[-1]["decision"] == "deny" and rec[-1]["resolved"] == 1
+        assert rec[-1]["via"] == "approvals_bridge" and rec[-1]["status"] == "ok"
+        assert "tg:900" not in json.dumps(rec[-1]) and "req-secret-900" not in json.dumps(rec[-1])
+        assert {"session_key", "request_id"} & set(rec[-1]["arg_keys"]) == set()
+    finally:
+        bridge.stop()
+
+
+def test_bridge_refusal_is_recorded_as_a_bounded_decision(short_home, monkeypatch):
+    """An answer for something no longer pending still leaves a bounded decision record, not a message."""
+    from hermcp import bridge
+    app, fake, path = _bridge(short_home, monkeypatch)
+    try:
+        assert bridge.call(path, {"op": "answer", "session_key": "tg:900", "request_id": "gone-200",
+                                  "choice": "once", "key_id": "k2"})["ok"] is False
+        rec = [r for r in app.audit.tail(50) if r["tool"] == "bridge.answer"][-1]
+        assert rec["decision"] == "once" and rec["status"] == "approval_not_pending"
+        assert "gone-200" not in json.dumps(rec)
+    finally:
+        bridge.stop()
+
+
+def test_a_refused_choice_is_recorded_as_invalid_not_as_a_free_form_string(short_home, monkeypatch):
+    """An option outside the enum never reaches the record verbatim: it is bounded to `invalid`."""
+    from hermcp import bridge
+    app, fake, path = _bridge(short_home, monkeypatch)
+    try:
+        assert bridge.call(path, {"op": "answer", "session_key": "tg:900", "request_id": "req-secret-900",
+                                  "choice": "always; DROP TABLE", "key_id": "k3"})["ok"] is False
+        rec = [r for r in app.audit.tail(50) if r["tool"] == "bridge.answer"][-1]
+        assert rec["decision"] == "invalid" and "DROP TABLE" not in json.dumps(rec)
+    finally:
+        bridge.stop()
+
+
+def test_decision_field_only_accepts_the_fixed_vocabulary(tmp_path):
+    """A caller cannot use `meta` to put arbitrary text into the record."""
+    log = AuditLog(tmp_path / "audit.jsonl")
+    log.write(key_id="k", key_name="k", tool="bridge.answer", args={}, profile=None, status="ok",
+              duration_ms=0.0, meta={"decision": "whatever the user typed", "resolved": 99})
+    rec = log.tail(5)[0]
+    assert "decision" not in rec and "resolved" not in rec
+    log.write(key_id="k", key_name="k", tool="bridge.answer", args={}, profile=None, status="ok",
+              duration_ms=0.0, meta={"decision": "always", "resolved": 1})
+    assert log.tail(5)[-1]["decision"] == "always" and log.tail(5)[-1]["resolved"] == 1

@@ -9,9 +9,14 @@ One record per tool call, and one shape for every entry point that writes here (
 `arg_keys` is never the raw argument object. Argument *values* stay out of the record: only the argument
 *names* travel, as a bounded list, so an audit reader can see which operation ran without receiving prompts,
 file bodies, tokens or personal data through the audit sink. Two exceptions, both shaped and truncated:
-`client_session` (a handle the client chose, sanitized at the call gate) and `detail` (a sink-failure or
-bridge diagnostic). Every string in a record goes through `redact_diagnostic`, which removes a serialized
-secret entirely rather than showing its edge characters.
+`client_session` (a handle the client chose, sanitized at the call gate) and `detail` (a sink-failure
+diagnostic). Every string in a record goes through `redact_diagnostic`, which removes a serialized secret
+entirely rather than showing its edge characters.
+
+An approval is recorded by its *decision*: `decision` is one value of `DECISIONS` (a closed vocabulary, never
+caller text) and `resolved` says whether a pending item was settled. The `session_key`/`request_id` an answer
+was about are withheld — both as values and from `arg_keys` — because `audit_tail` is readable by every admin
+key and those handles belong to one conversation. See docs/DESIGN.md, "What an approval decision records".
 
 A sink failure never reaches the tool result, the request or the bridge answer: the record is dropped, a
 bounded diagnostic is emitted at most once per window, and the call proceeds as if the log were healthy.
@@ -31,6 +36,13 @@ MAX_STR = 500
 MAX_ARG_KEYS = 50            # argument names are a small, fixed vocabulary per tool; the cap keeps a hostile one bounded
 MAX_DETAIL = 300             # a diagnostic line, not a payload
 _META_KEYS = ("access", "via", "dry_run")   # the only caller-supplied fields a record accepts
+DECISIONS = ("once", "session", "always", "deny", "invalid",
+             "approval_not_pending", "refused")   # every value a decision record can carry, refusals included
+# Argument values are never stored, with one exception: these two name the *thing a decision was about*.
+# They are opaque, per-request identifiers belonging to the caller's own conversation, so an approvals
+# record does not name them either -- an unrelated admin key tailing the log must not learn which of
+# another user's conversations asked for what. See docs/DESIGN.md, "Audit".
+_WITHHELD_ARG_NAMES = ("session_key", "request_id")
 _FAILURE_LOG_EVERY = 300.0   # seconds between two sink-failure diagnostics (never per call, never per record)
 
 log = logging.getLogger("hermcp.audit")
@@ -73,7 +85,7 @@ def arg_keys(args: Any) -> list[str]:
     out: list[str] = []
     for raw in args:
         name = _short(raw, 64)
-        if name and name not in out:
+        if name and name not in out and name not in _WITHHELD_ARG_NAMES:
             out.append(name)
         if len(out) >= MAX_ARG_KEYS:
             break
@@ -108,6 +120,12 @@ class AuditLog:
                 rec[key] = value
             elif key in ("access", "via") and isinstance(value, str):
                 rec[key] = _short(value, 16)
+        decision = (meta or {}).get("decision")     # a fixed enum, so it bounds itself
+        if isinstance(decision, str) and decision in DECISIONS:
+            rec["decision"] = decision
+        resolved = (meta or {}).get("resolved")     # how many pending approvals this answer settled (0 or 1)
+        if isinstance(resolved, int) and not isinstance(resolved, bool) and 0 <= resolved <= 1:
+            rec["resolved"] = resolved
         return rec
 
     def wants_arg_keys(self, tool: "Any") -> bool:

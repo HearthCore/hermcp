@@ -208,6 +208,7 @@ def approvals_answer(ctx, session_key, request_id, choice, reason=None):
                                      outcome=exc.code, choice=choice, note=exc.message)
         raise
     settled = _settle(ctx, session_key=session_key, approval_id=request_id, choice=choice, note=reason)
+    ctx.decision = choice          # a fixed option name; the record must show which decision this call made
     return {"applied": True, "resolved": resp.get("resolved", 0), "choice": choice, "profile": ctx.profile,
             "mode": tgt.mode, **({"approval": settled} if settled else {})}
 

@@ -52,6 +52,7 @@ class CallContext:
     dry_run: bool = False
     audit: "AuditLog | None" = None
     limiter: "RateLimiter | None" = None   # the app's per-key call budget; `hermes_call` hands it on
+    decision: str = ""                     # set by a tool whose call IS a decision (approvals): a fixed option name
 
     @property
     def bound(self) -> str | None:
@@ -178,6 +179,7 @@ class Registry:
         profile: str | None = None
         status, detail = "ok", ""
         dry = False                          # set once the tool's class allows it; a refused call stays False
+        decision = ""                        # a tool whose call IS a decision sets ctx.decision; refused calls keep ""
         audit_meta: dict[str, Any] = {}     # fixed facts of this call's path, filled as the gate decides them
         try:
             if tool is not None:
@@ -221,6 +223,7 @@ class Registry:
                               profile=profile or "default", dry_run=dry, audit=audit, limiter=limiter)
             call_args = {**args, **({"profile": profile} if profile else {})}
             result = redact_result(tool.toolset, tool.name, tool.handler(ctx, **args), call_args, tool.access)   # output only, never data
+            decision = ctx.decision      # a tool whose call IS a decision recorded which one; local, not ctx
             out_meta = None
             # `meta_opt_in` (the compact `ledger` digest, #152) gets the block from HERE only when its `_meta`
             # argument is true: this call's collector and start, so the sources and duration are the real ones.
@@ -256,6 +259,8 @@ class Registry:
                 # Argument VALUES stay out of a secrets-class record by policy and out of every other record
                 # by shape: `AuditLog.write` records argument names only (see audit.py).
                 path_meta = {**audit_meta, "via": via or "tools_call", "dry_run": dry}
+                if decision:
+                    path_meta["decision"] = decision
                 args_meta = args if audit.wants_arg_keys(tool) else {}
                 try:
                     audit.write(key_id=principal.id, key_name=principal.name,
