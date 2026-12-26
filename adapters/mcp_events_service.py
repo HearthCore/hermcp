@@ -27,13 +27,16 @@ class EventsService:
     def __init__(self, inbox, keystore, *, post: Callable = mcp_events_transport.post,
                  clock: Callable = time.time, challenge_ttl: float = 30.0,
                  verification_ttl: float = 300.0, default_ttl: float = 86400.0,
-                 max_ttl: float = 30 * 86400, lifecycle_ready: Callable[[], bool] | None = None):
+                 max_ttl: float = 30 * 86400, lifecycle_ready: Callable[[], bool] | None = None,
+                 on_reject: Callable | None = None):
         self.inbox, self.keystore, self.post, self.clock = inbox, keystore, post, clock
         self.challenge_ttl, self.verification_ttl = challenge_ttl, verification_ttl
         self.default_ttl, self.max_ttl = default_ttl, max_ttl
         self._verified: dict[tuple[str, str, str, str], float] = {}
         self._verification_lock = threading.Lock()
         self.lifecycle_ready = lifecycle_ready
+        # Optional categorical diagnostic sink for rejected subscribes; None keeps behaviour identical.
+        self.on_reject = on_reject
 
     def list(self, principal):
         record = self._record(principal)
@@ -108,6 +111,19 @@ class EventsService:
         return "sub_" + hashlib.sha256(identity.encode()).hexdigest()
 
     def subscribe(self, principal, params: dict):
+        try:
+            return self._subscribe_impl(principal, params)
+        except (ValueError, PermissionError) as exc:
+            # A rejected subscribe returns an unlogged JSON-RPC error in an HTTP 200 body. Let an
+            # optional sink record *categorical shape only* (no values); never change the outcome.
+            if self.on_reject is not None:
+                try:
+                    self.on_reject(principal, params, exc)
+                except Exception:  # noqa: BLE001 - a diagnostic must never alter the real error
+                    pass
+            raise
+
+    def _subscribe_impl(self, principal, params: dict):
         record = self._record(principal)
         if not record:
             raise PermissionError("events scope required")
@@ -123,14 +139,21 @@ class EventsService:
         # argument (``include_context``) is a request option carried in the catalog-shaped
         # ``arguments``; it can only add the opt-in, and only for an event that actually offers a
         # snapshot. A label there is not a selector key, so it never reaches ``selector_keys``.
-        if typed[4]:
+        argued = typed[4]          # None = absent, True/False = present with that boolean value
+        if argued is not None:
             # Flat events carry the label in ``arguments``; the native run path has no eventTypes
             # tuple, so its single event is the run event itself. Both must be honoured or refused
             # the same way -- the run event is snapshot-capable, a plain kanban/turn label is not.
             labelled_types = typed[2] if typed[2] is not None else (name,)
             if any(t not in context_events.SUPPORTED for t in labelled_types):
                 raise ValueError("include_context is not supported for these event types")
-            include_context = True
+            # Two opt-in signals (raw top-level includeContext and the argued include_context) must
+            # never silently override each other: if both are present with different boolean values,
+            # fail closed instead of picking one.
+            if "includeContext" in params and include_context != argued:
+                raise ValueError("include_context conflicts with includeContext")
+            if argued:
+                include_context = True
         delivery = params.get("delivery")
         now = self.clock()
         if typed[0] is None:
@@ -219,17 +242,19 @@ class EventsService:
 
     @staticmethod
     def _selection(record, params):
-        """``(name, arguments, typed)``; ``typed`` is ``(kind, keys, types, definition, labelled)``.
+        """``(name, arguments, typed)``; ``typed`` is ``(kind, keys, types, definition, argued)``.
 
-        ``labelled`` only records whether the request carried the advertised optional per-event
-        argument ``include_context`` (see ``mcp_events.selector_labels``). It is a request option: it
-        never enters the selector, the subscription identity or the filed-event mapping.
+        ``argued`` is the tri-state of the advertised optional per-event argument
+        ``include_context`` (see ``mcp_events.selector_labels``): ``None`` when absent,
+        ``True``/``False`` when present with that value. It is a request option: it never enters the
+        selector, the subscription identity or the filed-event mapping.
         """
         name, args = params.get("name"), params.get("arguments")
         kind = mcp_events.flat_selector_kind(name, args)
         # The label travels inside the catalog-shaped arguments; drop it before it can be a key.
-        # A malformed label (non-boolean) is refused here rather than coerced.
-        labels = mcp_events.selector_labels(args) if isinstance(args, dict) else (args, False)
+        # A malformed label (non-boolean) is refused here rather than coerced. Tri-state: None =
+        # absent (typed requests carry no ``arguments`` at all), True/False = present with that value.
+        labels = mcp_events.selector_labels(args) if isinstance(args, dict) else (args, None)
         if labels is None:
             raise ValueError("unsupported event or arguments")
         argued, labelled = labels

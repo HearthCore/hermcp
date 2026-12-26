@@ -355,3 +355,97 @@ def test_narrow_key_subscribes_with_the_argument_but_the_snapshot_gate_stays_clo
     assert CE.session_permission(narrow.scopes, "default", run_rig.app.settings) is False
     [row] = run_rig.rows()
     assert row["include_context"] == 1  # stored as requested; capture and delivery still refuse it
+
+
+# -- QA notes: strict conflict between top-level includeContext and the argued label -----
+
+def test_conflicting_top_level_and_argued_opt_in_fail_closed(env):
+    keys = {"profile": "default", "job_id": "job1"}
+    # Both signals present and equal -> one opt-in, accepted.
+    for value in (True, False):
+        body = flat(CRON, {**keys, "include_context": value}, includeContext=value)
+        assert "result" in env.rpc("events/subscribe", body), (value, body)
+    # Both present and unequal -> fail closed, never a silent override either way.
+    for top, argued in ((True, False), (False, True)):
+        body = flat(CRON, {**keys, "include_context": argued}, includeContext=top)
+        res = env.rpc("events/subscribe", body)
+        assert res["error"]["code"] == -32602, (top, argued, res)
+    # Only the argued label -> fine; only the raw top-level -> fine (legacy).
+    assert "result" in env.rpc("events/subscribe", flat(CRON, {**keys, "include_context": True}))
+    assert "result" in env.rpc("events/subscribe", flat(CRON, keys, includeContext=True))
+
+
+def test_restricted_key_cron_keeps_no_enrichment_even_with_the_opt_in(run_rig):
+    """A key without sessions permission subscribes with the opt-in but never captures a snapshot."""
+    from hermcp.adapters.context_events import Capture
+
+    # Restricted key (no sessions toolset) subscribes to cron with the advertised argument.
+    res = run_rig.rpc("events/subscribe", flat(CRON, {"profile": "default", "job_id": "job",
+                                                      "include_context": True}),
+                      bearer=run_rig.narrow_token)
+    assert isinstance(res["id"], str)
+    [row] = run_rig.rows()
+    assert row["include_context"] == 1  # stored as requested
+    narrow = run_rig.app.keystore.get([r for r in run_rig.app.keystore.list() if r.name == "narrow"][0].id)
+    assert CE.session_permission(narrow.scopes, "default", run_rig.app.settings) is False
+    # The capture gate refuses enrichment for the restricted key on the cron selector.
+    capture = Capture(run_rig.app.settings, run_rig.app.events_service.inbox, run_rig.app.keystore)
+    selectors = [("cron_job", {"profile": "default", "job_id": "job"}, CRON)]
+    assert capture._interested(selectors, "default") is False
+    # Once a sessions-capable subscription exists, the same selector is enriched.
+    run_rig.rpc("events/subscribe", flat(CRON, {"profile": "default", "job_id": "job",
+                                                "include_context": True}))
+    capture2 = Capture(run_rig.app.settings, run_rig.app.events_service.inbox, run_rig.app.keystore)
+    assert capture2._interested(selectors, "default") is True
+
+
+# -- QA notes: the rejected-subscribe diagnostic is categorical and value-free ----------
+
+def _reject_sink(tmp_path, per_min=30):
+    from types import SimpleNamespace as NS
+    from hermcp.app import _build_reject_sink
+
+    s = NS(data=tmp_path, events_reject_diag_per_min=per_min)
+    return _build_reject_sink(s), tmp_path / "events-reject.jsonl"
+
+
+def test_reject_diagnostic_emits_only_categorical_shape_no_values(tmp_path):
+    import json as _json
+
+    sink, path = _reject_sink(tmp_path)
+    principal = SimpleNamespace(id="keyf10f8f8b0000")
+    secret_params = {
+        "name": RUN,
+        "arguments": {"run_id": "run_SECRETVALUE", "profile": "SECRETPROFILE",
+                      "include_context": "true"},  # non-boolean -> malformed
+        "delivery": {"mode": "webhook", "url": "https://secret.example/cb?token=SECRETTOKEN",
+                     "secret": "whsec_SECRET"},
+        "ttlMs": "not-an-int",
+    }
+    sink(principal, secret_params, ValueError("include_context must be boolean"))
+    rec = _json.loads(path.read_text().splitlines()[0])
+    flat = _json.dumps(rec)
+    # No request value leaks: not the run id, profile, callback, token or secret.
+    for leaked in ("run_SECRETVALUE", "SECRETPROFILE", "secret.example", "SECRETTOKEN", "whsec_SECRET"):
+        assert leaked not in flat, leaked
+    # Only categorical facts survive.
+    assert rec["method"] == "events/subscribe"
+    assert rec["reason"] == "include_context_not_bool"
+    assert rec["error_type"] == "ValueError"
+    s = rec["shape"]
+    assert s["arguments_type"] == "object" and s["flat_vs_typed"] == "flat"
+    assert s["include_context_in_arguments"] == {"present": True, "type": "string"}
+    assert s["includeContext_top_level"] == {"present": False}
+    assert s["delivery_mode"] == "webhook" and s["has_ttlMs"] is True
+    assert s["ttlMs_type"] == "string"
+    # The diagnostic never records arbitrary key names from arguments.
+    assert "run_id" not in s and "profile" not in s
+
+
+def test_reject_diagnostic_is_bounded_per_minute(tmp_path):
+    sink, path = _reject_sink(tmp_path, per_min=3)
+    principal = SimpleNamespace(id="k1")
+    for _ in range(10):
+        sink(principal, {"selector": "bad"}, ValueError("unsupported selector or event types"))
+    lines = path.read_text().splitlines()
+    assert len(lines) == 3  # bounded to the per-minute cap

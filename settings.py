@@ -116,6 +116,8 @@ class Settings:
     debug_capture: bool = False        # discovery aid: record what MCP clients send (capture.py); off by default
     debug_capture_max: int = 300       # newest records kept in capture.jsonl
     debug_capture_hours: float = 12.0  # recording stops by itself this long after start
+    events_reject_diag: bool = False   # record categorical shape facts for rejected events/subscribe; off by default
+    events_reject_diag_per_min: int = 30  # bounded: at most this many reject records per minute, then coalesced
     systemd_scope: str = "system"      # "system" | "user": manager of the Hermes gateway unit (gateway_restart)
     self_systemd_scope: str = "system"  # "system" | "user": manager of hermcp.service itself (hermcp_restart)
     ledger: bool = False             # serve the read-only situation page at /ledger; off by default
@@ -464,6 +466,8 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
         debug_capture=g("HERMCP_DEBUG_CAPTURE", "").lower() in ("1", "true", "yes", "on"),
         debug_capture_max=int(g("HERMCP_DEBUG_CAPTURE_MAX", "300")),
         debug_capture_hours=float(g("HERMCP_DEBUG_CAPTURE_HOURS", "12")),
+        events_reject_diag=g("HERMCP_EVENTS_REJECT_DIAG", "").lower() in ("1", "true", "yes", "on"),
+        events_reject_diag_per_min=max(1, int(g("HERMCP_EVENTS_REJECT_DIAG_PER_MIN", "30"))),
         systemd_scope=g("HERMCP_SYSTEMD_SCOPE", "system").strip().lower() or "system",
         self_systemd_scope=g("HERMCP_SELF_SYSTEMD_SCOPE", "system").strip().lower() or "system",
         ledger=g("HERMCP_LEDGER", "").lower() in ("1", "true", "yes", "on"),

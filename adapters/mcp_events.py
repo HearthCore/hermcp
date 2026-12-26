@@ -66,20 +66,21 @@ def _identifier(value: str) -> str:
     return value
 
 
-def selector_labels(keys) -> tuple[dict, bool] | None:
+def selector_labels(keys) -> tuple[dict, bool | None] | None:
     """Split protocol argument labels from the semantic selector keys, or None when malformed.
 
     The event catalog advertises optional *per-event arguments* beside the required selector keys;
     the one implemented today is the opt-in ``include_context`` for an optional context snapshot.
     Such a label is a request option, not part of what the subscription matches on: it never enters
-    the selector keys, the subscription identity or the filed-event mapping. The returned flag is
-    true only for the boolean ``True``; a missing label or an explicit ``False`` means no opt-in, and
-    any other value is refused instead of being coerced.
+    the selector keys, the subscription identity or the filed-event mapping. The returned value is a
+    tri-state: ``None`` when the label is absent, ``True``/``False`` when it is present with that
+    boolean value, and the whole result is ``None`` when the label carries a non-boolean value (so
+    it is refused rather than coerced).
     """
     if not isinstance(keys, dict):
         return None
     if OPT_IN_KEY not in keys:
-        return dict(keys), False
+        return dict(keys), None
     flag = keys[OPT_IN_KEY]
     if type(flag) is not bool:
         return None
