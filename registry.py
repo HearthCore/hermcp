@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import annotations as _annotations
-from .audit import AuditLog
+from .audit import DECISIONS, AuditLog
 from .client_id import clean_handle
 from .ratelimit import RateLimited, RateLimiter
 from .scopes import Scopes
@@ -179,7 +179,7 @@ class Registry:
         profile: str | None = None
         status, detail = "ok", ""
         dry = False                          # set once the tool's class allows it; a refused call stays False
-        decision = ""                        # a tool whose call IS a decision sets ctx.decision; refused calls keep ""
+        decision = ""                        # set by a tool whose call IS a decision, success or refused
         audit_meta: dict[str, Any] = {}     # fixed facts of this call's path, filled as the gate decides them
         try:
             if tool is not None:
@@ -241,6 +241,10 @@ class Registry:
             # same rendered JSON — the server sends one content block per call (`server.call_tool`)
             return {"ok": True, "result": result, **({"meta": out_meta} if out_meta else {})}
         except ToolError as exc:
+            # A refused approval attempt still made a decision: `ctx.decision` holds the option it asked for.
+            # Same closed enum as the success path, so refused `always` and refused `deny` stay distinguishable.
+            if "ctx" in locals() and ctx.decision:
+                decision = ctx.decision if ctx.decision in DECISIONS else "refused"
             # The error *code* is the record's detail. The message stays in the client's response only: it
             # names scoped resources ("profile 'x' not in key scope", a list of allowed profiles), which is
             # text the caller is entitled to and the log does not need.

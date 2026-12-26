@@ -184,6 +184,11 @@ def approvals_pending(ctx):
                       "reason": {"type": "string", "maxLength": 300, "description": "shown to the agent on deny"}},
           required=["session_key", "request_id", "choice"])
 def approvals_answer(ctx, session_key, request_id, choice, reason=None):
+    # Every refusal below is still an attempt to decide something: record WHICH option was refused, as the
+    # same fixed enum the success path records. A refused `always` and a refused `deny` must not collapse
+    # into one indistinguishable "refused" line. The option is already bounded to ADMIN_CHOICES here; the
+    # audit layer drops anything outside the vocabulary, so no free text can reach the sink.
+    ctx.decision = choice
     if choice == "always" and not always_allowed(ctx):
         raise ToolError("choice_not_allowed", ALWAYS_MSG, allowed=list(ALLOWED_CHOICES))
     if choice not in ADMIN_CHOICES:
@@ -208,7 +213,6 @@ def approvals_answer(ctx, session_key, request_id, choice, reason=None):
                                      outcome=exc.code, choice=choice, note=exc.message)
         raise
     settled = _settle(ctx, session_key=session_key, approval_id=request_id, choice=choice, note=reason)
-    ctx.decision = choice          # a fixed option name; the record must show which decision this call made
     return {"applied": True, "resolved": resp.get("resolved", 0), "choice": choice, "profile": ctx.profile,
             "mode": tgt.mode, **({"approval": settled} if settled else {})}
 

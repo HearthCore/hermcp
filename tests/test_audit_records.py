@@ -407,3 +407,37 @@ def test_decision_field_only_accepts_the_fixed_vocabulary(tmp_path):
     log.write(key_id="k", key_name="k", tool="bridge.answer", args={}, profile=None, status="ok",
               duration_ms=0.0, meta={"decision": "always", "resolved": 1})
     assert log.tail(5)[-1]["decision"] == "always" and log.tail(5)[-1]["resolved"] == 1
+
+
+def test_refused_approval_records_the_attempted_decision_next_to_its_refusal_code(happ):
+    """A refusal must stay attributable to WHAT was attempted: refused `always` differs from refused `deny`.
+
+    The refusal code keeps saying why it was refused; `decision` says which option the call asked for. Both
+    are bounded vocabularies, so the record stays categorical and still carries no identifiers or payload.
+    """
+    reader = happ.keystore.create("reader", Scopes(access="write", approvals=True))[1]
+    c = TestClient(happ.app)
+
+    ok, err = call(c, reader, "approvals_answer", session_key="tg:901", request_id="req-needle-901",
+                   choice="always")
+    assert not ok and err["code"] == "choice_not_allowed"
+    rec = one(happ, "approvals_answer")
+    assert rec["decision"] == "always" and rec["status"] == "choice_not_allowed"
+    assert rec["key_name"] == "reader" and rec["access"] == "write"
+    assert "req-needle-901" not in json.dumps(rec) and "tg:901" not in json.dumps(rec)
+    assert {"session_key", "request_id"} & set(rec["arg_keys"]) == set()
+
+    # A different option refused on the same key produces a different decision, not the same generic line.
+    # (No gateway is present here, so `deny` gets past the checks and fails at the adapter: still a refusal.)
+    ok, err = call(c, reader, "approvals_answer", session_key="tg:901", request_id="req-needle-901", choice="deny",
+                   reason="not this one")
+    assert not ok and err["code"] in ("choice_not_allowed", "forbidden", "approval_not_pending", "adapter_error")
+    recs = [r for r in happ.audit.tail(50) if r["tool"] == "approvals_answer"]
+    assert recs[-1]["decision"] == "deny" and recs[-1]["key_name"] == "reader"
+    assert "not this one" not in json.dumps(recs[-1])
+
+    # An option outside the vocabulary is bounded, never stored verbatim.
+    ok, err = call(c, reader, "approvals_answer", session_key="tg:901", request_id="req-needle-901",
+                   choice="always OR 1=1")
+    assert not ok
+    assert "OR 1=1" not in json.dumps(happ.audit.tail(50))

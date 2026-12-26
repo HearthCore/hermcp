@@ -114,6 +114,13 @@ derived with the audit key (so the same request yields the same pseudonym for th
 matched only by a holder of that key) rather than a reversible identifier. No such nonce exists
 today, and none is needed by the current contract.
 
+Listing (`approvals_list`) records `access`, `via` and status like any other call, and deliberately
+nothing else. It is a read of the queue: who answered it, and that someone looked, is the whole
+event. The entries themselves — command text, pattern key, timing — are already reported to the
+caller by the list response itself, so copying them into a shared log would add no auditing value
+and only widen what one admin key can learn about another's conversations. No extra payload is
+needed there, and none is added.
+
 ## Tool surface
 
 Keep the advertised tool count small (models and voice degrade with huge tool lists):
