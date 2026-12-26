@@ -203,7 +203,7 @@ def _fresh_rows(db, profile: str, rows, parse, now: float):
     return out
 
 
-def _append_rows(box, db, profile: str, home, rows, parse, now: float) -> int:
+def _append_rows(box, db, profile: str, home, rows, parse, now: float, context_snapshots=None) -> int:
     """Append the fresh rows of one profile. Runs inside the caller's write transaction."""
     from . import cron_ledger
 
@@ -234,12 +234,12 @@ def _append_rows(box, db, profile: str, home, rows, parse, now: float) -> int:
             continue
         box.append_typed_event(name=RUN_SETTLED, identity=f"{profile}:{run_id}", observed_at=finished,
                                selectors={KIND: {"profile": profile, "job_id": job_id}},
-                               payload=payload, db=db)
+                               payload=payload, db=db, context_snapshot=(context_snapshots or {}).get(run_id))
         emitted += 1
     return emitted
 
 
-def ingest_profile(box, profile: str, home, now: float) -> int:
+def ingest_profile(box, profile: str, home, now: float, *, context_capture=None) -> int:
     """One bounded pass over one profile's terminal executions. Returns how many events were appended."""
     from . import cron_ledger
 
@@ -267,10 +267,33 @@ def ingest_profile(box, profile: str, home, now: float) -> int:
     def parse(value):
         return cron_ledger._parse_ts(value, tz)
 
+    snapshots = {}
+    if context_capture is not None and context_capture.remaining > 0:
+        # Sample outside the Ledger write lock: the capture checks current key scopes (key->Ledger lock
+        # order must never be reversed). The writer rechecks baseline/dedupe and exact session payload.
+        try:
+            with box._session() as db:
+                base = db.execute("SELECT 1 FROM cron_ingest_profile WHERE profile=?", (profile,)).fetchone()
+                fresh = _fresh_rows(db, profile, rows, parse, now)[-context_capture.checks:] if base and context_capture.checks else []
+            sessions = cron_ledger.session_map(home, [(str(r["job_id"]), str(r["id"])) for r, _ in fresh])
+            for row, finished in fresh:
+                if context_capture.remaining <= 0 or context_capture.checks <= 0:
+                    break
+                run_id, job_id = str(row["id"]), str(row["job_id"])
+                sid = sessions.get((job_id, run_id))
+                if not sid or row["status"] not in ("completed", "failed", "cancelled"):
+                    continue
+                payload = _payload(job_id, run_id, profile, row, parse, sid)
+                if validate_payload(payload):
+                    if snapshot := context_capture.cron(profile, home, payload):
+                        snapshots[run_id] = snapshot
+        except Exception:  # noqa: BLE001 - optional enrichment must never suppress source events
+            log.debug("cron context snapshot unavailable")
+
     with box._session() as db:
         db.execute("BEGIN IMMEDIATE")
         try:
-            emitted = _append_rows(box, db, profile, home, rows, parse, now)
+            emitted = _append_rows(box, db, profile, home, rows, parse, now, snapshots)
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
@@ -279,7 +302,7 @@ def ingest_profile(box, profile: str, home, now: float) -> int:
     return emitted
 
 
-def ingest(box, now: float | None = None) -> int:
+def ingest(box, now: float | None = None, *, context_capture=None) -> int:
     """One bounded pass over every profile; called from the existing Run Watcher tick."""
     if not enabled():
         return 0
@@ -294,7 +317,7 @@ def ingest(box, now: float | None = None) -> int:
         except Exception:  # noqa: BLE001 - an ignored or vanished profile is simply not read
             continue
         try:
-            total += ingest_profile(box, profile, home, now)
+            total += ingest_profile(box, profile, home, now, context_capture=context_capture)
         except sqlite3.Error:
             log.warning("cron events: profile %s not ingested this tick", profile, exc_info=True)
     return total

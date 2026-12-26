@@ -38,12 +38,20 @@ def brief(row: dict[str, Any], profile: str | None = None) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def open_db(profile: str, read_only: bool = True) -> Iterator[Any]:
-    home = profile_home(profile)
+def open_db(profile: str, read_only: bool = True, *, settings=None) -> Iterator[Any]:
+    if settings is not None:
+        from .context_telemetry import session_db_path
+
+        path = session_db_path(settings, profile)
+        if path is None:
+            raise ToolError("not_found", "profile store unavailable")
+        home = path.parent
+    else:
+        home = profile_home(profile)
     db_path = home / "state.db"
     if not db_path.exists():
         raise ToolError("not_found", f"profile {profile!r} has no state.db")
-    with hermes_scope(profile):
+    with hermes_scope(profile, home=home):
         try:
             from hermes_state import SessionDB
         except ImportError as exc:

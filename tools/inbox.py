@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 
 from ..adapters.inbox_store import (is_reserved_kind, MAX_KIND, MAX_REF, MAX_SOURCE, MAX_SUMMARY, NOTICE, SEVERITIES, TOKEN_RE,
                                     get_inbox)
-from ..adapters import session_queue
+from ..adapters import context_telemetry as CT, session_queue
 from ..adapters import session_meta
 from ..client_id import clean_handle
 from ..registry import ToolError
@@ -253,8 +253,9 @@ def _iso(epoch):
                                                   "older clients keep working"},
                       "client_session": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,80}$",
                                          "description": "Your session handle (session_card_set): marks your runs "
-                                                        "`yours` and drops the session_overview"}})
-def runs_active(ctx, all_keys=False, client_session=None, own_only=False):
+                                                        "`yours` and drops the session_overview"},
+                      "include_context": CT.INCLUDE_CONTEXT})
+def runs_active(ctx, all_keys=False, client_session=None, own_only=False, include_context=False):
     now = time.time()
     own = ctx.principal.id if (own_only and not all_keys) else None
     rows = get_inbox(ctx.settings).running(key_id=own, now=now)
@@ -303,6 +304,27 @@ def runs_active(ctx, all_keys=False, client_session=None, own_only=False):
         if client_session and r.get("client_session") == client_session:
             r["yours"] = True
         meta.enrich(r, session_id=r["session_id"], run_id=r["run_id"])
+    if include_context:
+        reader = CT.Reader(ctx.settings)
+        box = get_inbox(ctx.settings)
+        owners = {(r["profile"], r["run_id"]): r.get("key_id") for r in rows}
+        allowed = [r for r in mine
+                   if (owners.get((r["profile"], r["run_id"])) == ctx.principal.id or admin)
+                   and CT.session_read_allowed(ctx.registry, ctx.principal.scopes, r["profile"])]
+        for profile in dict.fromkeys(r["profile"] for r in allowed):
+            selected = [r for r in allowed if r["profile"] == profile][:reader.budget.sessions]
+            targets = CT.native_run_targets(ctx.settings, profile, [r["run_id"] for r in selected])
+            for run in selected:
+                rid = run["run_id"]
+                owner = owners.get((profile, rid))
+                # Workstream provenance is stronger than the queue's requested-session fallback.
+                proven = box.ws_node_session(profile, rid)
+                observed = targets.get(rid)
+                if proven and proven.get("session_id") and observed is None:
+                    observed = proven["session_id"]
+                sid = CT.run_session_id(box, profile, rid, owner, observed=observed) if owner else None
+                if sid and (view := reader.read(profile, sid)):
+                    run["context"] = CT.compact(view, phase="current_session")
     out = {"count": len(runs), "runs": runs,
             "note": "idle_seconds = seconds since the gateway last reported anything for the run; a high value "
                     "on a running run means no progress signal, not necessarily a problem. queue_position: 0 = "

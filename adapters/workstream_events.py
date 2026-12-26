@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -275,7 +276,7 @@ def _source_state(name: str) -> tuple[str, str] | None:
 
 
 def _append(inbox, db, *, member_kind: str, status: str, fields: dict,
-            source_id: str, observed_at: float) -> str | None:
+            source_id: str, observed_at: float, context_snapshot: dict | None = None) -> str | None:
     """File one workstream event for the member ``(NODE_KIND[member_kind], scope, ref)``, if it has one."""
     # Read in the writer transaction: late lineage reconciliation can have inserted the member
     # in this transaction, and a separate connection would not see it yet.
@@ -291,7 +292,7 @@ def _append(inbox, db, *, member_kind: str, status: str, fields: dict,
         return None
     return inbox.append_typed_event(name=UPDATED, identity=f"{ws_id}/{member_kind}:{source_id}",
                                     observed_at=observed_at, selectors={KIND: {"workstream_id": ws_id}},
-                                    payload=payload, db=db)
+                                    payload=payload, db=db, context_snapshot=context_snapshot)
 
 
 def replay_card_events(inbox, db, *, board: str, card_id: str, ws_id: str) -> None:
@@ -375,16 +376,34 @@ def project_typed(inbox, db, *, event_id: str, name: str, selectors: dict, paylo
 def project_run_terminal(inbox, db, event_row_id: int) -> str | None:
     """Project one watcher terminal row onto the workstream its run is a direct member of."""
     try:
-        row = db.execute("SELECT run_id, profile, kind, ts FROM events WHERE id=? AND origin='watcher'",
+        row = db.execute("SELECT run_id, profile, kind, ts, context_snapshot FROM events WHERE id=? AND origin='watcher'",
                          (event_row_id,)).fetchone()
         if row is None:
             return None
         status = RUN_STATE.get(row["kind"])
         if status is None or not _ident(row["run_id"]) or not _ident(row["profile"]):
             return None
+        snapshot = None
+        try:
+            if row["context_snapshot"]:
+                import json
+                from .context_events import validated_snapshot
+
+                candidate = validated_snapshot(json.loads(row["context_snapshot"]))
+                proof = db.execute(
+                    "SELECT n.session_id,n.session_proof FROM ws_nodes n JOIN workstreams w "
+                    "ON w.id=n.workstream_id AND w.owner_key_id=n.owner_key_id JOIN watches r "
+                    "ON r.run_id=n.ref AND r.profile=n.scope AND r.key_id=n.owner_key_id "
+                    "WHERE n.kind='run' AND n.scope=? AND n.ref=? AND w.expires_at>?",
+                    (row["profile"], row["run_id"], time.time())).fetchone()
+                if candidate and proof and proof["session_proof"] and proof["session_id"] == candidate["session_id"]:
+                    snapshot = candidate
+        except (ValueError, KeyError, TypeError, sqlite3.Error):
+            pass  # optional metadata cannot prevent the base projection
         return _append(inbox, db, member_kind="run", status=status,
                        fields={"profile": row["profile"], "run_id": row["run_id"]},
-                       source_id=f"{row['run_id']}:{status}", observed_at=_epoch(row["ts"], time.time()))
+                       source_id=f"{row['run_id']}:{status}", observed_at=_epoch(row["ts"], time.time()),
+                       context_snapshot=snapshot)
     except Exception:  # noqa: BLE001 - a projection must never fail the watcher's write
         log.warning("workstream projection of watcher row %s failed", event_row_id, exc_info=True)
         return None
