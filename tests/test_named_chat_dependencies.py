@@ -139,3 +139,32 @@ def test_tool_level_resolution_reports_the_adapter_error_not_a_bare_module_not_f
         _resolve_named_chat(Ctx(), "Weekly Review")
     assert err.value.code == "named_chat_unavailable"
     assert "nothing was sent" in err.value.message
+
+
+def test_an_unknown_label_is_not_found_not_adapter_error(unbooted, state_db):
+    """The selector keeps its own vocabulary when the store is readable.
+
+    Before the fix this answered `adapter_error`: the storage import failed first, and
+    `AdapterError` (a `ToolError`) fell through the bare re-raise. A caller asking for a chat that
+    does not exist must be told `named_chat_not_found`, not handed an adapter failure.
+    """
+    from hermcp.tools.chat import _resolve_named_chat
+
+    class Ctx:
+        profile = "default"
+
+    assert unbooted not in sys.path
+    with pytest.raises(ToolError) as err:
+        _resolve_named_chat(Ctx(), "Does Not Exist")
+    assert err.value.code == "named_chat_not_found"
+
+
+def test_a_readable_store_resolves_the_named_chat_for_a_send(unbooted, state_db):
+    """The happy path a send needs: the exact title resolves to its own session id."""
+    from hermcp.tools.chat import _resolve_named_chat
+
+    class Ctx:
+        profile = "default"
+
+    assert unbooted not in sys.path
+    assert _resolve_named_chat(Ctx(), "Weekly Review") == "local-cccccccccccccccc"
