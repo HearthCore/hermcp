@@ -2,7 +2,8 @@
 
 Hermes Core is not pinned by the plugin; the CI and host install whatever the Core checkout
 provides. Upstream has moved the usage-anchor helpers out of ``agent.usage_anchor`` into
-``agent.compaction.usage_anchor`` (commit 0208444, "refactor(compaction): fold ... into their owners").
+``agent.compaction.usage_anchor`` (commit 44ae71fdb, "refactor(compaction): move anchors,
+image_token_cost, usage_anchor, context_pin, context_breakdown into agent/compaction").
 Resolve the symbol from the new path first, then the old one, so the same code works against an older
 and a newer Core without a skip, a pin, or a Core change. If neither path provides it the import
 raises loudly -- silence here would hide a genuine incompatibility.
