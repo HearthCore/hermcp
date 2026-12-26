@@ -54,6 +54,45 @@ def test_bound_keys_check_with_one_profile_is_info_not_crash():
     assert rep.failed == 0
 
 
+def _direct_call(tool, /, **args):
+    """Registry call that RETURNS the error envelope instead of raising, like selftest's Rig.call."""
+    from hermcp.tools import load_all
+    r = load_all().invoke(tool, args, Principal("selftest", "selftest", Scopes(access="read")),
+                          load_settings(), None)
+    if not r["ok"]:
+        raise RuntimeError(f"{tool} -> {r['error']}")
+    return r["result"]
+
+
+def test_traversal_probe_uses_its_own_canary_and_is_cleaned_up(rig, monkeypatch):
+    """The skills_view traversal probe must prove the resolver's refusal, not depend on a host file.
+
+    It creates a throw-away skill plus an outside sentinel under the test HERMES_HOME, expects the
+    refusal to be the traversal rule (``escapes its directory``), and removes both afterwards.
+    """
+    from hermcp import selftest
+
+    rows = []
+
+    class _Rep:
+        def add(self, check, result, detail=""):
+            rows.append({"check": check, "result": result, "detail": detail})
+
+        @property
+        def failed(self):
+            return sum(1 for r in rows if r["result"] == "FAIL")
+
+    monkeypatch.setenv("HERMES_HOME", str(rig.home))
+    reg = type("R", (), {"call": staticmethod(_direct_call)})()
+    selftest.check_redaction_and_paths(_Rep(), reg)
+    by = {r["check"]: r for r in rows}
+    assert by["skills_view refuses traversal"]["result"] == "PASS", rows
+    assert by["skills_view traversal probe reached the resolver"]["result"] == "PASS", rows
+    assert by["skills_view resolves the canary skill"]["result"] == "PASS", rows
+    assert not (rig.home / "skills" / "selftest" / selftest.CANARY_SKILL).exists()
+    assert not (rig.home / "skills" / "selftest" / "outside-canary.txt").exists()
+
+
 def test_stale_hermcp_warning_in_meta(monkeypatch):
     from hermcp import meta
     monkeypatch.setattr(meta, "PROCESS_STARTED", 1_000_000_000.0)    # process started in 2001
