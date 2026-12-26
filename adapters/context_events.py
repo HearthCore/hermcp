@@ -49,6 +49,14 @@ def _timestamp(value: Any) -> bool:
         return False
 
 
+# The advertised optional per-event argument (``mcp_events.OPT_IN_KEY``) on the events above: a
+# boolean request option, not a selector key. Absent or false means no snapshot; anything else is
+# refused at subscribe instead of being coerced.
+OPT_IN_ARGUMENT_SCHEMA = {"type": "boolean",
+                          "description": "Include an optional bounded settled context snapshot; "
+                                         "requires sessions permission for the event's profile."}
+
+
 def snapshot_schema() -> dict:
     nullable_number = {"type": ["integer", "null"], "minimum": 0}
     nullable_timestamp = {"type": ["string", "null"], "format": "date-time"}

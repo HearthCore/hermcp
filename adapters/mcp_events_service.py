@@ -10,7 +10,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Callable
 
-from . import mcp_events, mcp_events_transport
+from . import context_events, mcp_events, mcp_events_transport
 from .subscriptions import bind_subscription, owner_fingerprint
 from ..registry import ToolError
 
@@ -119,17 +119,29 @@ class EventsService:
         include_context = params.get("includeContext", False)
         if type(include_context) is not bool:
             raise ValueError("includeContext must be boolean")
+        # The raw top-level includeContext stays exactly as it was. The advertised optional per-event
+        # argument (``include_context``) is a request option carried in the catalog-shaped
+        # ``arguments``; it can only add the opt-in, and only for an event that actually offers a
+        # snapshot. A label there is not a selector key, so it never reaches ``selector_keys``.
+        if typed[4]:
+            # Flat events carry the label in ``arguments``; the native run path has no eventTypes
+            # tuple, so its single event is the run event itself. Both must be honoured or refused
+            # the same way -- the run event is snapshot-capable, a plain kanban/turn label is not.
+            labelled_types = typed[2] if typed[2] is not None else (name,)
+            if any(t not in context_events.SUPPORTED for t in labelled_types):
+                raise ValueError("include_context is not supported for these event types")
+            include_context = True
         delivery = params.get("delivery")
         now = self.clock()
-        if typed is None:
+        if typed[0] is None:
             run_id, profile = args["run_id"], args["profile"]
             watch = self.inbox.get_watch(run_id)
             if (not watch or watch.get("run_id") != run_id or watch.get("profile") != profile
                     or watch.get("key_id") != record.id or watch.get("expires_at", 0) <= now):
                 raise PermissionError("run is not an owned watch")
         else:
-            kind, keys, types, definition = typed
-            self._require_lifecycle(record, types, keys)
+            kind, keys, types, definition, _ = typed
+            self._require_lifecycle(record, types or (), keys)
             if not mcp_events.authorized(definition.authorize_subscribe, self.inbox, record, keys, types, now):
                 raise PermissionError("selector is not authorized")
         if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
@@ -169,13 +181,13 @@ class EventsService:
         if fresh is None or not hmac.compare_digest(owner_fingerprint(fresh.hash), generation) or expires_at <= now:
             raise PermissionError("subscription authorization expired or changed")
         try:
-            if typed is None:
+            if typed[0] is None:
                 if not bind_subscription(self.inbox, fresh, run_id=args["run_id"], profile=args["profile"],
                                          callback_url=canonical, signing_secret=secret, expires_at=expires_at,
                                          subscription_id=sub_id, now=now, include_context=include_context):
                     raise PermissionError("subscription authorization changed")
             else:
-                kind, keys, types, definition = typed
+                kind, keys, types, definition, _ = typed
                 self._require_lifecycle(fresh, types, keys)
                 if not mcp_events.authorized(definition.authorize_subscribe, self.inbox, fresh, keys, types, now):
                     raise PermissionError("subscription authorization changed")
@@ -196,7 +208,7 @@ class EventsService:
             raise PermissionError("events scope required")
         if not isinstance(params, dict):
             raise ValueError("invalid event parameters")
-        name, args, _ = self._selection(record, params)
+        name, args, _typed = self._selection(record, params)
         delivery = params.get("delivery")
         if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
             raise ValueError("webhook delivery required")
@@ -207,28 +219,44 @@ class EventsService:
 
     @staticmethod
     def _selection(record, params):
+        """``(name, arguments, typed)``; ``typed`` is ``(kind, keys, types, definition, labelled)``.
+
+        ``labelled`` only records whether the request carried the advertised optional per-event
+        argument ``include_context`` (see ``mcp_events.selector_labels``). It is a request option: it
+        never enters the selector, the subscription identity or the filed-event mapping.
+        """
         name, args = params.get("name"), params.get("arguments")
         kind = mcp_events.flat_selector_kind(name, args)
+        # The label travels inside the catalog-shaped arguments; drop it before it can be a key.
+        # A malformed label (non-boolean) is refused here rather than coerced.
+        labels = mcp_events.selector_labels(args) if isinstance(args, dict) else (args, False)
+        if labels is None:
+            raise ValueError("unsupported event or arguments")
+        argued, labelled = labels
         if kind and "selector" not in params and "eventTypes" not in params:
             # Same identity, authorization, storage and revocation as the typed request.
-            params = {"selector": {"kind": kind, "keys": dict(args)}, "eventTypes": [name]}
+            params = {"selector": {"kind": kind, "keys": argued}, "eventTypes": [name]}
         if "selector" in params or "eventTypes" in params:
             selector, types = params.get("selector"), params.get("eventTypes")
             if ("name" in params or "arguments" in params or not isinstance(selector, dict)
                     or set(selector) != {"kind", "keys"} or not isinstance(types, list)):
                 raise ValueError("exact selector and explicit eventTypes required")
             kind, keys = selector["kind"], selector["keys"]
+            # The raw selector slot is semantic: a label there is not what the catalog advertises.
+            if mcp_events.OPT_IN_KEY in keys:
+                raise ValueError("unsupported selector or event types")
             definition = mcp_events.validated_selector(kind, keys, types)
             types = tuple(sorted(set(types)))
-            return None, {"selector": selector, "eventTypes": types}, (kind, keys, types, definition)
-        if name != mcp_events.RUN_SETTLED or not isinstance(args, dict) or set(args) != {"run_id", "profile"}:
+            return None, {"selector": {"kind": kind, "keys": keys}, "eventTypes": types}, (
+                kind, keys, types, definition, labelled)
+        if name != mcp_events.RUN_SETTLED or set(argued) != {"run_id", "profile"}:
             raise ValueError("unsupported event or arguments")
         run_id, profile = args["run_id"], args["profile"]
         if not isinstance(run_id, str) or not isinstance(profile, str) or not record.scopes.profile_allowed(profile):
             raise PermissionError("event arguments are not authorized")
         mcp_events._identifier(run_id)
         mcp_events._identifier(profile)
-        return name, args, None
+        return name, argued, (None, argued, None, None, labelled)
 
     @staticmethod
     def _callback_url(url):
