@@ -252,13 +252,17 @@ class _Handler(socketserver.StreamRequestHandler):
         else:
             resp = handle_request(req)
             if req.get("op") in ("list", "answer") and self.audit is not None:
+                # Same record shape as a tool call, from this local socket too. `session_key` and
+                # `request_id` are identifiers a reader needs to follow one approval; both are masked and
+                # truncated, and the chosen option is not recorded at all.
                 try:
                     self.audit.write(key_id=str(req.get("key_id", "?"))[:40], key_name="bridge",
                                      tool=f"bridge.{req['op']}",
-                                     args={k: req.get(k) for k in ("session_key", "request_id", "choice")},
+                                     args={k: req.get(k) for k in ("session_key", "request_id")},
                                      profile=None, status="ok" if resp.get("ok") else "error",
-                                     duration_ms=0.0, detail=str(resp.get("error", ""))[:200])
-                except OSError:
+                                     duration_ms=0.0, detail=str(resp.get("error", "")) or "",
+                                     meta={"via": "approvals_bridge", "access": "approvals"})
+                except Exception:  # noqa: BLE001 - the socket answer must never depend on the audit sink
                     pass
         self.wfile.write((json.dumps(resp, default=str) + "\n").encode())
 

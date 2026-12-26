@@ -54,8 +54,9 @@ hermes hermcp keys revoke <id> --delete
 ```
 
 Every call is appended to `~/.hermes/plugin-data/hermcp/audit.jsonl` with key id, tool name,
-profile, duration and outcome. Secret-flagged tools are redacted entirely. Values never
-enter the log.
+profile, duration, access class, the door it came through and the argument *names* — never the
+values. Secret-flagged tools record no argument names at all. Free text in a record is fully
+masked; a failed audit sink drops the record and leaves at most one bounded diagnostic.
 
 ### Admin token and scopes at a glance
 

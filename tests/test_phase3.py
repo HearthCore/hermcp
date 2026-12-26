@@ -306,7 +306,11 @@ def test_admin_key_with_the_flag_may_answer_always_when_the_request_offers_it(br
     assert ok and r["resolved"] == 1 and r["choice"] == "always"
     assert bridge_app.fake.resolved == [("tg:456", "always", "r2", None)]
     granted = [x for x in bridge_app.audit.tail(100) if x["tool"] == "approvals_answer"]
-    assert granted and granted[-1]["args"]["choice"] == "always"            # the permanent grant is on record
+    # The record names the fields that let a reader follow the grant (which pending item, which option
+    # was asked for) but carries none of their values: no bare `args` object, and the chosen option
+    # itself never appears in the line.
+    assert granted and {"session_key", "request_id", "choice"} <= set(granted[-1]["arg_keys"])
+    assert "args" not in granted[-1] and "always" not in json.dumps(granted[-1])
     assert granted[-1]["key_name"] == "admin"
 
 

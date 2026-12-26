@@ -473,8 +473,10 @@ def test_secret_set_needs_write_access_and_the_secrets_write_scope(rig):
 def test_secret_set_keeps_the_value_out_of_the_audit_log(rig):
     rig.ok("secret_set", name="ACME_API_KEY", value=SECRET)
     rec = [x for x in rig.audit_lines() if x["tool"] == "secret_set"][0]
-    assert rec["args"] == {} and rec["status"] == "ok"
-    assert SECRET not in rig.audit.path.read_text()
+    # A secrets-class call records no argument names at all, so neither the variable nor the value leaks.
+    assert rec["arg_keys"] == [] and "args" not in rec and rec["status"] == "ok"
+    log = rig.audit.path.read_text()
+    assert SECRET not in log
 
 
 # ---- secret_list -------------------------------------------------------------------------------

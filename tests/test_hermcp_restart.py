@@ -1,6 +1,7 @@
 """hermcp_restart: plan / dry_run / confirm, rate limit, scope, audit. systemd-run is mocked; nothing restarts."""
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
@@ -148,7 +149,8 @@ def test_audit_entry_is_written_and_has_no_secrets(happ, mocked, tmp_path):
     audit = AuditLog(tmp_path / "audit.jsonl")
     assert _call(happ, {"confirm": True}, audit=audit)["ok"]
     recs = audit.tail(5, tool="hermcp_restart")
-    assert recs and recs[0]["status"] == "ok" and recs[0]["args"] == {"confirm": True}
+    assert recs and recs[0]["status"] == "ok" and recs[0]["arg_keys"] == ["confirm"]
+    assert "args" not in recs[0] and "confirm" not in json.dumps(recs[0]).replace('"confirm"', '')  # no value
     assert "sk-" not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
 
 

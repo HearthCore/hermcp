@@ -81,9 +81,15 @@ MCP client ──HTTPS──> Pangolin (mcp.example.com/mcp) ──> hermcp serv
 
 ## Audit
 
-Append-only JSONL `plugin-data/hermcp/audit.jsonl`: ts, key_id, key_name, tool, args
-(secret-like fields redacted), profile, result status, duration. Read tool `audit_tail`
-(admin).
+Append-only JSONL `plugin-data/hermcp/audit.jsonl`, one record per call from every entry point
+(`tools/call`, `POST /inbox`, `hermes_call`, the approvals bridge): ts, key_id, key_name, tool,
+arg_keys, profile, status, duration_ms, access, via, dry_run — plus `client`, `client_session` and
+`detail` when they apply. `arg_keys` lists the argument *names* only, so a record says which
+operation ran and never carries its payload; a tool flagged `secrets` records no argument names at
+all. Every string is fully masked by the diagnostic masker, and a failed sink drops the record with
+at most one bounded diagnostic per window — auditing never changes the outcome of the call it
+audits. Meta tools are not audited (they are advertised to every scoped key; the call they dispatch
+is recorded once, at the tool that ran). Read tool `audit_tail` (admin).
 
 ## Tool surface
 

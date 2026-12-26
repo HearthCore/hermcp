@@ -177,7 +177,11 @@ class Registry:
         tool = self.tools.get(name)
         profile: str | None = None
         status, detail = "ok", ""
+        dry = False                          # set once the tool's class allows it; a refused call stays False
+        audit_meta: dict[str, Any] = {}     # fixed facts of this call's path, filled as the gate decides them
         try:
+            if tool is not None:
+                audit_meta["access"] = tool.access
             if tool is None:
                 raise ToolError("unknown_tool", f"unknown tool {name!r}")
             ok, why = principal.scopes.tool_allowed(tool)
@@ -234,23 +238,33 @@ class Registry:
             # same rendered JSON — the server sends one content block per call (`server.call_tool`)
             return {"ok": True, "result": result, **({"meta": out_meta} if out_meta else {})}
         except ToolError as exc:
-            status, detail = exc.code, exc.message
+            # The error *code* is the record's detail. The message stays in the client's response only: it
+            # names scoped resources ("profile 'x' not in key scope", a list of allowed profiles), which is
+            # text the caller is entitled to and the log does not need.
+            status, detail = exc.code, ""
             return {"ok": False, "error": {"code": exc.code, "message": redact_text(exc.message),
                                            **redact(exc.extra, "", strict=True)}}
         except Exception as exc:  # noqa: BLE001 - adapters must never crash the server
-            status, detail = "internal_error", f"{type(exc).__name__}: {exc}"
-            return {"ok": False, "error": {"code": "internal_error", "message": redact_text(detail)}}
+            status, detail = "internal_error", f"{type(exc).__name__}"
+            return {"ok": False, "error": {"code": "internal_error", "message": redact_text(f"{type(exc).__name__}: {exc}")}}
         finally:
             _meta.end(col_token)
             if audit is not None and not (tool and tool.meta):
-                logged = {} if (tool and tool.secrets) else args
+                # Fixed facts about this call's path, so every entry point (`tools/call`, `POST /inbox`,
+                # `hermes_call`, a bridge) writes the same record shape. Booleans and a small vocabulary
+                # only; `AuditLog.build` keeps a closed allowlist over these keys.
+                # Argument VALUES stay out of a secrets-class record by policy and out of every other record
+                # by shape: `AuditLog.write` records argument names only (see audit.py).
+                path_meta = {**audit_meta, "via": via or "tools_call", "dry_run": dry}
+                args_meta = args if audit.wants_arg_keys(tool) else {}
                 try:
                     audit.write(key_id=principal.id, key_name=principal.name,
-                                tool=name if tool else f"?{name}"[:80], args=logged, profile=profile,
+                                tool=name if tool else f"?{name}"[:80], args=args_meta, profile=profile,
                                 status=status, duration_ms=(time.monotonic() - t0) * 1000,
-                                detail=(f"via={via} " if via else "") + detail,
-                                client=principal.client, client_session=clean_handle(args.get("client_session")) or "")
-                except OSError:
+                                detail=detail,
+                                client=principal.client, client_session=clean_handle(args.get("client_session")) or "",
+                                meta=path_meta)
+                except Exception:  # noqa: BLE001 - auditing never changes the outcome of the call it audits
                     pass
 
 
