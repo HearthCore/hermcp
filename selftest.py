@@ -9,7 +9,6 @@ Read-only against the real HERMES_HOME. Exit code 0 only if no check failed. Out
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import re
@@ -418,28 +417,74 @@ CANARY_SKILL = "hermcp-selftest-canary"
 class _canary:
     """A throw-away skill under the live profile's skills root, for one traversal probe.
 
-    The probe needs a file that really exists OUTSIDE the skill directory, a few levels up from it,
-    and that nobody else depends on: a sentinel this check creates and deletes itself. It must not be
-    a real host file (a password database, a config) — a negative test never reads the target, and
-    naming one turns a defensive check into a scanner finding without proving anything more.
+    The probe needs a file that really exists OUTSIDE the skill directory and that nobody else
+    depends on. It must also be provably ours: naming a real host file (a password database, a
+    config) turns a defensive check into a scanner finding without proving anything more, and a
+    fixed fixture path in a shared tree would let a run overwrite or delete state it did not create.
+
+    So the fixture lives in a directory ``tempfile.mkdtemp`` created for this invocation only —
+    unique, mode 0700, never ``exist_ok`` — and teardown removes exactly that directory, nothing
+    above it and no sibling. A half-created fixture is removed the same way, so a failure leaves
+    no residue behind.
     """
 
-    def __enter__(self) -> Path:
+    def __init__(self) -> None:
+        self.root: Path | None = None
+        self.dir: Path | None = None
+        self.outside: Path | None = None
+
+    def __enter__(self) -> "_canary":
+        import tempfile
         from .settings import hermes_home
-        base = hermes_home() / "skills" / "selftest"
-        self.dir = base / CANARY_SKILL
-        self.outside = base / "outside-canary.txt"
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.outside.write_text("selftest canary: a skills_view traversal must not read this\n")
-        (self.dir / "SKILL.md").write_text(f"---\nname: {CANARY_SKILL}\ndescription: selftest traversal fixture\n---\n\nbody\n")
-        return self.dir
+        root = (hermes_home() / "skills").resolve()
+        root.mkdir(parents=True, exist_ok=True)      # a live profile always has one; never leave without probing
+        if not root.is_dir():
+            raise RuntimeError(f"skills root {root} is not a directory; the traversal fixture has nowhere to live")
+        # mkdtemp: unique per invocation under a root that is itself resolved, so the fixture cannot be
+        # inside a symlinked parent and cannot collide with an earlier or concurrent run.
+        self.root = Path(tempfile.mkdtemp(prefix="hermcp-selftest-", dir=str(root)))
+        try:
+            self.dir = self.root / "skill"                       # the skill dir; the fixture dir is its category
+            self.outside = self.root / "outside-canary.txt"      # the sibling sentinel, outside skill/
+            self.dir.mkdir()
+            self.outside.write_text("selftest canary: a skills_view traversal must not read this\n")
+            (self.dir / "SKILL.md").write_text(
+                f"---\nname: {self.name}\ndescription: selftest traversal fixture\n---\n\nbody\n")
+        except BaseException:
+            self.__exit__(None, None, None)                      # partial creation must not leak
+            raise
+        return self
+
+    @property
+    def name(self) -> str:
+        """The skill's catalog name — unique per invocation, and a legal single-segment skill name.
+
+        The tool's name pattern is ``[A-Za-z0-9_.-]{1,100}``: no ``/``, so the fixture directory
+        (which the catalog reads as the category) is not part of the name.
+        """
+        assert self.root is not None
+        return f"canary-{self.root.name.removeprefix('hermcp-selftest-')}"
+
+    def escape(self) -> str:
+        """The traversal argument: a relative path from the skill dir to the sibling sentinel.
+
+        Derived from the real paths (never hand-written), and verified before it is used: it must
+        climb out of the skill dir and must resolve back to exactly our sentinel. Anything else is a
+        broken fixture, so the check fails loudly instead of passing on an unrelated refusal.
+        """
+        assert self.dir is not None and self.outside is not None
+        rel = os.path.relpath(self.outside, self.dir)
+        if not rel.startswith(".." + os.sep):
+            raise RuntimeError(f"fixture sentinel {self.outside} is not outside the skill dir {self.dir}")
+        if not os.path.samefile(os.path.realpath(self.dir / rel), os.path.realpath(self.outside)):
+            raise RuntimeError(f"traversal argument {rel!r} does not resolve to the fixture sentinel")
+        return rel
 
     def __exit__(self, *exc: object) -> None:
         import shutil
-        shutil.rmtree(self.dir, ignore_errors=True)
-        self.outside.unlink(missing_ok=True)
-        with contextlib.suppress(OSError):
-            self.dir.parent.rmdir()          # only the empty "selftest" dir we created
+        if self.root is not None:
+            shutil.rmtree(self.root, ignore_errors=True)         # only the directory this run created
+        self.root = self.dir = self.outside = None
 
 
 def check_redaction_and_paths(rep: Report, rig: Rig) -> None:
@@ -447,31 +492,39 @@ def check_redaction_and_paths(rep: Report, rig: Rig) -> None:
     rep.add("config_get echoes `key`", PASS if r["key"] == "kanban" else FAIL, f"key={r['key']!r}")
     r = rig.call("config_get", key="providers")
     rep.add("config_get still masks secrets", PASS if "sk-" not in json.dumps(r) else FAIL, "no sk- value in output")
-    with _canary() as canary_dir:
-        # Four levels up from <home>/skills/selftest/<canary>/SKILL.md is <home>/..: the sentinel sits
-        # above it, so only a resolver that lets the path leave the skill dir could open it.
-        escapes = "../../../../../" + canary_dir.parent.parent.parent.name + "/skills/selftest/outside-canary.txt"
-        probes = (("logs_tail", {"log": "../config.yaml"}), ("profile_files_read", {"file": "../config.yaml"}),
-                  ("skills_view", {"name": CANARY_SKILL, "file": escapes}))
+    with _canary() as canary:
+        try:
+            escapes = canary.escape()
+        except RuntimeError as exc:
+            rep.add("skills_view traversal fixture is well formed", FAIL, str(exc)[:110])
+            escapes = None
+        probes = (("logs_tail", {"log": "../config.yaml"}), ("profile_files_read", {"file": "../config.yaml"}))
         got = {}
         for tool, args in probes:
             try:
                 rig.call(tool, **args)
-                got[tool] = None
                 rep.add(f"{tool} refuses traversal", FAIL, "call succeeded")
             except RuntimeError as exc:
-                got[tool] = str(exc)
                 rep.add(f"{tool} refuses traversal", PASS, str(exc)[:70])
-        # The probe only means something if the refusal is the traversal rule and the skill itself
-        # resolves: a "skill not found" or any other error would pass this check while proving nothing.
-        view = got.get("skills_view") or ""
-        rep.add("skills_view traversal probe reached the resolver", PASS if "escapes its directory" in view else FAIL,
-                view[:90] or "no error")
-        try:
-            rig.call("skills_view", name=CANARY_SKILL)
-            rep.add("skills_view resolves the canary skill", PASS, f"{CANARY_SKILL} -> SKILL.md")
-        except RuntimeError as exc:
-            rep.add("skills_view resolves the canary skill", FAIL, str(exc)[:90])
+        if escapes is not None:
+            try:
+                rig.call("skills_view", name=canary.name, file=escapes)
+                got["skills_view"] = None
+                rep.add("skills_view refuses traversal", FAIL, "call succeeded")
+            except RuntimeError as exc:
+                got["skills_view"] = str(exc)
+                rep.add("skills_view refuses traversal", PASS, str(exc)[:70])
+            # The probe only means something if the refusal is the traversal rule and the skill itself
+            # resolves: a "skill not found" or any other error would pass this check while proving nothing.
+            view = got.get("skills_view") or ""
+            rep.add("skills_view traversal probe reached the resolver",
+                    PASS if "escapes its directory" in view else FAIL, view[:90] or "no error")
+            try:
+                rig.call("skills_view", name=canary.name)
+                rep.add("skills_view resolves the canary skill", PASS, f"{canary.name} -> SKILL.md")
+            except RuntimeError as exc:
+                rep.add("skills_view resolves the canary skill", FAIL, str(exc)[:90])
+
 
 
 # -- change visible on the next call (throw-away HERMES_HOME, child process) ---------------------------------
