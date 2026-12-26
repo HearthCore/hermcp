@@ -15,10 +15,9 @@ from types import SimpleNamespace
 import pytest
 from starlette.testclient import TestClient
 
-from hermcp.adapters import context_events as CE, kanban_events, mcp_events
+from hermcp.adapters import context_events as CE, mcp_events
 from hermcp.adapters.inbox_store import Inbox
 from hermcp.adapters.mcp_events_service import EventsService
-from hermcp.adapters.mcp_events_worker import DeliveryWorker
 from hermcp.keys import KeyStore
 from hermcp.scopes import Scopes
 
@@ -112,7 +111,8 @@ def test_catalog_advertises_the_optional_argument_where_a_snapshot_exists(env):
 def test_labelled_request_is_stored_as_the_same_opt_in_subscription(env, name, kind, keys):
     # The advertised per-event argument travels in the catalog-shaped ``arguments``; the raw
     # ``selector.keys`` slot stays semantic, so the label is only accepted in the argued slot.
-    make = lambda k: flat(name, k)
+    def make(k):
+        return flat(name, k)
     first = env.rpc("events/subscribe", make(keys))
     second = env.rpc("events/subscribe", make({**keys, "include_context": True}))
     assert "result" in first and "result" in second, (first, second)
