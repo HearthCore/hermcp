@@ -306,8 +306,13 @@ def test_admin_key_with_the_flag_may_answer_always_when_the_request_offers_it(br
     assert ok and r["resolved"] == 1 and r["choice"] == "always"
     assert bridge_app.fake.resolved == [("tg:456", "always", "r2", None)]
     granted = [x for x in bridge_app.audit.tail(100) if x["tool"] == "approvals_answer"]
-    assert granted and granted[-1]["args"]["choice"] == "always"            # the permanent grant is on record
-    assert granted[-1]["key_name"] == "admin"
+    # The permanent grant IS on the record: the decision is the one thing an audit reader must be able to
+    # reconstruct. It is a fixed option name, not caller text, so recording it cannot widen what is stored.
+    assert granted and granted[-1]["decision"] == "always"
+    assert granted[-1]["key_name"] == "admin" and granted[-1]["status"] == "ok"
+    # What must NOT be on the record: an opaque handle of someone's conversation, and any free-form text.
+    assert {"session_key", "request_id"} & set(granted[-1]["arg_keys"]) == set()
+    assert "args" not in granted[-1] and "tg:456" not in json.dumps(granted[-1]) and "r2" not in granted[-1]["arg_keys"]
 
 
 def test_bridge_still_refuses_always_when_the_request_does_not_offer_it(bridge_app):

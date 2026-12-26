@@ -200,7 +200,11 @@ def test_admin_only_and_audited(rig, happ):
     assert not ok
     rig.call("cron_model_set", job_id="p1", unpin=True)
     log = happ.audit.path.read_text()
-    assert "cron_model_set" in log and "p1" in log and S not in log
+    # The job id is an argument value, so it stays out of the log by design; what the record keeps is the
+    # operation and the shape of the call.
+    assert "cron_model_set" in log and "p1" not in log and S not in log
+    rec = [r for r in happ.audit.tail(50) if r["tool"] == "cron_model_set"][-1]
+    assert rec["arg_keys"] == ["job_id", "unpin"] and rec["status"] == "ok"
 
 
 def test_cron_edit_no_longer_carries_the_model_route(rig, happ):
