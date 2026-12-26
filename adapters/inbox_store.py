@@ -1070,7 +1070,12 @@ class Inbox:
                 old = db.execute("SELECT id FROM subscriptions WHERE run_id=? AND owner_key_id=?",
                                  (run_id, owner_key_id)).fetchone()
                 if old and old["id"] != subscription_id:
-                    raise ToolError("subscription_conflict", "owner already has a subscription for this run")
+                    # The same owner re-subscribing the same run is one logical subscription: the
+                    # connector mints a fresh callback URL per attempt, so the derived id changes
+                    # each time. Adopt the existing id so the upsert rotates callback/secret/expiry
+                    # (and include_context) on that single row instead of rejecting a legitimate
+                    # refresh as a conflict. Identity stays (run_id, owner_key_id): still one row.
+                    subscription_id = old["id"]
             old = db.execute("SELECT owner_key_id,selector_kind,selector_keys,event_types FROM subscriptions WHERE id=?",
                              (subscription_id,)).fetchone()
             if old and tuple(old) != (owner_key_id, selector_kind, keys_json, types_json):

@@ -77,8 +77,7 @@ def bind_subscription(store, record, *, run_id: str, profile: str, callback_url:
     if ("inbox" not in record.scopes.toolsets and "*" not in record.scopes.toolsets or
             any(name in record.scopes.deny_tools for name in ("inbox_poll", "events/list", "events/subscribe"))):
         return False
-    store.upsert_subscription(subscription_id=subscription_id, run_id=run_id, profile=profile,
-                              owner_key_id=record.id, key_fingerprint=owner_fingerprint(record.hash),
-                              callback_url=callback_url, signing_secret=signing_secret,
-                              expires_at=expires_at, now=now, include_context=include_context)
-    return True
+    return store.upsert_subscription(subscription_id=subscription_id, run_id=run_id, profile=profile,
+                                     owner_key_id=record.id, key_fingerprint=owner_fingerprint(record.hash),
+                                     callback_url=callback_url, signing_secret=signing_secret,
+                                     expires_at=expires_at, now=now, include_context=include_context)

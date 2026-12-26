@@ -282,6 +282,11 @@ def run_rig(home, monkeypatch):
         assert "error" not in resp, resp
         return resp["result"]
 
+    def raw_rpc(method, params, bearer=token):
+        # Full JSON-RPC envelope, for negative tests that assert a specific error code.
+        return client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                           headers={"Authorization": f"Bearer {bearer}"}).json()
+
     def rows():
         from hermcp.adapters.inbox_store import get_inbox
 
@@ -294,8 +299,8 @@ def run_rig(home, monkeypatch):
         return {"run_id": RID, "session_id": sid, "status": "completed",
                 "admission_id": admission_id, "execution_generation": generation, **extra}
 
-    return SimpleNamespace(app=app, key=key, token=token, narrow_token=narrow_token, rpc=rpc, sent=sent,
-                           rows=rows, home=home, post=post, status=status)
+    return SimpleNamespace(app=app, key=key, token=token, narrow_token=narrow_token, rpc=rpc, raw_rpc=raw_rpc,
+                           sent=sent, rows=rows, home=home, post=post, status=status)
 
 
 def _drain(worker):
@@ -486,3 +491,86 @@ def test_reject_diagnostic_file_retention_is_bounded(tmp_path):
         sink(p, {"selector": "bad"}, ValueError("unsupported selector or event types"))
     lines = path.read_text().splitlines()
     assert len(lines) == limit  # trimmed to the newest EVENTS_REJECT_MAX_LINES lines
+
+
+# -- native compatibility: re-subscribe the same run with a fresh callback URL (real Dot shape) --
+
+def test_resubscribe_same_run_with_fresh_callback_and_opt_in_updates_one_row(run_rig):
+    """The exact live Dot ingress: plain sub on one callback, then the opt-in on a NEW callback URL.
+
+    The connector mints a fresh callback URL per attempt, so the derived id changes. The same owner
+    re-subscribing the same run is one logical subscription: it must update that row (fresh callback,
+    include_context flipped on) and return its existing id -- never a "conflicts" rejection.
+    """
+    from hermcp.adapters.inbox_store import get_inbox
+
+    get_inbox(run_rig.app.settings).add_watch(run_id=RID, profile="default", session_id=SID,
+                                              key_id=run_rig.key.id, key_name=run_rig.key.name)
+    keys = {"run_id": RID, "profile": "default"}
+    plain = run_rig.rpc("events/subscribe", flat(RUN, keys))
+    opt_in = run_rig.rpc("events/subscribe",
+                         flat(RUN, {**keys, "include_context": True},
+                              delivery={**DELIVERY, "url": "https://callback.example/fresh"}))
+    assert plain["id"] == opt_in["id"]          # same logical subscription, same id
+    rows = run_rig.rows()
+    assert len(rows) == 1                        # still exactly one row for the run+owner
+    assert rows[0]["include_context"] == 1
+    assert rows[0]["callback_url"] == "https://callback.example/fresh"
+
+
+def test_omitted_top_level_includeContext_never_manufactures_a_conflict(run_rig):
+    """No top-level includeContext in the request: the opt-in must not be read as a conflict."""
+    from hermcp.adapters.inbox_store import get_inbox
+
+    get_inbox(run_rig.app.settings).add_watch(run_id=RID, profile="default", session_id=SID,
+                                              key_id=run_rig.key.id, key_name=run_rig.key.name)
+    # Top-level includeContext absent entirely; only the argued include_context:true.
+    body = flat(RUN, {"run_id": RID, "profile": "default", "include_context": True})
+    assert "includeContext" not in body
+    res = run_rig.rpc("events/subscribe", body)
+    assert isinstance(res["id"], str)
+    assert run_rig.rows()[0]["include_context"] == 1
+
+
+def test_explicit_top_level_and_argued_conflict_still_fails_closed(run_rig):
+    """Explicit contradiction (top-level includeContext vs argued include_context) rejects."""
+    from hermcp.adapters.inbox_store import get_inbox
+
+    get_inbox(run_rig.app.settings).add_watch(run_id=RID, profile="default", session_id=SID,
+                                              key_id=run_rig.key.id, key_name=run_rig.key.name)
+    keys = {"run_id": RID, "profile": "default"}
+    # top-level true + argued false -> closed
+    r1 = run_rig.raw_rpc("events/subscribe", flat(RUN, {**keys, "include_context": False}, includeContext=True))
+    assert r1["error"]["code"] == -32602
+    # top-level false + argued true -> closed
+    r2 = run_rig.raw_rpc("events/subscribe", flat(RUN, {**keys, "include_context": True}, includeContext=False))
+    assert r2["error"]["code"] == -32602
+
+
+def test_restricted_key_real_delivery_carries_no_snapshot(run_rig):
+    """A restricted key opts in on a real run; the delivered payload still carries no snapshot.
+
+    This is delivery-level privacy, not just the capture gate: the worker builds the actual webhook
+    body for the restricted key and it must contain no context_snapshot even though include_context
+    was stored as 1 (the key lacks the sessions permission that produces a snapshot).
+    """
+    from hermcp.adapters.inbox_store import get_inbox
+    from hermcp.adapters.run_watcher import RunWatcher
+
+    # The watch must belong to the restricted key for it to be allowed to subscribe.
+    narrow_key = run_rig.app.keystore.get(
+        [r for r in run_rig.app.keystore.list() if r.name == "narrow"][0].id)
+    get_inbox(run_rig.app.settings).add_watch(run_id=RID, profile="default", session_id=SID,
+                                              key_id=narrow_key.id, key_name=narrow_key.name)
+    res = run_rig.rpc("events/subscribe", flat(RUN, {"run_id": RID, "profile": "default",
+                                                     "include_context": True}),
+                      bearer=run_rig.narrow_token)
+    assert isinstance(res["id"], str)
+    assert run_rig.rows()[0]["include_context"] == 1
+    status = run_rig.status()
+    assert RunWatcher(run_rig.app.settings, fetch=lambda p, r: (200, status),
+                      keystore=run_rig.app.keystore).tick() == 1
+    _drain(run_rig.app.delivery_worker)
+    [data] = [d for d, _, _ in run_rig.sent]
+    assert "context_snapshot" not in data["data"]          # real delivery: no snapshot for a restricted key
+    assert set(data["data"]) == {"run_id", "profile", "status"}

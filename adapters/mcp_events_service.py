@@ -205,10 +205,15 @@ class EventsService:
             raise PermissionError("subscription authorization expired or changed")
         try:
             if typed[0] is None:
-                if not bind_subscription(self.inbox, fresh, run_id=args["run_id"], profile=args["profile"],
-                                         callback_url=canonical, signing_secret=secret, expires_at=expires_at,
-                                         subscription_id=sub_id, now=now, include_context=include_context):
+                # bind_subscription returns the stored subscription id (it may adopt an existing
+                # row when the same owner re-subscribes the same run with a fresh callback URL), so
+                # the id we return to the client is the one actually persisted.
+                bound = bind_subscription(self.inbox, fresh, run_id=args["run_id"], profile=args["profile"],
+                                          callback_url=canonical, signing_secret=secret, expires_at=expires_at,
+                                          subscription_id=sub_id, now=now, include_context=include_context)
+                if not bound:
                     raise PermissionError("subscription authorization changed")
+                sub_id = bound
             else:
                 kind, keys, types, definition, _ = typed
                 self._require_lifecycle(fresh, types, keys)

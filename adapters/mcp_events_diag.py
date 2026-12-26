@@ -22,7 +22,7 @@ REASONS = frozenset({
     "include_context_not_bool", "include_context_conflict", "include_context_shape",
     "includeContext_not_bool", "delivery_not_webhook", "ttl_invalid",
     "run_not_owned_watch", "selector_not_authorized", "events_scope_required",
-    "callback_invalid", "secret_invalid", "conflict", "other",
+    "callback_invalid", "secret_invalid", "conflict", "subscription_identity_conflict", "other",
 })
 
 # Type labels only -- never the value. bool is checked before int because bool is an int subclass.
@@ -111,6 +111,7 @@ def categorise(reason: str) -> str:
         ("ttlMs", "ttl_invalid"),
         ("run is not an owned watch", "run_not_owned_watch"),
         ("selector is not authorized", "selector_not_authorized"),
+        ("conflicts with an existing run subscription", "subscription_identity_conflict"),
         ("invalid HTTPS callback", "callback_invalid"),
         ("secret", "secret_invalid"),
         ("conflict", "conflict"),
