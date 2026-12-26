@@ -218,7 +218,7 @@ def _identity(row) -> tuple:
 def _read(store, path: Path, sid: str, budget: Budget, now: float, *,
           generation: int | None = None, allow_ended: bool = False) -> dict[str, Any] | None:
     from persistence.conversation.messages import ConversationRequest
-    from agent.usage_anchor import anchored_reading
+    from .hermes_compat import anchored_reading
 
     row = store.sessions.get(sid)
     if (row is None or row.session_id != sid
