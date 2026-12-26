@@ -205,7 +205,7 @@ def _seed(home, *, sid=SID, route=ROUTE, window=100_000, event_changes=None, pro
     from dataclasses import replace
 
     from agent.prompt_cache_clock import CacheEvent, event_to_json
-    from agent.usage_anchor import capture_usage_anchor
+    from hermcp.adapters.hermes_compat import capture_usage_anchor
     from persistence.conversation.messages import ConversationRequest, NewMessage
     from persistence.conversation.sessions import NewSession
     from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta
