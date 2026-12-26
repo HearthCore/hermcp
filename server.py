@@ -184,7 +184,7 @@ class HermcpApp:
         self.watcher = None
         if settings.inbox_watcher:
             from .adapters.run_watcher import RunWatcher
-            self.watcher = RunWatcher(settings)
+            self.watcher = RunWatcher(settings, keystore=keystore)
         self.app = Starlette(routes=routes, lifespan=self._lifespan)
 
     @contextlib.asynccontextmanager

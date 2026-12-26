@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 
-from ..adapters import approval_ledger, hapi, named_chats, run_session, session_queue
+from ..adapters import approval_ledger, context_telemetry as CT, hapi, named_chats, run_session, session_queue
 from ..adapters.inbox_store import WS_ID_PATTERN, get_inbox
 from ..adapters.run_approval import pending_approval
 from ..adapters.served import annotate, reachable, require_served
@@ -265,11 +265,11 @@ def _bind_run(box, ws_id, ctx, run_id, session_id, scope) -> dict:
                                        "description": "Seconds to wait for the answer (0 = return at once, max 20). "
                                                       "Long tasks: leave at 0 and read the result later."},
                       "model": MODEL, "provider": PROVIDER, "model_options": MODEL_OPTIONS,
-                      "workstream": WORKSTREAM},
+                      "workstream": WORKSTREAM, "include_context": CT.INCLUDE_CONTEXT},
           required=["message"])
 def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, mode="queue", client_session=None,
               force=False, model=None, provider=None, model_options=None, named_chat=None, workstream=None,
-              _explicit_wait: bool | None = None):
+              _explicit_wait: bool | None = None, include_context=False):
     started = time.monotonic()
     require_served(ctx.profile)
     _resolve_session(ctx, client_session)
@@ -352,6 +352,9 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
         # Reserve before the gateway call: only the workstream that reserved this request_key may later bind its run.
         reserved_new = box_ws.ws_reserve(workstream, ctx.principal.id, idem, ctx.profile,
                                           requested_session_id=session_id, request_scope=scope)
+    snapshot = None
+    if include_context and CT.session_read_allowed(ctx.registry, ctx.principal.scopes, ctx.profile):
+        snapshot = CT.pre_admission(CT.Reader(ctx.settings), ctx.profile, session_id, route_override=bool(route))
     try:
         run, replayed = _start_run(ctx, body, idem)
     except Exception:
@@ -367,6 +370,8 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
     # The gateway's own answer names the session this run actually converged on. It is the only value the
     # provenance step may use — never the requested `session_id`, which is None for a new chat.
     gateway_session = run.get("session_id") if isinstance(run.get("session_id"), str) else None
+    if snapshot is not None and not replayed and (gateway_session is None or gateway_session == session_id):
+        out["context_snapshot"] = snapshot
     if workstream:
         # Only the exact recorded admission of this reservation may bind; a replayed answer is never trusted by itself.
         verdict = box_ws.ws_admit(workstream, ctx.principal.id, idem, ctx.profile, run_id, bool(replayed))
@@ -400,6 +405,8 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
                  hard_end=hard_end)
     except Exception as exc:  # noqa: BLE001
         notes.append(f"status check failed ({type(exc).__name__}); the run was started: read it with chat_run_status")
+    if out.get("context_snapshot") and out["context_snapshot"]["session_id"] != out.get("session_id"):
+        out.pop("context_snapshot", None)
     if notes:
         out["notes"] = notes
     out.setdefault("start", _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},
@@ -1102,8 +1109,8 @@ def _own_run(ctx, run_id):
                        "source for approval request_ids. `runtime` (the route actually used; `runtime.requested` = what "
                        "chat_send asked for) is passed through as Hermes reports it, while the top-level `model` is "
                        "only the requested value. The profile must be reachable."),
-          properties={"run_id": RUN}, required=["run_id"])
-def chat_run_status(ctx, run_id):
+          properties={"run_id": RUN, "include_context": CT.INCLUDE_CONTEXT}, required=["run_id"])
+def chat_run_status(ctx, run_id, include_context=False):
     _own_run(ctx, run_id)
     require_served(ctx.profile)
     out = hapi.request(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=15)
@@ -1114,6 +1121,19 @@ def chat_run_status(ctx, run_id):
     if isinstance(out, dict) and (out.get("status") == "waiting_for_approval"
                                  or "approval" in out or "pending_controls" in out):
         _approval_view(ctx, out, out)
+    if (include_context and isinstance(out, dict) and out.get("run_id") == run_id
+            and CT.session_read_allowed(ctx.registry, ctx.principal.scopes, ctx.profile)):
+        box = get_inbox(ctx.settings)
+        watch = box.get_watch(run_id)
+        if (watch and watch["profile"] == ctx.profile
+                and (watch.get("key_id") == ctx.principal.id or ctx.principal.scopes.access == "admin")):
+            observed = out.get("session_id") if isinstance(out.get("session_id"), str) else None
+            sid = CT.run_session_id(box, ctx.profile, run_id, watch["key_id"], observed=observed)
+            if sid and (view := CT.Reader(ctx.settings).read(ctx.profile, sid)):
+                view["phase"] = "current_session"
+                if usage := CT.status_usage(out):
+                    view["run_status_usage"] = usage
+                out["context"] = view
     return out
 
 

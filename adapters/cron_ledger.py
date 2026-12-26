@@ -179,7 +179,8 @@ def session_map(home: Path, pairs: Iterable[tuple[str, str]]) -> dict[tuple[str,
     db = home / "state.db"
     if not wanted or not db.is_file():
         return {}
-    out: dict[str, str] = {}
+    out: dict[tuple[str, str], str] = {}
+    ambiguous: set[tuple[str, str]] = set()
     try:
         con = _connect(db)
     except sqlite3.Error as exc:
@@ -196,7 +197,12 @@ def session_map(home: Path, pairs: Iterable[tuple[str, str]]) -> dict[tuple[str,
             for request_id, session_id in rows:
                 parts = str(request_id).split(":", 2)
                 if len(parts) == 3:
-                    out[(parts[1], parts[2])] = str(session_id)
+                    pair = (parts[1], parts[2])
+                    if pair in out or pair in ambiguous:
+                        out.pop(pair, None)
+                        ambiguous.add(pair)
+                    else:
+                        out[pair] = str(session_id)
     except sqlite3.Error as exc:
         raise AdapterError(f"state.db read failed: {exc}") from exc
     finally:

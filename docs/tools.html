@@ -388,6 +388,11 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
       &quot;pattern&quot;: &quot;^[A-Za-z0-9_.:-]{1,120}$&quot;,
       &quot;description&quot;: &quot;Run id&quot;
     },
+    &quot;include_context&quot;: {
+      &quot;type&quot;: &quot;boolean&quot;,
+      &quot;default&quot;: false,
+      &quot;description&quot;: &quot;Include bounded native context/cache observations when authorized and available.&quot;
+    },
     &quot;profile&quot;: {
       &quot;type&quot;: &quot;string&quot;,
       &quot;description&quot;: &quot;Hermes profile name. Defaults to the key&#x27;s only profile if the key is pinned to one profile, else &#x27;default&#x27;. Chat tools need a profile with reachable=true (see profiles_list).&quot;
@@ -590,6 +595,11 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
       &quot;type&quot;: &quot;string&quot;,
       &quot;pattern&quot;: &quot;^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$&quot;,
       &quot;description&quot;: &quot;Optional id of a workstream this run belongs to. A new id creates it, owned by this key; a known id of this key adds the run to it. The run is linked only when it is actually admitted, and a run belongs to one workstream only. Sessions are not members; the run is. Not used with mode=steer (it starts no run).&quot;
+    },
+    &quot;include_context&quot;: {
+      &quot;type&quot;: &quot;boolean&quot;,
+      &quot;default&quot;: false,
+      &quot;description&quot;: &quot;Include bounded native context/cache observations when authorized and available.&quot;
     },
     &quot;profile&quot;: {
       &quot;type&quot;: &quot;string&quot;,
@@ -1692,6 +1702,11 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
       &quot;type&quot;: &quot;string&quot;,
       &quot;pattern&quot;: &quot;^[A-Za-z0-9_.:-]{1,80}$&quot;,
       &quot;description&quot;: &quot;Your session handle (session_card_set): marks your runs `yours` and drops the session_overview&quot;
+    },
+    &quot;include_context&quot;: {
+      &quot;type&quot;: &quot;boolean&quot;,
+      &quot;default&quot;: false,
+      &quot;description&quot;: &quot;Include bounded native context/cache observations when authorized and available.&quot;
     }
   },
   &quot;additionalProperties&quot;: false
@@ -4171,6 +4186,11 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
       &quot;type&quot;: &quot;string&quot;,
       &quot;description&quot;: &quot;Session id or unambiguous prefix&quot;
     },
+    &quot;include_context&quot;: {
+      &quot;type&quot;: &quot;boolean&quot;,
+      &quot;default&quot;: false,
+      &quot;description&quot;: &quot;Include bounded native context/cache observations when authorized and available.&quot;
+    },
     &quot;profile&quot;: {
       &quot;type&quot;: &quot;string&quot;,
       &quot;description&quot;: &quot;Hermes profile name. Defaults to the key&#x27;s only profile if the key is pinned to one profile, else &#x27;default&#x27;. Chat tools need a profile with reachable=true (see profiles_list).&quot;
@@ -4225,6 +4245,11 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
       &quot;type&quot;: &quot;integer&quot;,
       &quot;minimum&quot;: 0,
       &quot;default&quot;: 0
+    },
+    &quot;include_context&quot;: {
+      &quot;type&quot;: &quot;boolean&quot;,
+      &quot;default&quot;: false,
+      &quot;description&quot;: &quot;Include bounded native context/cache observations when authorized and available.&quot;
     },
     &quot;profile&quot;: {
       &quot;type&quot;: &quot;string&quot;,

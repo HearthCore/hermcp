@@ -55,12 +55,36 @@ RUN_SETTLED = "hermes.run.settled"
 TERMINAL = ("completed", "failed", "cancelled", "interrupted", "lost")
 MAX_PAYLOAD = 256 * 1024
 _ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
+# The one advertised optional per-event argument: request an optional context snapshot on the
+# events listed in ``context_events.SUPPORTED``. It is a request option, never a selector key.
+OPT_IN_KEY = "include_context"
 
 
 def _identifier(value: str) -> str:
     if not isinstance(value, str) or not _ID.fullmatch(value):
         raise ValueError("Invalid event identifier")
     return value
+
+
+def selector_labels(keys) -> tuple[dict, bool | None] | None:
+    """Split protocol argument labels from the semantic selector keys, or None when malformed.
+
+    The event catalog advertises optional *per-event arguments* beside the required selector keys;
+    the one implemented today is the opt-in ``include_context`` for an optional context snapshot.
+    Such a label is a request option, not part of what the subscription matches on: it never enters
+    the selector keys, the subscription identity or the filed-event mapping. The returned value is a
+    tri-state: ``None`` when the label is absent, ``True``/``False`` when it is present with that
+    boolean value, and the whole result is ``None`` when the label carries a non-boolean value (so
+    it is refused rather than coerced).
+    """
+    if not isinstance(keys, dict):
+        return None
+    if OPT_IN_KEY not in keys:
+        return dict(keys), None
+    flag = keys[OPT_IN_KEY]
+    if type(flag) is not bool:
+        return None
+    return {k: v for k, v in keys.items() if k != OPT_IN_KEY}, flag
 
 
 def validated_selector(kind, keys, event_types) -> SelectorDefinition:
@@ -106,10 +130,15 @@ FLAT_SELECTORS: dict[str, dict[tuple[str, ...], str]] = {
 
 
 def flat_selector_kind(name, arguments) -> str | None:
-    """The selector kind a flat typed-event request means, or None when it is not an exact match."""
-    if not isinstance(name, str) or not isinstance(arguments, dict):
+    """The selector kind a flat typed-event request means, or None when it is not an exact match.
+
+    The optional request labels (see :func:`selector_labels`) are not part of what the subscription
+    matches, so a labelled request means exactly the same selector as the unlabelled one.
+    """
+    labels = selector_labels(arguments)
+    if not isinstance(name, str) or labels is None:
         return None
-    return FLAT_SELECTORS.get(name, {}).get(tuple(sorted(arguments)))
+    return FLAT_SELECTORS.get(name, {}).get(tuple(sorted(labels[0])))
 
 
 def authorized(check: Callable[..., bool], *args) -> bool:
@@ -155,6 +184,20 @@ def catalog() -> dict:
                 continue
             if kind not in entry["selectorKinds"]:
                 entry["selectorKinds"].append(kind)
+    from . import context_events
+
+    for entry in events + list(typed.values()):
+        if entry["name"] in context_events.SUPPORTED:
+            schema = entry["payloadSchema"]
+            entry["payloadSchema"] = {**schema, "properties": {
+                **schema["properties"], "context_snapshot": context_events.snapshot_schema()}}
+            entry["contextSnapshotOptIn"] = "includeContext"
+            # Same opt-in, advertised where a wrapper can actually forward it: the optional per-event
+            # argument of this event. Not required, so the unlabelled request means exactly the
+            # selector it always meant.
+            entry["inputSchema"] = {**entry["inputSchema"], "properties": {
+                **entry["inputSchema"]["properties"],
+                OPT_IN_KEY: context_events.OPT_IN_ARGUMENT_SCHEMA}}
     return {"events": events + list(typed.values())}
 
 

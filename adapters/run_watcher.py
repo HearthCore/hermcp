@@ -55,8 +55,9 @@ def activity_label(status: str, last_event: Any) -> str:
 
 
 class RunWatcher:
-    def __init__(self, settings, fetch: Fetch | None = None, clock: Callable[[], float] = time.time):
+    def __init__(self, settings, fetch: Fetch | None = None, clock: Callable[[], float] = time.time, *, keystore=None):
         self.settings, self.clock = settings, clock
+        self.keystore, self.context_capture = keystore, None
         self.fetch: Fetch = fetch or self._http_fetch
         self._gw_fail, self._gw_next = 0, 0.0
         # Set by the serving CLI once it owns a real Uvicorn listener. An app
@@ -74,6 +75,11 @@ class RunWatcher:
     def tick(self) -> int:
         now = self.clock()
         box = get_inbox(self.settings)
+        self.context_capture = None
+        if self.settings.mcp_events and self.keystore is not None:
+            from .context_events import Capture
+
+            self.context_capture = Capture(self.settings, box, self.keystore, clock=self.clock)
         # Watch TTL housekeeping before the gateway gate: it is local, idempotent and time-determined, so
         # it never needs the gateway. Behind the backoff gate an overdue watch would keep `done=0` and be
         # listed as an open run for up to MAX_BACKOFF (60 s) instead of one watcher interval.
@@ -92,7 +98,10 @@ class RunWatcher:
         try:
             from . import cron_events
 
-            cron_events.ingest(box)
+            if self.context_capture is None:
+                cron_events.ingest(box)
+            else:
+                cron_events.ingest(box, context_capture=self.context_capture)
         except Exception:  # noqa: BLE001 - a cron ledger problem must never stop the watcher
             log.debug("cron run event ingestion failed", exc_info=True)
         try:
@@ -188,11 +197,14 @@ class RunWatcher:
                 summary="Run is waiting for an approval. Read the pending request on the run itself "
                         "(chat_run_status) before answering.")
             return 0
+        context_snapshot = None
+        if status in TERMINAL and self.context_capture is not None:
+            context_snapshot = self.context_capture.run(w, st)
         if status == "completed":
             out = st.get("output")
             n = len(out) if isinstance(out, str) else 0
             e = self._emit(box, w, "run_finished", f"Run finished ({n} characters of output). "
-                           "Read it with chat_run_status.", "run_finished", "info", session_id=sid)
+                           "Read it with chat_run_status.", "run_finished", "info", session_id=sid, context_snapshot=context_snapshot)
             self._close_approvals(box, w, "expired", "the run finished without the approval being answered")
             self._finish(box, w, status)
             return e
@@ -204,7 +216,7 @@ class RunWatcher:
             produced = len(out) if isinstance(out, str) else 0
             if status == "cancelled":
                 e = self._emit(box, w, "run_cancelled", f"Run was cancelled{why}.", "run_cancelled", "info",
-                               session_id=sid)
+                               session_id=sid, context_snapshot=context_snapshot)
             elif status == "interrupted" and produced:
                 # Its own class, not a real failure: the gateway only marks a run `interrupted` when it was
                 # stopped by a gateway/process shutdown, and this one had already produced output. It stays
@@ -212,7 +224,7 @@ class RunWatcher:
                 e = self._emit(box, w, "run_interrupted",
                                f"Run was interrupted by a restart{why} after producing {produced} characters of "
                                "output — read it with chat_run_status.", "run_interrupted", "warning",
-                               session_id=sid)
+                               session_id=sid, context_snapshot=context_snapshot)
             else:
                 head = "Run was interrupted" if status == "interrupted" else "Run failed"
                 if status == "interrupted":
@@ -220,7 +232,7 @@ class RunWatcher:
                 # keep the whole summary within the documented error budget (prefix + 200 chars)
                 err = err[:MAX_ERROR - max(0, len(head) - len("Run failed"))]
                 e = self._emit(box, w, "run_failed", f"{head}: {err}" if err else f"{head}.", "run_failed", "error",
-                               session_id=sid)
+                               session_id=sid, context_snapshot=context_snapshot)
             self._close_approvals(box, w, "expired", f"the run ended ({status}) without the approval being answered")
             self._finish(box, w, status)
             return e

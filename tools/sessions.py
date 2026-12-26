@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..adapters import hsessions as S
+from ..adapters import context_telemetry as CT
 from ..adapters.common import call_inproc
 from ..adapters.served import annotate
 from . import reg
@@ -21,13 +22,22 @@ SID = {"type": "string", "description": "Session id or unambiguous prefix"}
                       "source": {"type": "string", "description": "e.g. telegram, cli, api_server"},
                       "archived": {"type": "string", "enum": ["exclude", "only", "include"], "default": "exclude"},
                       "order": {"type": "string", "enum": ["created", "recent"], "default": "recent"},
-                      "min_messages": {"type": "integer", "minimum": 0, "default": 0}})
-def sessions_list(ctx, limit=20, offset=0, source=None, archived="exclude", order="recent", min_messages=0):
-    with S.open_db(ctx.profile) as db:
+                      "min_messages": {"type": "integer", "minimum": 0, "default": 0},
+                      "include_context": CT.INCLUDE_CONTEXT})
+def sessions_list(ctx, limit=20, offset=0, source=None, archived="exclude", order="recent", min_messages=0,
+                  include_context=False):
+    context_allowed = include_context and CT.session_read_allowed(ctx.registry, ctx.principal.scopes, ctx.profile)
+    with S.open_db(ctx.profile, **({"settings": ctx.settings} if context_allowed else {})) as db:
         rows = call_inproc(db.list_sessions_rich, source=source, limit=limit, offset=offset,
                            min_message_count=min_messages, order_by_last_active=(order == "recent"),
                            include_archived=(archived == "include"), archived_only=(archived == "only"))
-        return annotate({"count": len(rows), "sessions": [S.brief(r, ctx.profile) for r in rows]}, ctx.profile)
+        sessions = [S.brief(r, ctx.profile) for r in rows]
+    if context_allowed:
+        views = CT.Reader(ctx.settings).read_many(ctx.profile, [r.get("id") for r in rows])
+        for item, row in zip(sessions, rows):
+            if view := views.get(row.get("id")):
+                item["context"] = CT.compact(view)
+    return annotate({"count": len(rows), "sessions": sessions}, ctx.profile)
 
 
 @reg.tool("sessions_search", toolset="sessions", profile_aware=True, core=True,
@@ -46,11 +56,16 @@ def sessions_search(ctx, query, limit=10, role=None, source=None):
 @reg.tool("sessions_get", toolset="sessions", profile_aware=True,
           description=("Metadata of one session (title, model, tokens, cost, timestamps). The id may be an unambiguous "
                        "prefix."),
-          properties={"session_id": SID}, required=["session_id"])
-def sessions_get(ctx, session_id):
-    with S.open_db(ctx.profile) as db:
+          properties={"session_id": SID, "include_context": CT.INCLUDE_CONTEXT}, required=["session_id"])
+def sessions_get(ctx, session_id, include_context=False):
+    context_allowed = include_context and CT.session_read_allowed(ctx.registry, ctx.principal.scopes, ctx.profile)
+    with S.open_db(ctx.profile, **({"settings": ctx.settings} if context_allowed else {})) as db:
         sid = S.resolve(db, session_id)
-        return S.slim(call_inproc(db.get_session, sid), 1000)
+        out = S.slim(call_inproc(db.get_session, sid), 1000)
+    if context_allowed:
+        if view := CT.Reader(ctx.settings).read(ctx.profile, sid):
+            out["context"] = view
+    return out
 
 
 @reg.tool("sessions_messages", toolset="sessions", profile_aware=True, core=True,

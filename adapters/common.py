@@ -125,12 +125,12 @@ def invalidate_hermes_caches() -> list[str]:
 
 
 @contextlib.contextmanager
-def hermes_scope(profile: str) -> Iterator[Path]:
+def hermes_scope(profile: str, *, home: Path | None = None) -> Iterator[Path]:
     """Run in-process Hermes code with its home pointing at *profile*. Uses Hermes' own contextvar
     override (thread-safe) rather than mutating os.environ, which other request threads read.
     All Hermes module caches are cleared on entry and exit (see invalidate_hermes_caches)."""
     ensure_hermes_importable()
-    home = profile_home(profile)
+    home = profile_home(profile) if home is None else home
     try:
         import hermes_constants
     except ImportError as exc:

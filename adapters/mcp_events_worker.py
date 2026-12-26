@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 from typing import Callable
 
-from . import mcp_events, mcp_events_transport
+from . import context_events, mcp_events, mcp_events_transport
 from .subscriptions import revalidate_key, revalidate_subscription
 
 log = logging.getLogger("hermcp.events")
@@ -30,8 +30,9 @@ def _filed_under(filed, kind, keys) -> bool:
 
 class DeliveryWorker:
     def __init__(self, inbox, keystore, *, post: Callable = mcp_events_transport.post,
-                 clock: Callable = time.time):
+                 clock: Callable = time.time, settings=None):
         self.inbox, self.keystore, self.post, self.clock = inbox, keystore, post, clock
+        self.settings = settings
 
     def tick(self) -> bool:
         """Process at most one claim without holding a SQLite transaction across HTTP."""
@@ -70,15 +71,34 @@ class DeliveryWorker:
                     raise ValueError("Invalid typed event")
                 event = mcp_events.typed_event(name, claim["event_identity"], claim["event_timestamp"], payload)
             body, headers = mcp_events.signed_delivery(sub["id"], sub["signing_secret"], event, int(self.clock()))
+            snapshot = (context_events.delivery_snapshot(claim.get("event_context_snapshot"), name=name,
+                                                         payload=payload, session_id=claim.get("event_session_id"))
+                        if sub.get("include_context") else None)
+            enriched = None
+            initial_key = revalidate_key(sub, self.keystore, now=self.clock()) if snapshot else None
+            if initial_key and context_events.session_permission(initial_key.scopes, snapshot["profile"], self.settings):
+                try:
+                    enriched = mcp_events.signed_delivery(
+                        sub["id"], sub["signing_secret"],
+                        {**event, "data": {**event["data"], "context_snapshot": snapshot}}, int(self.clock()))
+                except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                    pass  # malformed optional data must not prevent the original event
+
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             self.inbox.finish_delivery(claim, now=self.clock(), outcome="failed")
             return True
         # Key mutations and subscription updates are serialized with a durable admission.
         # The guard is released before HTTP: admitted attempts may complete, never new ones.
+        can_send_context = False
+
         def authorize(candidate, at):
+            nonlocal can_send_context
             key = revalidate_key(candidate, self.keystore, now=at)
             if key is None:
+                can_send_context = False
                 return False
+            can_send_context = bool(enriched and candidate.get("include_context")
+                                    and context_events.session_permission(key.scopes, snapshot["profile"], self.settings))
             if definition is None:
                 return candidate["selector_kind"] == "run"
             if any(candidate[f] != sub[f] for f in ("selector_kind", "selector_keys", "event_types")):
@@ -94,6 +114,8 @@ class DeliveryWorker:
                 self.inbox.finish_delivery(claim, now=self.clock(), outcome="cancelled")
         if admission != "admitted":
             return True
+        if can_send_context:
+            body, headers = enriched
         status = None
         try:
             status, _ = self.post(sub["callback_url"], body, headers, timeout=5.0, max_response=4096)
