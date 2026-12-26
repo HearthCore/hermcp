@@ -81,9 +81,45 @@ MCP client ──HTTPS──> Pangolin (mcp.example.com/mcp) ──> hermcp serv
 
 ## Audit
 
-Append-only JSONL `plugin-data/hermcp/audit.jsonl`: ts, key_id, key_name, tool, args
-(secret-like fields redacted), profile, result status, duration. Read tool `audit_tail`
-(admin).
+Append-only JSONL `plugin-data/hermcp/audit.jsonl`, one record per call from every entry point
+(`tools/call`, `POST /inbox`, `hermes_call`, the approvals bridge): ts, key_id, key_name, tool,
+arg_keys, profile, status, duration_ms, access, via, dry_run — plus `client`, `client_session` and
+`detail` when they apply. `arg_keys` lists the argument *names* only, so a record says which
+operation ran and never carries its payload; a tool flagged `secrets` records no argument names at
+all. Every string is fully masked by the diagnostic masker, and a failed sink drops the record with
+at most one bounded diagnostic per window — auditing never changes the outcome of the call it
+audits. Meta tools are not audited (they are advertised to every scoped key; the call they dispatch
+is recorded once, at the tool that ran). Read tool `audit_tail` (admin).
+
+### What an approval decision records
+
+An approval is not an ordinary tool call: its subject is the decision, so its record must let a
+reader reconstruct *what was decided* without learning *whose conversation it was*.
+
+- `decision` is recorded as one value of a fixed vocabulary: `once`, `session`, `always`, `deny`,
+  or `invalid` when the requested option was not one of those. It is a closed enum, never caller
+  text, so it cannot widen what the log stores. A call whose outcome is a refusal records the
+  refusal (`refused`, `approval_not_pending`), not the free-form message.
+- `resolved` (0 or 1) says whether a pending item was actually settled.
+- `session_key` and `request_id` are **not** recorded, and they are not listed in `arg_keys`
+  either. They are opaque per-request handles of one conversation, and `audit_tail` is readable by
+  every admin key: storing them would let an unrelated admin key learn which of another user's
+  conversations asked to run which command. The decision, the key that made it and its outcome
+  (`status`) are what the log carries; the correlation between a specific request and that record
+  exists only in the caller's own response and in the approval ledger, not in the shared audit log.
+
+If a future requirement genuinely needs a correlation between an audit record and one specific
+pending approval, it must not be the raw `session_key`/`request_id`: add a per-request nonce
+derived with the audit key (so the same request yields the same pseudonym for the log and can be
+matched only by a holder of that key) rather than a reversible identifier. No such nonce exists
+today, and none is needed by the current contract.
+
+Listing (`approvals_list`) records `access`, `via` and status like any other call, and deliberately
+nothing else. It is a read of the queue: who answered it, and that someone looked, is the whole
+event. The entries themselves — command text, pattern key, timing — are already reported to the
+caller by the list response itself, so copying them into a shared log would add no auditing value
+and only widen what one admin key can learn about another's conversations. No extra payload is
+needed there, and none is added.
 
 ## Tool surface
 

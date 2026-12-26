@@ -180,6 +180,25 @@ def _mv(partial: bool):
     return lambda m: mask_value(m.group(0), partial)
 
 
+def redact_diagnostic(text: str, limit: int = 300) -> str:
+    """A free-text diagnostic for the audit sink: fully masked, and a half-shown secret dropped entirely.
+
+    The READ style keeps four characters at each edge so an operator can tell two values apart in a tool
+    result; a diagnostic line does not need that, and the edge characters of a token are still a secret.
+    Serialized secrets (JWT, hashes, prefixed provider keys) and a `Bearer <token>` pair are removed before
+    the ordinary text mask runs; `...` stays in their place so the shape of the sentence survives.
+    """
+    if not text:
+        return ""
+    t = _JWT.sub("...", text)
+    t = _HASH.sub("...", t)
+    t = _PREFIXED.sub("...", t)
+    t = _BEARER.sub(lambda m: f"{m.group(1)} ..."
+                    if (_tokenish(m.group(2)) or "." in m.group(2) or (len(m.group(2)) >= 20 and not m.group(2).isalpha()))
+                    else m.group(0), t)
+    return redact_text(t)[:limit]
+
+
 def _bearer_sub(partial: bool):
     def sub(m: re.Match) -> str:
         if not (_tokenish(m.group(2)) or "." in m.group(2) or (len(m.group(2)) >= 20 and not m.group(2).isalpha())):

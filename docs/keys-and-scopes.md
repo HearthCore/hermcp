@@ -54,8 +54,13 @@ hermes hermcp keys revoke <id> --delete
 ```
 
 Every call is appended to `~/.hermes/plugin-data/hermcp/audit.jsonl` with key id, tool name,
-profile, duration and outcome. Secret-flagged tools are redacted entirely. Values never
-enter the log.
+profile, duration, access class, the door it came through and the argument *names* — never the
+values. Secret-flagged tools record no argument names at all. Free text in a record is fully
+masked; a failed audit sink drops the record and leaves at most one bounded diagnostic.
+An approval records its **decision** (`once|session|always|deny`, or `invalid` for an option outside
+that set) and whether it settled a pending item — but not the `session_key` or `request_id` it was
+about: those are opaque per-conversation handles and every admin key can read this log. Contract and
+rationale: docs/DESIGN.md, "What an approval decision records".
 
 ### Admin token and scopes at a glance
 

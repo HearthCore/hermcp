@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .audit import AuditLog
+from .audit import DECISIONS, AuditLog
 from .redact import redact_text as redact
 
 log = logging.getLogger("hermcp.bridge")
@@ -252,15 +252,38 @@ class _Handler(socketserver.StreamRequestHandler):
         else:
             resp = handle_request(req)
             if req.get("op") in ("list", "answer") and self.audit is not None:
-                try:
-                    self.audit.write(key_id=str(req.get("key_id", "?"))[:40], key_name="bridge",
-                                     tool=f"bridge.{req['op']}",
-                                     args={k: req.get(k) for k in ("session_key", "request_id", "choice")},
-                                     profile=None, status="ok" if resp.get("ok") else "error",
-                                     duration_ms=0.0, detail=str(resp.get("error", ""))[:200])
-                except OSError:
-                    pass
+                # Same record shape as a tool call, from this local socket too. What a reader needs from an
+                # approval is the *decision*: which fixed option was asked for and how it came out. That is
+                # an enum (`once|session|always|deny`) or the bridge's own error code, so it bounds itself.
+                # `session_key` and `request_id` are opaque per-request identifiers of the caller's own
+                # conversation: they stay out of the record, which every admin key can read.
+                self._audit(req, resp)
         self.wfile.write((json.dumps(resp, default=str) + "\n").encode())
+
+    def _audit(self, req: dict[str, Any], resp: dict[str, Any]) -> None:
+        """Write this socket answer's record. Never raises: the answer does not depend on the audit sink."""
+        try:
+            op = req.get("op")
+            choice = req.get("choice") if op == "answer" else None
+            decision = choice if isinstance(choice, str) and choice in CHOICES else ""
+            if op == "answer" and not decision:
+                decision = "invalid"           # an unreadable option is a decision: it was refused
+            outcome = "ok"
+            if not resp.get("ok"):
+                kind = "approval_not_pending" if resp.get("error") == "approval_not_pending" else "refused"
+                outcome = kind
+                # A refusal is the decision record here; the bridge's free-form message stays in the answer.
+                if not decision:
+                    decision = kind if kind in DECISIONS else "refused"
+            self.audit.write(key_id=str(req.get("key_id", "?"))[:40], key_name="bridge",
+                             tool=f"bridge.{op}",
+                             args={k: req.get(k) for k in ("session_key", "request_id")},
+                             profile=None, status=outcome, duration_ms=0.0, detail="",
+                             meta={"via": "approvals_bridge", "access": "approvals",
+                                   "decision": decision, "resolved": resp.get("resolved")})
+        except Exception:  # noqa: BLE001 - the socket answer must never depend on the audit sink
+            pass
+
 
 
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
