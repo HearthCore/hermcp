@@ -1027,6 +1027,14 @@ def _resolve_named_chat(ctx, named_chat) -> str:
         raise ToolError("invalid_arguments", "named_chat must be a non-empty chat label")
     try:
         found = named_chats.find(ctx.profile, label)
+    except AdapterError as exc:
+        # `AdapterError` is a `ToolError`, so the bare re-raise below would let it through and the
+        # caller would see `adapter_error` for what is a resolution refusal. Name the chat and the
+        # cause: the #202 report was exactly this code with no module in the message.
+        raise ToolError("named_chat_unavailable",
+                        f"cannot read profile {ctx.profile!r}'s chats to resolve named_chat {label!r} "
+                        f"({exc.message}); nothing was sent",
+                        profile=ctx.profile, label=label) from None
     except ToolError:
         raise
     except Exception as exc:  # noqa: BLE001 - an unreadable store is a refusal, never a guess
