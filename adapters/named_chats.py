@@ -14,11 +14,30 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..registry import ToolError
+from ..registry import AdapterError, ToolError
 from . import hsessions as S
 
 #: Bot Mode's canonical chat title (``bots.roster_probe.BOT_CHAT_TITLE`` in Hermes).
 CANONICAL_LABEL = "Bot Chat"
+
+
+def _named_chats():
+    """Hermes' own listing types, imported through the same door ``find`` uses.
+
+    The import is lazy, and it must not depend on the caller having walked through ``S.store``
+    first: an import done before ``hermes_scope`` put the checkout on ``sys.path`` fails, and a
+    bare ``ModuleNotFoundError`` from here surfaced as an unexplained ``named_chat_unavailable``.
+    Going through ``ensure_hermes_importable`` makes the requirement explicit — one supported
+    Hermes install, no second interpreter, no agent-side install — and an install that genuinely
+    cannot provide the module reports it as an adapter error naming it.
+    """
+    from .common import ensure_hermes_importable
+    ensure_hermes_importable()
+    try:
+        from persistence.conversation.sessions import SessionRecencyEntry, SessionWindow
+    except ImportError as exc:
+        raise AdapterError(f"hermes storage listing unavailable: {exc}") from exc
+    return SessionRecencyEntry, SessionWindow
 
 
 def _tip(handle, session_id: str) -> str:
@@ -73,7 +92,7 @@ def listing(profile: str) -> list[dict[str, Any]]:
     the profile's other titled local conversations follow, newest first. Titles are the identity,
     so a chat is listed only while its exact title still resolves.
     """
-    from persistence.conversation.sessions import SessionQuery, SessionWindow
+    _Entry, Window = _named_chats()
 
     if not S.has_store(profile):
         return []
@@ -84,8 +103,12 @@ def listing(profile: str) -> list[dict[str, Any]]:
             tip = _tip(handle, str(canonical.session_id))
             if (rec := _record(handle, tip, profile, CANONICAL_LABEL)) is not None:
                 found[rec["session_id"]] = rec
-        entries = handle.sessions.list_sessions(
-            SessionQuery(sources=("local",), include_hidden=True), SessionWindow(limit=200))
+        # `search_sessions` is the storage interface's own MRU-ordered listing
+        # (`sessions.list_sessions` takes a `SessionQuery` the interface does not export, so it is
+        # not reachable through the handle). No `skip_launch_stubs`: a titled chat is a titled chat
+        # even before its first message, which is exactly what the previous `include_hidden=True`
+        # query admitted.
+        entries = handle.sessions.search_sessions(sources=("local",), window=Window(limit=200))
         for entry in entries:
             row = entry.session
             title = (row.title or "").strip()

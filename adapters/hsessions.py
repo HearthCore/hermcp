@@ -95,12 +95,15 @@ def store(profile: str, read_only: bool = True) -> Iterator[Any]:
     """The storage interface handle on a profile's state.db. Hermes >= 0.27 deprecates
     `hermes_state.SessionDB` for it and keeps only a subset of the class's methods; older Hermes has no
     storage interface at all, which is why every caller below tries the class method first."""
-    try:
-        from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
-    except ImportError as exc:
-        raise AdapterError(f"no storage interface: {exc}") from exc
     home = profile_home(profile)
     with hermes_scope(profile):
+        # Imported inside the scope: `hermes_scope` is what puts the Hermes checkout on sys.path
+        # (``ensure_hermes_importable``), so a module imported before it fails on a stock install
+        # where ``persistence_assembly`` lives in the checkout and not in site-packages.
+        try:
+            from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
+        except ImportError as exc:
+            raise AdapterError(f"no storage interface: {exc}") from exc
         if read_only:
             with open_persistence_reader(home / "state.db") as handle:
                 yield handle
