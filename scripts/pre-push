@@ -9,8 +9,9 @@ exposure, so they are not scanned; the tip tree is always scanned in full.
 The same local config may declare BOT_IDENTITIES = {email: name} for approved exact commit
 identities, and optionally BOT_IDENTITY_ALIASES = [(base_email, "Name ({tag})"), ...] for one
 bounded family: only <base_local>+<tag>@<base_domain>, tag lowercase [a-z0-9][a-z0-9-]* (max 32),
-name exactly the template with the tag substituted. Exact entries win; a bare base address keeps
-working as an ordinary exact entry. Only the identity-related patterns are exempt in matching
+name exactly the template with the tag substituted. A template without {tag} is a plain name: it
+approves the bare base address only, never a plus address. Exact entries win; each template form
+covers exactly one shape. Only the identity-related patterns are exempt in matching
 author/committer fields; messages, trailers, file contents and all other patterns are unaffected.
 Default: no exceptions.
 Fail-closed: a missing or invalid scan file aborts.
@@ -77,7 +78,12 @@ _ADDR_RX = re.compile(r"\S+@\S+")
 
 
 def _load_aliases(node, targets):
-    """Validate BOT_IDENTITY_ALIASES = [(base_email, name_template), ...]; fail closed on anything else."""
+    """Validate BOT_IDENTITY_ALIASES = [(base_email, name_template), ...]; fail closed on anything else.
+
+    A template carries its own name once with exactly one ``{tag}`` placeholder. A template without
+    one is allowed too, but then it may only be a plain name -- that form approves the bare base
+    address, never a plus address, because nothing in it varies with the tag.
+    """
     if len(targets) != 1:
         raise ValueError("BOT_IDENTITY_ALIASES must be one literal list of (email, name) pairs")
     pairs = ast.literal_eval(node.value)
@@ -91,10 +97,13 @@ def _load_aliases(node, targets):
         if (not isinstance(base, str) or not _ADDR_RX.fullmatch(base) or not base.isprintable()
                 or "*" in base or "?" in base or "<" in base or ">" in base):
             raise ValueError("BOT_IDENTITY_ALIASES needs a plain base address per entry")
-        if (not isinstance(template, str) or not template.isprintable()
-                or template.count("{tag}") != 1 or "{" in template.replace("{tag}", "")
-                or "}" in template.replace("{tag}", "")):
-            raise ValueError("BOT_IDENTITY_ALIASES name must contain exactly one {tag} placeholder")
+        if not isinstance(template, str) or not template.isprintable() or not template.strip():
+            raise ValueError("BOT_IDENTITY_ALIASES name must be a non-empty printable string")
+        rest = template.replace("{tag}", "")
+        if "{" in rest or "}" in rest:
+            raise ValueError("BOT_IDENTITY_ALIASES name may only use the {tag} placeholder")
+        if template.count("{tag}") > 1:
+            raise ValueError("BOT_IDENTITY_ALIASES name must contain at most one {tag} placeholder")
         out.append((base, template))
     return tuple(out)
 
@@ -102,9 +111,14 @@ def _load_aliases(node, targets):
 def identity_name(email, name, identities, aliases):
     """The approved name for this author/committer line, or None when it is not approved.
 
-    An exact BOT_IDENTITIES entry wins. Otherwise a BOT_IDENTITY_ALIASES entry may approve exactly
-    ``<base_local>+<tag>@<base_domain>`` -- same local stem and domain as the base, tag matching
-    TAG_RX -- when the configured template with ``{tag}`` substituted equals the name verbatim.
+    An exact BOT_IDENTITIES entry wins. Otherwise a BOT_IDENTITY_ALIASES entry may approve either
+
+    * ``<base_local>+<tag>@<base_domain>`` -- same local stem and domain as the base, tag matching
+      TAG_RX -- when the configured template with ``{tag}`` substituted equals the name verbatim, or
+    * the bare base address itself, when the template carries no ``{tag}`` and equals the name.
+
+    A template with ``{tag}`` never approves the bare address, and a template without one never
+    approves a plus address: each form covers exactly one shape.
     """
     if identities.get(email) == name:
         return name
@@ -114,6 +128,10 @@ def identity_name(email, name, identities, aliases):
     for base, template in aliases:
         base_local, _, base_domain = base.partition("@")
         if not domain or domain.lower() != base_domain.lower():
+            continue
+        if "{tag}" not in template:
+            if local == base_local and name == template:
+                return name
             continue
         stem = base_local + "+"
         if not local.startswith(stem):
