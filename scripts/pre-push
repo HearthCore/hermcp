@@ -7,8 +7,12 @@ every commit not reachable from any remote-tracking ref, (c) their commit metada
 already public on a remote (e.g. after a rebase or merge of main) cannot be changed and add no
 exposure, so they are not scanned; the tip tree is always scanned in full.
 The same local config may declare BOT_IDENTITIES = {email: name} for approved exact commit
-identities. Only the identity-related patterns are exempt in matching author/committer fields;
-messages, trailers, file contents and all other patterns are unaffected. Default: no exceptions.
+identities, and optionally BOT_IDENTITY_ALIASES = [(base_email, "Name ({tag})"), ...] for one
+bounded family: only <base_local>+<tag>@<base_domain>, tag lowercase [a-z0-9][a-z0-9-]* (max 32),
+name exactly the template with the tag substituted. Exact entries win; a bare base address keeps
+working as an ordinary exact entry. Only the identity-related patterns are exempt in matching
+author/committer fields; messages, trailers, file contents and all other patterns are unaffected.
+Default: no exceptions.
 Fail-closed: a missing or invalid scan file aborts.
 Install: cp scripts/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push" (keep it executable).
 Allowed on purpose: LICENSE copyright line, 10.0.0.10 as example IP, example.com mails,
@@ -33,6 +37,7 @@ def load_patterns():
         tree = ast.parse(open(SCAN).read())
         pats = None
         identities = {}
+        aliases = ()
         configured = False
         for n in tree.body:
             if not isinstance(n, (ast.Assign, ast.AnnAssign)):
@@ -53,21 +58,79 @@ def load_patterns():
                             or name != name.strip() or "<" in name or ">" in name
                             or "\ufffd" in name or "\ufffd" in email):
                         raise ValueError("BOT_IDENTITIES requires exact email and non-empty name strings")
+            if any(getattr(target, "id", "") == "BOT_IDENTITY_ALIASES" for target in targets):
+                aliases = _load_aliases(n, targets)
             if pats is None and isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "PATS":
                 pats = ast.literal_eval(n.value)
         if pats is not None:
             pats.update(EXTRA)
-            return {k: re.compile(v, re.I if k == "personal" else 0) for k, v in pats.items()}, identities
+            return ({k: re.compile(v, re.I if k == "personal" else 0) for k, v in pats.items()},
+                    identities, aliases)
     except Exception as e:
         sys.exit(f"pre-push: cannot load patterns from {SCAN}: {e} (fail-closed)")
     sys.exit(f"pre-push: PATS not found in {SCAN} (fail-closed)")
+
+
+TAG_RX = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
+# Any non-space run: the tag grammar above decides what is really accepted.
+_ADDR_RX = re.compile(r"\S+@\S+")
+
+
+def _load_aliases(node, targets):
+    """Validate BOT_IDENTITY_ALIASES = [(base_email, name_template), ...]; fail closed on anything else."""
+    if len(targets) != 1:
+        raise ValueError("BOT_IDENTITY_ALIASES must be one literal list of (email, name) pairs")
+    pairs = ast.literal_eval(node.value)
+    if not isinstance(pairs, (list, tuple)):
+        raise ValueError("BOT_IDENTITY_ALIASES must be a list of (email, name) pairs")
+    out = []
+    for pair in pairs:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError("BOT_IDENTITY_ALIASES entries must be (email, name) pairs")
+        base, template = pair
+        if (not isinstance(base, str) or not _ADDR_RX.fullmatch(base) or not base.isprintable()
+                or "*" in base or "?" in base or "<" in base or ">" in base):
+            raise ValueError("BOT_IDENTITY_ALIASES needs a plain base address per entry")
+        if (not isinstance(template, str) or not template.isprintable()
+                or template.count("{tag}") != 1 or "{" in template.replace("{tag}", "")
+                or "}" in template.replace("{tag}", "")):
+            raise ValueError("BOT_IDENTITY_ALIASES name must contain exactly one {tag} placeholder")
+        out.append((base, template))
+    return tuple(out)
+
+
+def identity_name(email, name, identities, aliases):
+    """The approved name for this author/committer line, or None when it is not approved.
+
+    An exact BOT_IDENTITIES entry wins. Otherwise a BOT_IDENTITY_ALIASES entry may approve exactly
+    ``<base_local>+<tag>@<base_domain>`` -- same local stem and domain as the base, tag matching
+    TAG_RX -- when the configured template with ``{tag}`` substituted equals the name verbatim.
+    """
+    if identities.get(email) == name:
+        return name
+    if not isinstance(email, str) or not isinstance(name, str):
+        return None
+    local, _, domain = email.partition("@")
+    for base, template in aliases:
+        base_local, _, base_domain = base.partition("@")
+        if not domain or domain.lower() != base_domain.lower():
+            continue
+        stem = base_local + "+"
+        if not local.startswith(stem):
+            continue
+        tag = local[len(stem):]
+        if not TAG_RX.fullmatch(tag):
+            continue
+        if template.replace("{tag}", tag) == name:
+            return name
+    return None
 
 
 def git(*a, inp=None):
     return subprocess.run(["git", *a], capture_output=True, input=inp).stdout
 
 
-RX, BOT_IDENTITIES = load_patterns()
+RX, BOT_IDENTITIES, BOT_IDENTITY_ALIASES = load_patterns()
 findings = set()
 
 
@@ -102,9 +165,9 @@ def check_commit_metadata(commit, origin):
     committer_line = f"{committer} <{committer_email}>"
     text = f"{author_line}\n{committer_line}\n{message}"
     spans = []
-    if BOT_IDENTITIES.get(author_email) == author:
+    if identity_name(author_email, author, BOT_IDENTITIES, BOT_IDENTITY_ALIASES):
         spans.append((0, len(author_line)))
-    if BOT_IDENTITIES.get(committer_email) == committer:
+    if identity_name(committer_email, committer, BOT_IDENTITIES, BOT_IDENTITY_ALIASES):
         start = len(author_line) + 1
         spans.append((start, start + len(committer_line)))
     check("(commit metadata)", text, origin, spans)
