@@ -348,8 +348,10 @@ def test_alias_never_exempts_message_or_file_content(repo):
 @pytest.mark.parametrize("source", [
     "BOT_IDENTITY_ALIASES = 'worker@example.com'",
     "BOT_IDENTITY_ALIASES = [('worker@example.com',)]",
-    "BOT_IDENTITY_ALIASES = [('worker@example.com', 'NoPlaceholder')]",
     "BOT_IDENTITY_ALIASES = [('worker@example.com', '{tag} {tag}')]",
+    "BOT_IDENTITY_ALIASES = [('worker@example.com', 'Worker {other}')]",
+    "BOT_IDENTITY_ALIASES = [('worker@example.com', '   ')]",
+    "BOT_IDENTITY_ALIASES = [('worker@example.com', '')]",
     "BOT_IDENTITY_ALIASES = [('*@example.com', 'Worker ({tag})')]",
     "BOT_IDENTITY_ALIASES = [('worker@exam ple', 'Worker ({tag})')]",
     "BOT_IDENTITY_ALIASES = [(123, 'Worker ({tag})')]",
@@ -375,3 +377,91 @@ def test_alias_absent_keeps_exact_only_behaviour(repo):
     tip = repo.commit("g.txt", who=ALIAS_TEMPLATE.replace("{tag}", "vibe"),
                       email="worker+vibe@example.com")
     assert repo.hook(tip, base).returncode == 1
+
+
+# -- bare base address via a tag-free template ---------------------------------------------------
+# A template without {tag} is a plain name: it approves the bare base address and nothing else.
+BARE_TEMPLATE = f"Worker {BAD}"
+
+
+def configure_bare(repo, *, base=ALIAS_BASE, template=BARE_TEMPLATE, allow=True):
+    scan = Path(repo.env["HERMCP_SCAN_FILE"])
+    pats = {"personal": BAD, "email": r"worker[+][a-z0-9-]+@example[.]com"}
+    config = f"PATS = {pats!r}\n"
+    if allow:
+        config += f"BOT_IDENTITY_ALIASES = {[(base, template)]!r}\n"
+    scan.write_text(config)
+
+
+def test_bare_name_approves_the_base_address(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_bare(repo)
+    tip = repo.commit("g.txt", who=BARE_TEMPLATE, email=ALIAS_BASE)
+    res = repo.hook(tip, base)
+    assert res.returncode == 0, res.stderr
+
+
+def test_bare_template_never_approves_a_plus_address(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_bare(repo)
+    tip = repo.commit("g.txt", who=BARE_TEMPLATE, email="worker+dev@example.com")
+    res = repo.hook(tip, base)
+    assert res.returncode == 1
+    assert "(commit metadata)" in res.stderr
+
+
+def test_tag_template_never_approves_the_bare_address(repo):
+    """The tag form covers the plus shape only; the bare address needs its own tag-free entry."""
+    base = repo.commit()
+    publish(repo)
+    configure_alias(repo)  # template carries {tag}
+    tip = repo.commit("g.txt", who=f"Worker {BAD}", email=ALIAS_BASE)
+    assert repo.hook(tip, base).returncode == 1
+
+
+def test_bare_name_must_match_exactly(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_bare(repo)
+    tip = repo.commit("g.txt", who=f"{BARE_TEMPLATE} extra", email=ALIAS_BASE)
+    assert repo.hook(tip, base).returncode == 1
+
+
+def test_bare_name_is_domain_bound(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_bare(repo)
+    tip = repo.commit("g.txt", who=BARE_TEMPLATE, email="worker@example.net")
+    res = repo.hook(tip, base)
+    assert res.returncode == 1
+    assert "(commit metadata)" in res.stderr
+
+
+def test_both_forms_side_by_side(repo):
+    """A tag template and a plain name in one list each cover only their own shape."""
+    base = repo.commit()
+    publish(repo)
+    scan = Path(repo.env["HERMCP_SCAN_FILE"])
+    pats = {"personal": BAD, "email": r"worker[+][a-z0-9-]+@example[.]com"}
+    scan.write_text(f"PATS = {pats!r}\nBOT_IDENTITY_ALIASES = "
+                    f"{[(ALIAS_BASE, BARE_TEMPLATE), (ALIAS_BASE, ALIAS_TEMPLATE)]!r}\n")
+    bare = repo.commit("b.txt", text="one\n", who=BARE_TEMPLATE, email=ALIAS_BASE)
+    assert repo.hook(bare, base).returncode == 0, repo.hook(bare, base).stderr
+    name, email = alias_identity("qa-reviewer")
+    tagged = repo.commit("t.txt", text="two\n", who=name, email=email)
+    assert repo.hook(tagged, base).returncode == 0, repo.hook(tagged, base).stderr
+    foreign = repo.commit("f.txt", text="three\n", who=BARE_TEMPLATE, email="someone-else@example.net")
+    assert repo.hook(foreign, base).returncode == 1
+
+
+def test_bare_name_never_exempts_message_or_file_content(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_bare(repo)
+    tip = repo.commit("g.txt", text=f"{BARE_TEMPLATE} <{ALIAS_BASE}>\n",
+                      who=BARE_TEMPLATE, email=ALIAS_BASE, msg=f"by {BARE_TEMPLATE}")
+    res = repo.hook(tip, base)
+    assert res.returncode == 1
+    assert "g.txt" in res.stderr and "(commit metadata)" in res.stderr
