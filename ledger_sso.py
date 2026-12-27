@@ -144,6 +144,7 @@ class _SessionRec:
     issuer: str = field(repr=False)         # verified IdP issuer
     subject: str = field(repr=False)        # verified IdP subject
     surface: str                            # which surface issued it
+    principal_id: str = ""                  # native: the authority the session was issued for
     native: bool = False                    # #228 handoff: no key, a trusted native principal
     issued: float = 0.0
     expires: float = 0.0
@@ -281,7 +282,6 @@ class LedgerSessions:
         # when it dies. Logout marks one record revoked — never the key's other sessions.
         self._sessions: dict[str, _SessionRec] = {}
         # #207: native session id -> principal id. A lookup aid only; the record carries the truth.
-        self._native_ids: dict[str, str] = {}
 
     # -- availability ---------------------------------------------------------------------
     @property
@@ -372,7 +372,8 @@ class LedgerSessions:
             return None
         return rec
 
-    def _resolve(self, sid: str, secret: str) -> tuple[Optional[Session], str]:
+    def _resolve(self, sid: str, secret: str,
+                 native_ok: bool = True, sso_ok: bool = True) -> tuple[Optional[Session], str]:
         """``(session, reason)`` for presented cookie material.
 
         The cookie is only a handle; this record is the authority. A session is valid while its
@@ -394,7 +395,14 @@ class LedgerSessions:
         if time.time() >= rec.expires:
             return None, "expired"
         if rec.native:
-            return self._resolve_native(rec)
+            # Gated by the native opt-in alone: no amount of cookie material makes a native
+            # session live while the handoff is off.
+            return self._resolve_native(rec) if native_ok else (None, "revoked")
+        if not sso_ok:
+            # Browser SSO is switched off on this deployment, so an SSO session is not live here —
+            # whatever cookie the browser still holds. Enforced on the caller's measured state, so
+            # a disabled feature cannot be revived by the fact that a cookie was presented.
+            return None, "revoked"
         try:
             self.p.keystore._load()
             key = self.p.keystore._keys.get(rec.key_id)
@@ -419,10 +427,12 @@ class LedgerSessions:
         """A #228 native session: same record, same deadline, no key behind it."""
         if ledger_native.policy_error(self.p.settings):
             return None, "revoked"
-        profile_id = self._native_ids.get(rec.sid)
-        if profile_id is None:
+        # The authority the session was issued for lives IN the record, so it inherits the same
+        # expiry, revocation, pruning and MAX_SESSIONS bound. A side table would keep growing
+        # outside the store and could not be killed by revoking the session.
+        if not rec.principal_id:
             return None, "revoked"
-        principal = ledger_native.read_only_principal(self.p, profile_id.split(":", 1)[-1])
+        principal = ledger_native.read_only_principal(self.p, rec.principal_id.split(":", 1)[-1])
         if principal is None:
             return None, "revoked"
         return Session(rec.sid, rec.key_fp, principal, rec.expires), ""
@@ -434,8 +444,8 @@ class LedgerSessions:
         inherits the identical deadline, revocation and bounded store - a native session is not a
         second, weaker session type.
         """
-        issued = self._issue("", "", str(principal.id), native=True, max_age=self.session_ttl)
-        self._native_ids[issued.sid] = str(principal.id)
+        issued = self._issue("", "", str(principal.id), native=True,
+                             max_age=self.session_ttl, principal_id=str(principal.id))
         self._set_session(response, issued)
 
     # -- cookie helpers (an opaque handle into the session store, nothing more) -------------
@@ -450,7 +460,8 @@ class LedgerSessions:
         return f"{rec.sid}.{rec.secret}"
 
     def _issue(self, key_id: str, key_fp: str, principal_key: str, *, issuer: str = "",
-               subject: str = "", native: bool = False, max_age: float) -> "_SessionRec":
+               subject: str = "", native: bool = False, max_age: float,
+               principal_id: str = "") -> "_SessionRec":
         """Mint a session record and bound the store.
 
         `max_age` is already the minimum of everything that can end the session early; it is
@@ -461,7 +472,7 @@ class LedgerSessions:
         rec = _SessionRec(
             sid=secrets.token_urlsafe(24), secret=secrets.token_urlsafe(32),
             key_id=key_id, key_fp=key_fp or "", issuer=issuer or "", subject=subject or "",
-            surface=self.surface.name, native=native,
+            surface=self.surface.name, native=native, principal_id=principal_id,
             issued=now, expires=now + max(0.0, float(max_age)))
         with self._lock:
             self._prune_sessions(now)
@@ -522,13 +533,19 @@ class LedgerSessions:
                 self._sessions[sid] = _SessionRec(**{**rec.__dict__, "revoked": True})
                 self._sessions.pop(sid, None)
 
-    def session_principal(self, request: Request) -> tuple[Optional[Principal], str]:
+    def session_principal(self, request: Request, native_ok: bool = False,
+                          sso_ok: bool = True) -> tuple[Optional[Principal], str]:
         """``(principal, reason)`` from the browser cookie. ``reason`` is set when a cookie was
-        presented but no longer resolves (expired, revoked, rotated, forged)."""
+        presented but no longer resolves (expired, revoked, rotated, forged).
+
+        `native_ok` is the caller's measured answer to "may a native session resolve right now?".
+        It is a parameter and not a default-true so that each session type is gated by its own
+        opt-in: this method must never be the place where a disabled feature comes back to life.
+        """
         creds = _creds(request, self.surface.session_cookie)
         if creds is None:
             return None, ""
-        session, reason = self._resolve(*creds)
+        session, reason = self._resolve(*creds, native_ok=native_ok, sso_ok=sso_ok)
         if session is None:
             return None, reason
         return session.principal, ""

@@ -26,6 +26,7 @@ from .audit import AuditLog
 from .capture import Capture, FILE_NAME as CAPTURE_FILE
 from . import client_ip
 from .client_ip import ClientInfo
+from . import ledger_native
 from . import ledger_page as LB
 from . import ledger_sso
 from .keys import KeyStore
@@ -314,11 +315,14 @@ class HermcpApp:
         principal = self.authenticate(req)
         if principal is not None:
             return principal, "", ""
-        if self.ledger_sso.available or ledger_sso.presented(req):
-            # The SSO boundary also resolves a #207 native session; reading the cookie when one is
-            # present is what lets a native handoff work on a deployment where browser SSO is not
-            # configured at all, without giving the key path anything it did not already have.
-            session, reason = self.ledger_sso.session_principal(req)
+        # The two opt-ins are independent and neither may stand in for the other. A native session
+        # resolves only when the native handoff is on; a browser SSO session only when browser SSO
+        # is on. `presented()` alone is not an opt-in: it only says a cookie was sent, and honouring
+        # it while the feature is disabled is exactly the revival this check forbids.
+        native_ok = ledger_native.handoff_enabled(self.settings)
+        if self.ledger_sso.available or native_ok:
+            session, reason = self.ledger_sso.session_principal(
+                req, native_ok=native_ok, sso_ok=self.ledger_sso.available)
             if session is not None:
                 return session, "", ""
             if reason and self.ledger_sso.available:

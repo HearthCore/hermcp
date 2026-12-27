@@ -96,6 +96,15 @@ def policy_error(settings) -> str:
     return ""
 
 
+def handoff_enabled(settings) -> bool:
+    """Whether the native handoff is usable at all — the ONLY switch the session path consults.
+
+    Deliberately separate from browser SSO: turning the handoff on must never revive a disabled
+    SSO boundary, and turning SSO off must never silently keep native sessions resolvable.
+    """
+    return not policy_error(settings)
+
+
 def evaluate(request, settings) -> Handoff:
     """(Handoff) for this request — permitted only after the gateway's own validation."""
     why = policy_error(settings)

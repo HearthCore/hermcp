@@ -87,7 +87,7 @@ def test_a_native_session_is_not_a_key_and_cannot_read_as_one(home):
     native = Native(app, None)
     native.handoff()
     principal, reason = app.ledger_sso.session_principal(
-        _req(native.raw, "/ledger"))
+        _req(native.raw, "/ledger"), native_ok=True, sso_ok=app.ledger_sso.available)
     assert reason == ""
     assert principal is not None
     assert principal.scopes.access == "read"
