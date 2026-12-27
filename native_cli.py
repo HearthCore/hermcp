@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import argparse
 
-from hermes_sdk import CliArgument, CliResult
+try:  # SDK types are only needed when Hermes registers the CLI
+    from hermes_sdk import CliArgument, CliResult
+except ModuleNotFoundError:  # pragma: no cover - standalone runtime without Hermes
+    CliArgument = CliResult = None
 
 from . import cli
 

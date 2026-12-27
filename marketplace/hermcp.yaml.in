@@ -9,7 +9,7 @@ maintainer: HearthCore
 tier: community
 category: automation
 requires_hermes: ">=1.1.1"
-version: "0.2.0"
+version: "__VERSION__"
 docs_url: https://github.com/HearthCore/hermcp
 readme: true
 platforms: [linux]

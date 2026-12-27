@@ -7,11 +7,17 @@ __version__ = "0.2.3"
 
 from pathlib import Path
 
-from hermes_sdk import Plugin, approval, gateway, turn
+try:  # the SDK ships with Hermes; the standalone server must run without it
+    from hermes_sdk import Plugin, approval, gateway, turn
+except ModuleNotFoundError:  # pragma: no cover - exercised by the no-SDK tests
+    # Outside a Hermes runtime there is no plugin host to register with, so the
+    # SDK declaration is absent instead of fatal: `python -m hermcp serve` must
+    # still import this package and serve the Ledger on its own.
+    Plugin = approval = gateway = turn = None
 
 from .native_cli import declare_cli
 
-plugin = Plugin()
+plugin = Plugin() if Plugin is not None else None
 
 
 def _start_bridge(**_kw) -> None:
@@ -86,8 +92,6 @@ def _ensure_gateway_watcher() -> None:
 
 # The SDK is the sole native entrypoint. Keep the existing observers' logic and
 # redaction; translate only the typed payload fields they actually consume.
-plugin.skill("setup", "skills/setup/SKILL.md",
-             description="Guide a human through secure H.E.R.MCP installation and setup.")
 
 
 def _approval_payload(event) -> dict:
@@ -97,14 +101,12 @@ def _approval_payload(event) -> dict:
     return {key: getattr(event, key) for key in fields}
 
 
-@plugin.on(approval.requested)
 def _approval_requested(_ctx, event) -> None:
     from .approvals_hook import handle_pre_approval_request
 
     handle_pre_approval_request(**_approval_payload(event))
 
 
-@plugin.on(approval.resolved)
 def _approval_resolved(_ctx, event) -> None:
     from .approvals_hook import handle_post_approval_response
 
@@ -113,7 +115,6 @@ def _approval_resolved(_ctx, event) -> None:
     handle_post_approval_response(**_approval_payload(event), choice=event.choice)
 
 
-@plugin.on(turn.end)
 def _turn_ended(_ctx, event) -> None:
     from .adapters.session_events import handle_turn_end
 
@@ -123,7 +124,6 @@ def _turn_ended(_ctx, event) -> None:
                     interrupted=event.interrupted)
 
 
-@plugin.on(gateway.before_dispatch)
 def _gateway_dispatch(_ctx, _event) -> None:
     # Only the actual gateway process can host its approvals bridge.
     # The watcher checks the process PID against gateway_state.json before
@@ -131,11 +131,21 @@ def _gateway_dispatch(_ctx, _event) -> None:
     _ensure_gateway_watcher()
 
 
-@plugin.setup
 def _activate(_ctx) -> None:
     # Do not open the bridge just because plugin code was imported or probed.
     # The bounded watcher starts it only once this PID is the running gateway.
     _ensure_gateway_watcher()
 
 
-declare_cli(plugin)
+if plugin is not None:
+    # Registration requires a host. Without the SDK this package is the plain
+    # standalone server: the handlers above stay defined (and importable) but
+    # nothing is registered, because there is nothing to register them with.
+    plugin.on(approval.requested)(_approval_requested)
+    plugin.on(approval.resolved)(_approval_resolved)
+    plugin.on(turn.end)(_turn_ended)
+    plugin.on(gateway.before_dispatch)(_gateway_dispatch)
+    plugin.setup(_activate)
+    plugin.skill("setup", "skills/setup/SKILL.md",
+                 description="Guide a human through secure H.E.R.MCP installation and setup.")
+    declare_cli(plugin)

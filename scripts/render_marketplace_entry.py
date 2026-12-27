@@ -18,7 +18,11 @@ def render(sha: str, output: Path, root: Path = ROOT, *, candidate_repository: s
     template = (root / "marketplace" / "hermcp.yaml.in").read_text(encoding="utf-8")
     if template.count("__CANDIDATE_SHA__") != 1:
         raise ValueError("Expected one candidate SHA placeholder")
-    text = template.replace("__CANDIDATE_SHA__", sha)
+    if template.count("__VERSION__") != 1:
+        raise ValueError("Expected one version placeholder")
+    # The manifest is the single version source; the template must never carry a
+    # second copy that can drift from it.
+    text = template.replace("__CANDIDATE_SHA__", sha).replace("__VERSION__", str(manifest["version"]))
     # CI may validate a fork PR at its actual source commit. The published
     # release template remains canonical; only the disposable candidate varies.
     if candidate_repository is not None:
