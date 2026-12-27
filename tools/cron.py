@@ -191,12 +191,15 @@ def _restricted_guard(ctx, opts):
     if opts.get("no_agent"):
         raise ToolError("forbidden", "profile-restricted keys cannot create no_agent script jobs. Nothing was changed.")
     for field in ("deliver", "failure_deliver"):
-        v = opts.get(field) or ""
-        if v.startswith("bot-chat"):
-            target = v.split(":", 1)[1] if ":" in v else ctx.profile
+        # Hermes accepts a comma separated list of targets and ignores case, so every entry is checked.
+        for part in (opts.get(field) or "").split(","):
+            platform, _, name = part.strip().partition(":")
+            if platform.strip().lower() != "bot-chat":
+                continue
+            target = name.strip().lower() or ctx.profile
             if not ctx.own(target):
-                raise ToolError("forbidden", f"{field}={v!r} would deliver into another profile's chat; this key is limited to "
-                                             f"{', '.join(ctx.principal.scopes.profiles)}. Nothing was changed.")
+                raise ToolError("forbidden", f"{field}={part.strip()!r} would deliver into another profile's chat; this key is "
+                                             f"limited to {', '.join(ctx.principal.scopes.profiles)}. Nothing was changed.")
 
 
 @reg.tool("cron_create", toolset="cron", access="write", profile_aware=True, core=True,
@@ -206,10 +209,12 @@ def _restricted_guard(ctx, opts):
           properties={**_CREATE_PROPS, "paused": {"type": "boolean", "default": False}}, required=["schedule"])
 def cron_create(ctx, schedule, prompt=None, paused=False, **opts):
     _restricted_guard(ctx, opts)
-    argv = ["cron", "create", schedule] + ([prompt] if prompt else [])
+    argv = ["cron", "create"]
     add_opts(argv, name=opts.get("name"), deliver=opts.get("deliver"), failure_deliver=opts.get("failure_deliver"),
              repeat=opts.get("repeat"), skill=opts.get("skills"), script=opts.get("script"),
              no_agent=opts.get("no_agent"), workdir=opts.get("workdir"), paused=paused)
+    # Positionals go last, behind `--`: a prompt such as "--workdir=/root" stays a prompt.
+    argv += ["--", schedule] + ([prompt] if prompt else [])
     return run_write(ctx, "create cron job", argv)
 
 

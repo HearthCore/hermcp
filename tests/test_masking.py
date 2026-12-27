@@ -230,12 +230,14 @@ def test_mcp_remove_dry_run_and_real_have_no_secret_not_even_edges(call):
 
 def test_mcp_add_enable_disable_responses(call):
     _seed(call)
-    ok, r, raw = call("mcp_add", name="n1", command="x", env={"SUBWAVE_ADMIN_PASS": PASS})       # literal secret refused
-    assert not ok and r["code"] == "rejected"
-    clean(raw)
-    ok, r, raw = call("mcp_add", name="n1", command="x", env={"SOME_PASS": "${SOME_PASS}", "MODE": "fast"})
-    assert ok and r["applied"] and {c["change"] for c in r["changes"]} == {"added"}
-    assert any(c.get("after") == "${SOME_PASS}" for c in r["changes"])
+    for dry in (True, False):                                               # a literal header secret is stored, never echoed
+        ok, r, raw = call("mcp_add", name="n1", url="https://example.invalid/mcp",
+                          headers={"Authorization": f"Bearer {PASS}", "X-Api-Key": PASS}, dry_run=dry)
+        assert ok, raw
+        clean(raw)
+        assert {c["change"] for c in r["changes"]} == {"added"}
+    ok, r, raw = call("mcp_list", detail=True)
+    assert ok and PASS not in raw                                           # read style: masked, edges only
     for tool in ("mcp_disable", "mcp_enable"):
         for dry in (True, False):
             ok, r, raw = call(tool, name="subwave", dry_run=dry)

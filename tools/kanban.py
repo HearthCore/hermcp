@@ -314,12 +314,12 @@ def kanban_create(ctx, title, board=None, body=None, assignee=None, parents=None
                                   "would_bind": "card after creation"}}
     elif workstream:
         box.ws_open(workstream, ctx.principal.id, ctx.principal.name)   # refuses before any card is created
-    argv = ["create", title]
+    argv = ["create"]
     add_opts(argv, assignee=assignee, parent=parents, priority=priority, triage=triage, tenant=tenant,
              idempotency_key=idempotency_key, skill=skills, created_by=_author(ctx))
     if body:
         argv += ["--body-file", "-"]
-    argv.append("--json")
+    argv += ["--json", "--", title]         # title last, behind `--`, so it is never read as an option
     res = _write(ctx, "create task", argv, board, stdin=body or None, json_out=True)
     if ws_plan is not None:
         return {**res, **ws_plan}

@@ -40,7 +40,7 @@ footer{color:var(--dim);font-size:11px;padding:0 26px 40px;max-width:1180px}
 
 </style></head><body>
 <header><h1>herm<span>cp</span> — tool catalog</h1>
-<div class='sub'>What an MCP client sees. Generated from the live registry (hermcp 0.2.0). Regenerate: <code>python -m hermcp docs</code></div></header>
+<div class='sub'>What an MCP client sees. Generated from the live registry (hermcp 0.2.1). Regenerate: <code>python -m hermcp docs</code></div></header>
 <div class='wrap'>
 <div class='grid'>
 <div class='stat'><b>150</b>tools total</div>
@@ -719,10 +719,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
     &quot;backup&quot;
   ]
 }</pre></details></div>
-<div class='card' data-h='config_set config write set a config value by dotted key. the value is passed as a string and type-coerced; the file is validated, a backup is made first, and the change is rolled back if the result is invalid. upper_case env names are refused (use secret_set). returns a diff of the changed keys (secret values never shown: &#x27;(secret geändert)&#x27;) and the backup name; use dry_run to preview. core'>
+<div class='card' data-h='config_set config write set a config value by dotted key. the value is passed as a string and type-coerced; the file is validated, a backup is made first, and the change is rolled back if the result is invalid. upper_case env names are refused (use secret_set). keys that run commands (mcp_servers, hooks, quick_commands) are never written here; a write key may only change plugins.entries.&lt;id&gt;.settings.* and a few harmless settings, the rest needs admin. returns a diff of the changed keys (secret values never shown: &#x27;(secret geändert)&#x27;) and the backup name; use dry_run to preview. core'>
 <div class='name'>config_set</div>
 <div class='badges'><span class='b' style='color:#d29922;border-color:#d29922'>write</span><span class='b' style='color:#3fb950;border-color:#3fb950'>core</span><span class='b'>profile-aware</span></div>
-<p class='desc'>Set a config value by dotted key. The value is passed as a string and type-coerced; the file is validated, a backup is made first, and the change is rolled back if the result is invalid. UPPER_CASE env names are refused (use secret_set). Returns a diff of the changed keys (secret values never shown: &#x27;(secret geändert)&#x27;) and the backup name; use dry_run to preview.</p>
+<p class='desc'>Set a config value by dotted key. The value is passed as a string and type-coerced; the file is validated, a backup is made first, and the change is rolled back if the result is invalid. UPPER_CASE env names are refused (use secret_set). Keys that run commands (mcp_servers, hooks, quick_commands) are never written here; a write key may only change plugins.entries.&lt;id&gt;.settings.* and a few harmless settings, the rest needs admin. Returns a diff of the changed keys (secret values never shown: &#x27;(secret geändert)&#x27;) and the backup name; use dry_run to preview.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,
@@ -2461,10 +2461,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
   ]
 }</pre></details></div>
 <h2>mcp <em>(7)</em></h2>
-<div class='card' data-h='mcp_add mcp write add an mcp server entry: `url` (http/sse) or `command` with optional `args` (stdio), exactly one. env and header values that look secret must be ${var} references; store the value itself with secret_set. fails if the name already exists. '>
+<div class='card' data-h='mcp_add mcp write add an http mcp server entry: `url` plus optional `headers`. stdio servers (a command hermes would run) cannot be added here; the owner sets them up with `hermes mcp add`. prefer secret_set for secrets. ${var} references in url or headers need an admin key. fails if the name already exists. '>
 <div class='name'>mcp_add</div>
 <div class='badges'><span class='b' style='color:#d29922;border-color:#d29922'>write</span><span class='b'>profile-aware</span></div>
-<p class='desc'>Add an MCP server entry: `url` (HTTP/SSE) or `command` with optional `args` (stdio), exactly one. Env and header values that look secret must be ${VAR} references; store the value itself with secret_set. Fails if the name already exists.</p>
+<p class='desc'>Add an HTTP MCP server entry: `url` plus optional `headers`. stdio servers (a command Hermes would run) cannot be added here; the owner sets them up with `hermes mcp add`. Prefer secret_set for secrets. ${VAR} references in url or headers need an admin key. Fails if the name already exists.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,
@@ -2475,30 +2475,16 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
       &quot;description&quot;: &quot;MCP server name&quot;
     },
     &quot;url&quot;: {
-      &quot;type&quot;: &quot;string&quot;
-    },
-    &quot;command&quot;: {
-      &quot;type&quot;: &quot;string&quot;
-    },
-    &quot;args&quot;: {
-      &quot;type&quot;: &quot;array&quot;,
-      &quot;items&quot;: {
-        &quot;type&quot;: &quot;string&quot;
-      }
-    },
-    &quot;env&quot;: {
-      &quot;type&quot;: &quot;object&quot;,
-      &quot;additionalProperties&quot;: {
-        &quot;type&quot;: &quot;string&quot;
-      },
-      &quot;description&quot;: &quot;env vars for stdio servers; values must be ${VAR} refs or plain non-secret text&quot;
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;minLength&quot;: 8,
+      &quot;maxLength&quot;: 2000
     },
     &quot;headers&quot;: {
       &quot;type&quot;: &quot;object&quot;,
       &quot;additionalProperties&quot;: {
         &quot;type&quot;: &quot;string&quot;
       },
-      &quot;description&quot;: &quot;HTTP headers; secret values must be ${VAR} refs&quot;
+      &quot;description&quot;: &quot;HTTP headers, e.g. Authorization&quot;
     },
     &quot;enabled&quot;: {
       &quot;type&quot;: &quot;boolean&quot;,
@@ -2516,7 +2502,8 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
   },
   &quot;additionalProperties&quot;: false,
   &quot;required&quot;: [
-    &quot;name&quot;
+    &quot;name&quot;,
+    &quot;url&quot;
   ]
 }</pre></details></div>
 <div class='card' data-h='mcp_disable mcp write disable an mcp server without removing it (takes effect for new sessions). '>
@@ -3359,10 +3346,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
   &quot;properties&quot;: {},
   &quot;additionalProperties&quot;: false
 }</pre></details></div>
-<div class='card' data-h='plugins_disable plugins write disable a plugin without removing it. '>
+<div class='card' data-h='plugins_disable plugins write disable a plugin without removing it. needs an admin key. '>
 <div class='name'>plugins_disable</div>
 <div class='badges'><span class='b' style='color:#d29922;border-color:#d29922'>write</span><span class='b'>profile-aware</span></div>
-<p class='desc'>Disable a plugin without removing it.</p>
+<p class='desc'>Disable a plugin without removing it. Needs an admin key.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,
@@ -3387,10 +3374,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
     &quot;name&quot;
   ]
 }</pre></details></div>
-<div class='card' data-h='plugins_enable plugins write enable a plugin for this profile (never grants built-in tool override). '>
+<div class='card' data-h='plugins_enable plugins write enable a plugin for this profile (never grants built-in tool override). needs an admin key. '>
 <div class='name'>plugins_enable</div>
 <div class='badges'><span class='b' style='color:#d29922;border-color:#d29922'>write</span><span class='b'>profile-aware</span></div>
-<p class='desc'>Enable a plugin for this profile (never grants built-in tool override).</p>
+<p class='desc'>Enable a plugin for this profile (never grants built-in tool override). Needs an admin key.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,

@@ -1,6 +1,7 @@
 """plugins toolset: list, info, enable/disable, install/update/remove (admin)."""
 from __future__ import annotations
 
+from .. import config_policy
 from ..adapters import listing as L
 from ..adapters.common import cli_json, cli_text
 from ..registry import ToolError
@@ -101,15 +102,17 @@ def plugins_check_updates(ctx):
 
 
 @reg.tool("plugins_enable", toolset="plugins", access="write", profile_aware=True,
-          description="Enable a plugin for this profile (never grants built-in tool override).",
+          description="Enable a plugin for this profile (never grants built-in tool override). Needs an admin key.",
           properties={"name": NAME}, required=["name"])
 def plugins_enable(ctx, name):
+    config_policy.require_admin(ctx, f"enabling plugin {name!r}", "a plugin runs code inside Hermes")
     return run_write(ctx, f"enable plugin {name}", ["plugins", "enable", name, "--no-allow-tool-override"])
 
 
 @reg.tool("plugins_disable", toolset="plugins", access="write", profile_aware=True,
-          description="Disable a plugin without removing it.", properties={"name": NAME}, required=["name"])
+          description="Disable a plugin without removing it. Needs an admin key.", properties={"name": NAME}, required=["name"])
 def plugins_disable(ctx, name):
+    config_policy.require_admin(ctx, f"disabling plugin {name!r}", "it may be a guard or this server itself")
     return run_write(ctx, f"disable plugin {name}", ["plugins", "disable", name])
 
 

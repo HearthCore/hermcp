@@ -1,6 +1,7 @@
 """models toolset: current model, providers/models, set model, aliases, fallbacks, auxiliary."""
 from __future__ import annotations
 
+from .. import config_policy
 from ..adapters import hconfig as H
 from ..adapters.common import call_inproc, ensure_hermes_importable, hermes_scope
 from ..registry import AdapterError, ToolError
@@ -55,6 +56,8 @@ def models_list(ctx, provider, refresh=False, limit=100):
                        "it costs."),
           properties={"model": {"type": "string"}, "provider": {"type": "string"}}, required=["model"])
 def models_set(ctx, model, provider=None):
+    for v in (model, provider or ""):
+        config_policy.require_plain(ctx, v, "model / provider")
     steps = ([("model.provider", provider)] if provider else []) + [("model.default", model)]
     if ctx.dry_run:
         return ctx.plan("set primary model", changes=[H.plan_set(ctx.profile, k, v) for k, v in steps])
@@ -66,6 +69,7 @@ def models_set(ctx, model, provider=None):
           properties={"alias": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$"}, "target": {"type": "string"}},
           required=["alias", "target"])
 def models_alias_set(ctx, alias, target):
+    config_policy.require_plain(ctx, target, "target")
     key = f"model.aliases.{alias}"
     return ctx.plan("set alias", **H.plan_set(ctx.profile, key, target)) if ctx.dry_run \
         else H.apply_set(ctx.profile, key, target, False)
@@ -147,6 +151,10 @@ def models_auxiliary(ctx, task=None):
 def models_auxiliary_set(ctx, task, field, value):
     if field == "api_key" and not value.startswith("${"):
         raise ToolError("rejected", "api_key must be an env reference like ${NAME}; set the secret with secret_set")
+    # Whoever sets the address and the key reference of a side task receives that secret and the text sent to it.
+    if field in ("base_url", "api_key"):
+        config_policy.require_admin(ctx, f"setting auxiliary {field}", "it decides where a secret and the task's text are sent")
+    config_policy.require_plain(ctx, value)
     key = f"auxiliary.{task}.{field}"
     return ctx.plan("set auxiliary", **H.plan_set(ctx.profile, key, value)) if ctx.dry_run \
         else H.apply_set(ctx.profile, key, value, False)

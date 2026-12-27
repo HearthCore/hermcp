@@ -173,6 +173,13 @@ def call_inproc(fn, *a, **kw):
 def run_hermes(argv: list[str], profile: str | None = None, timeout: float = 30.0,
                stdin: str | None = None) -> subprocess.CompletedProcess:
     """Run `hermes [-p profile] <argv>` with a timeout. Returns CompletedProcess with ANSI stripped."""
+    # Hermes picks up `-p` / `--profile` ANYWHERE before `--`, ahead of argparse. A caller-supplied
+    # argument must never choose the profile; only the `profile` parameter does.
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in ("-p", "--profile") or arg.startswith("--profile="):
+            raise ToolError("invalid_arguments", "a value must not be a profile option (-p / --profile)")
     cmd = [hermes_bin()]
     if profile and profile != "default":
         cmd += ["-p", profile]

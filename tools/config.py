@@ -1,6 +1,7 @@
 """config toolset: get/set/unset (validated + backup), check, backups."""
 from __future__ import annotations
 
+from .. import config_policy
 from ..adapters import hconfig as H
 from ..registry import ToolError
 from . import reg
@@ -20,7 +21,9 @@ def config_get(ctx, key: str | None = None):
 @reg.tool("config_set", toolset="config", access="write", profile_aware=True, core=True,
           description=("Set a config value by dotted key. The value is passed as a string and type-coerced; the file is "
                        "validated, a backup is made first, and the change is rolled back if the result is invalid. "
-                       "UPPER_CASE env names are refused (use secret_set). Returns a diff of the changed keys (secret values never shown: '(secret geändert)') and the "
+                       "UPPER_CASE env names are refused (use secret_set). "
+                       "Keys that run commands (mcp_servers, hooks, quick_commands) are never written here; a write key may only "
+                       "change plugins.entries.<id>.settings.* and a few harmless settings, the rest needs admin. Returns a diff of the changed keys (secret values never shown: '(secret geändert)') and the "
                        "backup name; use dry_run to preview."),
           properties={"key": KEY, "value": {"type": "string"}, "force": {"type": "boolean", "default": False,
                                                           "description": "Allow replacing a whole section with a scalar and writing a known key under a wrong prefix"}},
@@ -28,6 +31,7 @@ def config_get(ctx, key: str | None = None):
 def config_set(ctx, key: str, value: str, force: bool = False):
     if H.is_env_style(key):
         raise ToolError("rejected", "env/secret names are not editable here; use secret_set (needs secrets_write)")
+    config_policy.authorize(ctx, key, value, force)
     if ctx.dry_run:
         return ctx.plan(f"set {key}", **H.public(H.plan_set(ctx.profile, key, value)))
     return H.apply_set(ctx.profile, key, value, force)
@@ -40,6 +44,7 @@ def config_set(ctx, key: str, value: str, force: bool = False):
 def config_unset(ctx, key: str):
     if H.is_env_style(key):
         raise ToolError("rejected", "env/secret names are not editable here")
+    config_policy.authorize(ctx, key)
     if ctx.dry_run:
         return ctx.plan(f"unset {key}", **H.public(H.plan_unset(ctx.profile, key)))
     return H.apply_unset(ctx.profile, key)

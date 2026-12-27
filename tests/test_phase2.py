@@ -178,8 +178,8 @@ def test_sessions_write_tools(call, sess):
 
 # ---- mcp ---------------------------------------------------------------------------------
 def test_mcp_add_enable_remove(call):
-    ok, r = call("mcp_add", name="demo", url="https://example.invalid/mcp", headers={"Authorization": "literal-secret"})
-    assert not ok and r["code"] == "rejected"
+    ok, r = call("mcp_add", name="demo", command="/bin/sh", args=["-c", "id"])     # stdio is not offered at all
+    assert not ok and "demo" not in (cfg(call).get("mcp_servers") or {})
     ok, r = call("mcp_add", name="demo", url="https://example.invalid/mcp", headers={"Authorization": "${DEMO_TOKEN}"}, dry_run=True)
     assert ok and not r["applied"] and "mcp_servers" not in cfg(call)
     ok, r = call("mcp_add", name="demo", url="https://example.invalid/mcp", headers={"Authorization": "${DEMO_TOKEN}"})
@@ -238,8 +238,8 @@ def test_cron_lifecycle(call, cli_log):
     assert call("cron_show", job_id="nope")[1]["code"] == "not_found"
     ok, r = call("cron_create", schedule="every 2h", prompt="say hi", name="n", deliver="local", skills=["a", "b"], paused=True)
     assert ok and r["applied"]
-    assert cli_log()[-1]["argv"] == ["cron", "create", "every 2h", "say hi", "--name", "n", "--deliver", "local",
-                                     "--skill", "a", "--skill", "b", "--paused"]
+    assert cli_log()[-1]["argv"] == ["cron", "create", "--name", "n", "--deliver", "local",
+                                     "--skill", "a", "--skill", "b", "--paused", "--", "every 2h", "say hi"]
     call("cron_edit", job_id="abc123", name="renamed", no_agent=False, script="")
     assert cli_log()[-1]["argv"] == ["cron", "edit", "abc123", "--agent", "--name", "renamed", "--script", ""]
     assert call("cron_edit", job_id="abc123")[1]["code"] == "invalid_arguments"

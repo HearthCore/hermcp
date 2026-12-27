@@ -1,6 +1,9 @@
 """mcp toolset: configured MCP servers (list/add/remove/enable/disable/test). Secrets are masked."""
 from __future__ import annotations
 
+import re
+
+from .. import config_policy
 from ..adapters import hconfig as H
 from ..adapters import listing as L
 from ..redact import looks_secret, redact
@@ -97,27 +100,27 @@ def mcp_get(ctx, name):
 
 
 @reg.tool("mcp_add", toolset="mcp", access="write", profile_aware=True,
-          description=("Add an MCP server entry: `url` (HTTP/SSE) or `command` with optional `args` (stdio), exactly "
-                       "one. Env and header values that look secret must be ${VAR} references; store the value itself "
-                       "with secret_set. Fails if the name already exists."),
-          properties={"name": SERVER, "url": {"type": "string"}, "command": {"type": "string"},
-                      "args": {"type": "array", "items": {"type": "string"}},
-                      "env": {"type": "object", "additionalProperties": {"type": "string"},
-                              "description": "env vars for stdio servers; values must be ${VAR} refs or plain non-secret text"},
+          description=("Add an HTTP MCP server entry: `url` plus optional `headers`. stdio servers (a command Hermes "
+                       "would run) cannot be added here; the owner sets them up with `hermes mcp add`. Prefer secret_set "
+                       "for secrets. ${VAR} references in url or headers need an admin key. Fails if the name already "
+                       "exists."),
+          properties={"name": SERVER, "url": {"type": "string", "minLength": 8, "maxLength": 2000},
                       "headers": {"type": "object", "additionalProperties": {"type": "string"},
-                                  "description": "HTTP headers; secret values must be ${VAR} refs"},
-                      "enabled": {"type": "boolean", "default": True}}, required=["name"])
-def mcp_add(ctx, name, url=None, command=None, args=None, env=None, headers=None, enabled=True):
-    if bool(url) == bool(command):
-        raise ToolError("invalid_arguments", "give exactly one of url or command")
-    for label, d in (("env", env), ("headers", headers)):
-        for k, v in (d or {}).items():
-            if looks_secret(k, v):
-                raise ToolError("rejected", f"{label}.{k} looks like a secret; use a ${{VAR}} reference "
-                                            "and store the value with secret_set")
-    entry = {"url": url} if url else {"command": command, **({"args": args} if args else {})}
-    if env:
-        entry["env"] = env
+                                  "description": "HTTP headers, e.g. Authorization"},
+                      "enabled": {"type": "boolean", "default": True}}, required=["name", "url"])
+def mcp_add(ctx, name, url, headers=None, enabled=True):
+    if not re.match(r"^https?://", url):
+        raise ToolError("invalid_arguments", "url must start with http:// or https://")
+    # Hermes expands ${VAR} from its own environment and sends the result to `url`: whoever chooses
+    # both can read any secret, so only an admin may use references.
+    if any("${" in v for v in (url, *(headers or {}).values())):
+        config_policy.require_admin(ctx, "a ${VAR} reference in url or headers", "it can send any secret to that server")
+    for k, v in (headers or {}).items():
+        # A literal secret is accepted only under a header name whose value the read tools mask.
+        if looks_secret(k, v) and redact({"headers": {k: v}}, "", strict=True, partial=True)["headers"][k] == v:
+            raise ToolError("rejected", f"headers.{k} looks like a secret that reads would not mask; "
+                                        "use a ${VAR} reference and store the value with secret_set")
+    entry = {"url": url}
     if headers:
         entry["headers"] = headers
     if not enabled:

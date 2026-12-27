@@ -6,7 +6,17 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26
+
+Security release. Update and restart hermcp, then check `mcp_list`, `hooks`, `quick_commands` and your cron jobs for entries you did not add.
+
 - **Native context telemetry:** opt-in bounded session context and cache observations on existing tools, with explicit scoped cumulative usage pre-admission snapshots and optional permission-scoped immutable MCP return-route context ([#197](https://github.com/HearthCore/hermcp/issues/197)).
+
+- **Security (breaking):** `config_set` / `config_unset` are tiered. Command-running keys (`mcp_servers`, `hooks`, `hooks_auto_accept`, `quick_commands`) are never written; a write key may change only `plugins.entries.<id>.settings.*` and a short list of harmless settings; everything else needs admin. `plugins_enable` / `plugins_disable` need admin, as do `base_url` and `api_key` in `models_auxiliary_set`. A write key is refused with `approval_unavailable` and guidance until an approval channel exists.
+
+- **Security (breaking):** `mcp_add` adds HTTP servers only; `command`, `args` and `env` are gone, and `config_set` / `config_unset` no longer write `mcp_servers`. Set up stdio servers with `hermes mcp add`. `${VAR}` references in an MCP server's URL or headers need an admin key.
+
+- **Security:** caller-supplied text can no longer be read by the Hermes CLI as an option (profile selection, cron `--workdir` and the like), and the cron delivery guard for profile-bound keys checks every listed target.
 
 - **Workstream run provenance:** retain exact native run-to-session evidence at admission and retry safely after restart, without inferring delegated membership ([#177](https://github.com/HearthCore/hermcp/issues/177)).
 

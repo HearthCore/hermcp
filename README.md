@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml/badge.svg)](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.2.0-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.2.1-green.svg)](CHANGELOG.md)
 
 **H.E.R.MCP (Hermes Environment Remote MCP)** connects your personal or specialist Hermes agents to MCP clients, without giving those clients direct shell access to the host. Ask from ChatGPT, your Dot, Claude, Codex or another compatible client; Hermes does the authorized work on your own infrastructure.
 
-> **H.E.R.MCP 0.2.0.** The current interfaces and limitations are documented below. This is an independent community project, not affiliated with or endorsed by Nous Research or OpenAI.
+> **H.E.R.MCP 0.2.1.** The current interfaces and limitations are documented below. This is an independent community project, not affiliated with or endorsed by Nous Research or OpenAI.
 
 <p align="center">
   <img src="docs/architecture.svg" alt="H.E.R.MCP architecture: client, optional TLS proxy, and self-hosted Hermes trust boundaries, scoped authorization, execution and native event return paths" width="900">

@@ -86,3 +86,18 @@ connector inherits the scopes of the `hmcp_` key pasted on its consent page (see
 `keys rename` and `keys scopes` only touch metadata — a running key keeps its token (the name and scopes are
 not part of the hash), and the server picks the change up at the next request.
 
+## What a `write` key cannot change
+
+`access: write` does not allow changing what runs on the host or what guards it. [`config_policy.py`](../config_policy.py) decides:
+
+| Change | `write` | `admin` |
+|---|---|---|
+| `mcp_servers`, `hooks`, `hooks_auto_accept`, `quick_commands` through `config_set` / `config_unset` | never | never |
+| `plugins.entries.<id>.settings.*` and a few harmless settings (model, compression, memory limits, display) | yes | yes |
+| every other config key, known or not | refused | yes |
+| `plugins_enable` / `plugins_disable`, auxiliary `base_url` / `api_key`, `${VAR}` in an MCP server's URL or headers | refused | yes |
+
+A refusal that an owner approval could lift returns `approval_unavailable` with a `guidance` field. No approval channel exists yet.
+
+MCP servers: `mcp_add` adds HTTP servers only. Set up stdio servers with `hermes mcp add` on the host.
+

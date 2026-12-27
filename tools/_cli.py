@@ -15,11 +15,11 @@ def add_opts(argv: list[str], **opts: Any) -> list[str]:
             continue
         if val is True:
             argv.append(flag)
-        elif isinstance(val, (list, tuple)):
-            for v in val:
-                argv += [flag, str(v)]
         else:
-            argv += [flag, str(val)]
+            for v in (val if isinstance(val, (list, tuple)) else (val,)):
+                text = str(v)
+                # `--flag=value` keeps a value that starts with "-" from being read as another option.
+                argv += [f"{flag}={text}"] if text.startswith("-") else [flag, text]
     return argv
 
 
