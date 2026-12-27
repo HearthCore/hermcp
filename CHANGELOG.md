@@ -8,6 +8,8 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ### Added
 
+- **Ledger card in the chat (MCP Apps):** clients with the `io.modelcontextprotocol/ui` extension show a card on `ledger` with verdict, counts, running runs, waiting approvals and a button to `/ledger/approvals`. The card decides nothing, and other clients keep the text digest. See [Ledger card](docs/ledger-card.md).
+
 - Optional browser sign-in for the Ledger (`HERMCP_LEDGER_SSO`): a separate, short-lived, opaque read-only session cookie, issued after the shared Hermes OIDC adapter verifies the identity and a configured `HERMCP_LEDGER_OIDC_IDENTITIES` entry maps it to an active key by ID. The API-key path, `HERMCP_LEDGER_AUTH=none` and every existing deployment behave exactly as before; nothing new is on unless the setting is. The session is revalidated against the key store on every request (revoke, expiry and rotation end it; a scope change is picked up), carries only the mapped key's scopes, never contains the key's token, and shares no cookie, state space or mapping with the MCP OAuth flow. The login screen follows the shared GDev login pattern (explicit API-key form, `or` separator, optional SSO button), with a bounded `HERMCP_OIDC_LABEL` and English/German text ([#206](https://github.com/HearthCore/hermcp/issues/206)).
 
 - Browser sessions are independent and server-owned: each sign-in mints a random opaque handle and a server-side record (mapped key, verified issuer/subject, surface, issue time). The deadline is the minimum of the configured TTL, the IdP token expiry and the key's own lifetime; logout or key rotation ends exactly the one session, and removing the mapping ends every session issued for it.
