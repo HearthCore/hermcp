@@ -25,9 +25,9 @@ def test_the_ledger_tool_names_its_view_and_the_view_can_be_read(make):  # noqa:
     assert "resources" in rpc(rig, token, "initialize")["result"]["capabilities"]
     tools = {t["name"]: t for t in rpc(rig, token, "tools/list")["result"]["tools"]}
     assert tools["ledger"]["_meta"]["ui"] == {"resourceUri": ledger_card.URI}
-    assert [n for n, t in tools.items() if "_meta" in t] == ["ledger"]
+    assert [n for n, t in tools.items() if "_meta" in t] == ["ledger", "workboard"]
 
-    (listed,) = rpc(rig, token, "resources/list")["result"]["resources"]
+    listed, _workboard = rpc(rig, token, "resources/list")["result"]["resources"]
     assert listed["uri"] == ledger_card.URI and listed["mimeType"] == "text/html;profile=mcp-app"
     (content,) = rpc(rig, token, "resources/read", {"uri": ledger_card.URI})["result"]["contents"]
     assert content["mimeType"] == listed["mimeType"] and "ui/initialize" in content["text"]

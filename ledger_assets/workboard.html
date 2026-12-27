@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>H.E.R.MCP Workboard</title>
+<style>
+/* GDev terminal look, as ledger_assets/card.html. No external requests. */
+:root {
+  --bg: #070a08; --panel: #101711; --panel-dark: #0c110d; --ink: #d6e4d8; --dim: #7e9384;
+  --green: #00ff41; --amber: #ffb347; --red: #ff5c5c; --cyan: #39c8e0;
+  --line: rgba(0, 255, 65, .16); --line2: rgba(0, 255, 65, .32);
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: "Sora", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); font: 400 12.5px/1.45 var(--mono); }
+body { padding: 12px; }
+header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+h1 { font: 700 15px/1.2 var(--sans); margin: 0; flex: 1 1 auto; }
+h1 b { color: var(--green); }
+h2 { font: 600 11px/1.2 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: var(--dim);
+     margin: 14px 0 6px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(95px, 1fr)); gap: 8px; margin-top: 10px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 8px 10px; }
+.tile strong { display: block; font: 700 20px/1.2 var(--sans); }
+.tile span { color: var(--dim); font-size: 11px; }
+.tile.hot strong { color: var(--green); }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 0 12px; align-items: start; }
+ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+li { background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 7px 10px;
+     min-width: 0; overflow-wrap: anywhere; }
+li.busy { border-color: var(--line2); box-shadow: inset 2px 0 0 var(--green); }
+.meta { color: var(--dim); font-size: 11px; }
+.sub { margin: 4px 0 0; padding-left: 9px; border-left: 1px solid var(--line2); }
+.sub div { margin-top: 2px; }
+.tag { display: inline-block; border: 1px solid var(--line); border-radius: 3px; padding: 0 5px; margin-right: 6px;
+       font-size: 10.5px; color: var(--cyan); }
+.tag.run { color: var(--green); border-color: var(--line2); }
+.tag.blocked, .tag.failed, .tag.lost, .tag.interrupted { color: var(--amber); }
+button { font: 600 12px/1 var(--mono); color: var(--ink); background: var(--panel); border: 1px solid var(--line2);
+         border-radius: 3px; padding: 7px 11px; cursor: pointer; }
+button:hover, button:focus-visible { border-color: var(--green); }
+button[hidden], section[hidden] { display: none; }
+p { margin: 8px 0 0; }
+.dim { color: var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1><b>H.E.R.MCP</b> Workboard</h1>
+  <span class="meta" id="stamp"></span>
+  <button type="button" id="refresh" hidden></button>
+  <button type="button" id="expand" hidden></button>
+</header>
+<div class="tiles" id="tiles"></div>
+<p class="dim" id="note"></p>
+<div class="cols">
+  <div>
+    <section id="bot_chats-box" hidden><h2 id="bot_chats-title"></h2><ul id="bot_chats"></ul></section>
+    <section id="live-box" hidden><h2 id="live-title"></h2><ul id="live"></ul></section>
+    <section id="sessions-box" hidden><h2 id="sessions-title"></h2><ul id="sessions"></ul></section>
+  </div>
+  <div>
+    <section id="workstreams-box" hidden><h2 id="workstreams-title"></h2><ul id="workstreams"></ul></section>
+    <section id="kanban-box" hidden><h2 id="kanban-title"></h2><ul id="kanban"></ul></section>
+  </div>
+</div>
+<p class="meta" id="foot"></p>
+<script>
+"use strict";
+(() => {
+  // MCP Apps (specification 2026-01-26): JSON-RPC over postMessage with the host. All data is untrusted text and
+  // reaches the page through textContent only. The page reads one tool, `workboard`, on open and on a click:
+  // it never polls.
+  const TEXT = {
+    en: { loading: "Waiting for the workboard…", refresh: "Refresh", expand: "Expand", asof: "as of",
+      running: "agents running", chats: "bot chats", streams: "workstreams", open: "open cards",
+      bot_chats: "Bot chats", live: "Running now", sessions: "Recent sessions", workstreams: "Your workstreams",
+      kanban: "Open Kanban cards", empty: "Nothing to show.", unreadable: "The result could not be read.",
+      hidden: "Not visible to this key:", errors: "Not readable right now:", msgs: "messages", more: "more",
+      cancelled: "The call was cancelled.", untitled: "(untitled)", min: "min" },
+    de: { loading: "Warte auf das Workboard…", refresh: "Aktualisieren", expand: "Vergrößern", asof: "Stand",
+      running: "Agenten laufen", chats: "Bot-Chats", streams: "Workstreams", open: "offene Karten",
+      bot_chats: "Bot-Chats", live: "Läuft gerade", sessions: "Letzte Sessions", workstreams: "Deine Workstreams",
+      kanban: "Offene Kanban-Karten", empty: "Nichts zu zeigen.", unreadable: "Das Ergebnis ist nicht lesbar.",
+      hidden: "Für diesen Key nicht sichtbar:", errors: "Gerade nicht lesbar:", msgs: "Nachrichten", more: "weitere",
+      cancelled: "Der Aufruf wurde abgebrochen.", untitled: "(ohne Titel)", min: "min" },
+  };
+  let t = TEXT.en, locale = "en", data = null, nextId = 1, mode = "inline", canExpand = false, fallback = null;
+  const waiting = new Map();
+  const $ = (id) => document.getElementById(id);
+
+  const send = (msg) => window.parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+  const notify = (method, params) => send({ method, params });
+  const request = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => { waiting.delete(id); reject(new Error("timeout")); }, 60000);
+    waiting.set(id, { resolve, reject, timer });
+    send({ id, method, params });
+  });
+
+  function el(tag, text, cls) {
+    const node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (cls) node.className = cls;
+    return node;
+  }
+
+  const tag = (status) => el("span", status, "tag " + (["running", "queued"].includes(status) ? "run" : status));
+  const clock = (ts) => typeof ts === "number"
+    ? new Date(ts * 1000).toLocaleString(locale, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+    : (ts || "");
+
+  function item(status, title, meta, busy) {
+    const li = el("li", null, busy ? "busy" : "");
+    const head = el("div");
+    if (status) head.append(tag(status));
+    head.append(document.createTextNode(title || t.untitled));
+    li.append(head);
+    if (meta) li.append(el("div", meta, "meta"));
+    return li;
+  }
+
+  function members(stream) {
+    const box = el("div", null, "sub");
+    for (const r of stream.runs) {
+      const line = el("div");
+      line.append(tag(r.status || (r.done ? "done" : "queued")), document.createTextNode("Run " + r.run_id + " · " + r.profile));
+      box.append(line);
+    }
+    for (const c of stream.cards) {
+      const line = el("div");
+      line.append(tag(c.status || "?"), document.createTextNode(c.title || c.card_id));
+      box.append(line);
+    }
+    return box;
+  }
+
+  function list(name, items, total) {
+    const present = data[name] !== undefined && data[name] !== null;
+    $(name + "-box").hidden = !present;
+    $(name + "-title").textContent = t[name];
+    $(name).replaceChildren(...items);
+    if (!items.length) $(name).append(el("li", t.empty, "meta"));
+    if (total > items.length) $(name).append(el("li", "+" + (total - items.length) + " " + t.more, "meta"));
+  }
+
+  function tile(value, label, hot) {
+    const box = el("div", null, hot ? "tile hot" : "tile");
+    box.append(el("strong", value), el("span", label));
+    return box;
+  }
+
+  function render() {
+    const bots = data.bot_chats || [], live = data.live || [], sessions = data.sessions || [];
+    const streams = data.workstreams || [], kanban = data.kanban;
+    const tiles = [];
+    if (data.live) tiles.push(tile(live.length, t.running, live.length > 0));
+    if (data.bot_chats) tiles.push(tile(bots.length, t.chats));
+    tiles.push(tile(streams.length, t.streams));
+    if (kanban) tiles.push(tile(kanban.open, t.open));
+    $("tiles").replaceChildren(...tiles);
+
+    const byId = new Map(streams.map((w) => [w.id, w]));
+    list("bot_chats", bots.map((c) => {
+      const li = item(c.running, c.title, c.profile + " · " + clock(c.last_active), !!c.running);
+      for (const id of c.workstreams || []) {
+        if (!byId.has(id)) continue;
+        li.append(el("div", id, "meta"), members(byId.get(id)));
+      }
+      return li;
+    }));
+    list("live", live.map((a) => item("running", a.session_title || a.kind,
+      [a.kind, a.profile, a.source, a.current_tool,
+        typeof a.elapsed_s === "number" ? Math.ceil(a.elapsed_s / 60) + " " + t.min : null]
+        .filter(Boolean).join(" · "), true)));
+    list("sessions", sessions.map((s) => item(s.running, s.title,
+      [s.profile, s.source, s.messages ? s.messages + " " + t.msgs : null, clock(s.last_active)]
+        .filter(Boolean).join(" · "), !!s.running)));
+    const shown = new Set(bots.flatMap((c) => c.workstreams || []));
+    const loose = streams.filter((w) => !shown.has(w.id));
+    list("workstreams", loose.map((w) => {
+      const li = item(null, w.id, clock(w.last_seen));
+      li.append(members(w));
+      return li;
+    }));
+    $("workstreams-box").hidden = !loose.length;
+    $("kanban-box").hidden = !kanban;
+    if (kanban) {
+      const order = ["running", "blocked", "ready", "todo", "triage"];
+      const rank = (s) => (order.indexOf(s) + 1) || order.length + 1;
+      list("kanban", [...kanban.cards].sort((a, b) => rank(a.status) - rank(b.status)).map((c) =>
+        item(c.status, c.title, [c.card_id, c.assignee].filter(Boolean).join(" · "), c.status === "running")), kanban.open);
+    }
+    const foot = [];
+    if (data.hidden) foot.push(t.hidden + " " + data.hidden.map((k) => t[k] || k).join(", "));
+    if (data.errors) foot.push(t.errors + " " + Object.entries(data.errors).map(([k, v]) => (t[k] || k) + " (" + v + ")").join(", "));
+    $("foot").textContent = foot.join(" · ");
+    $("stamp").textContent = t.asof + " " + clock(data.generated_at);
+    $("note").textContent = "";
+  }
+
+  /** Every hermcp tool answers one JSON text block {ok, result|error}. */
+  function show(res) {
+    let body = null;
+    try { body = JSON.parse(res.content.find((c) => c.type === "text").text); } catch (e) { body = null; }
+    if (!body || !body.ok || !body.result || !body.result.profiles) {
+      $("note").textContent = (body && body.error && body.error.message) || t.unreadable;
+      return;
+    }
+    data = body.result;
+    render();
+  }
+
+  async function load() {
+    clearTimeout(fallback);
+    $("refresh").disabled = true;
+    try { show(await request("tools/call", { name: "workboard", arguments: {} })); }
+    catch (e) { $("note").textContent = e.message; }
+    $("refresh").disabled = false;
+  }
+
+  function context(ctx) {
+    if (!ctx) return;
+    if (typeof ctx.locale === "string") {
+      locale = ctx.locale;
+      t = TEXT[ctx.locale.slice(0, 2).toLowerCase()] || TEXT.en;
+      document.documentElement.lang = ctx.locale.slice(0, 2);
+    }
+    if (ctx.displayMode) mode = ctx.displayMode;
+    if (Array.isArray(ctx.availableDisplayModes)) canExpand = ctx.availableDisplayModes.includes("fullscreen");
+    $("refresh").textContent = t.refresh;
+    $("expand").textContent = t.expand;
+    $("expand").hidden = !canExpand || mode === "fullscreen";
+    if (data) render();
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== "2.0") return;
+    if (msg.method === undefined) {                  // an answer to one of our requests
+      const open = waiting.get(msg.id);
+      if (!open) return;
+      waiting.delete(msg.id);
+      clearTimeout(open.timer);
+      if (msg.error) open.reject(new Error(msg.error.message));
+      else open.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-input") clearTimeout(fallback);
+    else if (msg.method === "ui/notifications/tool-result") { clearTimeout(fallback); show(msg.params); }
+    else if (msg.method === "ui/notifications/tool-cancelled") $("note").textContent = t.cancelled;
+    else if (msg.method === "ui/notifications/host-context-changed") context(msg.params);
+    if (msg.id !== undefined) {                      // a request from the host
+      if (msg.method === "ping" || msg.method === "ui/resource-teardown") send({ id: msg.id, result: {} });
+      else send({ id: msg.id, error: { code: -32601, message: "method not found" } });
+    }
+  });
+
+  $("refresh").addEventListener("click", load);
+  $("expand").addEventListener("click", async () => {
+    try { context({ displayMode: (await request("ui/request-display-mode", { mode: "fullscreen" })).mode }); }
+    catch (e) { $("expand").hidden = true; }
+  });
+
+  new ResizeObserver(() => {
+    const box = document.documentElement.getBoundingClientRect();
+    notify("ui/notifications/size-changed", { width: Math.ceil(box.width), height: Math.ceil(box.height) });
+  }).observe(document.documentElement);
+
+  context({ locale: navigator.language });
+  $("note").textContent = t.loading;
+  request("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "hermcp-workboard", version: "1" },
+    appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] } }).then((init) => {
+    context(init && init.hostContext);
+    const can = (init && init.hostCapabilities) || {};
+    $("refresh").hidden = !can.serverTools;
+    notify("ui/notifications/initialized", {});
+    // Opened from a sidebar without a call: read once. A call that is under way announces its input first.
+    if (can.serverTools && !data) fallback = setTimeout(load, 1500);
+  }).catch((e) => { $("note").textContent = e.message; });
+})();
+</script>
+</body>
+</html>

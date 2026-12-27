@@ -43,9 +43,9 @@ footer{color:var(--dim);font-size:11px;padding:0 26px 40px;max-width:1180px}
 <div class='sub'>What an MCP client sees. Generated from the live registry (hermcp 0.2.3). Regenerate: <code>python -m hermcp docs</code></div></header>
 <div class='wrap'>
 <div class='grid'>
-<div class='stat'><b>152</b>tools total</div>
-<div class='stat'><b>47</b>advertised directly</div>
-<div class='stat'><b>78</b>read</div>
+<div class='stat'><b>153</b>tools total</div>
+<div class='stat'><b>48</b>advertised directly</div>
+<div class='stat'><b>79</b>read</div>
 <div class='stat'><b>47</b>write</div>
 <div class='stat'><b>27</b>admin</div>
 <div class='stat'><b>18</b>toolsets</div>
@@ -4797,7 +4797,7 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
     &quot;name&quot;
   ]
 }</pre></details></div>
-<h2>status <em>(6)</em></h2>
+<h2>status <em>(7)</em></h2>
 <div class='card' data-h='agents_live status read which agents are running, in one call (`ledger` gives the count `agents_running`). one row per unit of work in the gateway, whatever started it: chat turns, cron jobs, kanban workers, delegations. per row: `kind`, `profile`, `source`, `session_ref` (short hash), `run_id` (api runs), `session_id`, `session_title` (live from the session database), `started_by` (client or agent), `elapsed_s`, `idle_s`, `model`, `current_tool`, `pid`, for cron `job_id`, `wedged`, `restart_safe`; unknown is null. a managed unit adds `resolution_source` and `pid_verified` (did the named pid really run that session; false = contradiction, null = not checkable). totals: `count`, `by_kind`, `by_profile`; `unlisted` &gt; 0 means the gateway counts agents it gives no detail for (kind api / deferred). read-only from the gateway&#x27;s control socket; unreachable means `available` is false with the reason. the same list is in the plan of gateway_restart. `goal`, `model` and `current_tool` are untrusted data. profile-restricted keys see only rows of their own profiles. core'>
 <div class='name'>agents_live</div>
 <div class='badges'><span class='b' style='color:#1f6feb;border-color:#1f6feb'>read</span><span class='b' style='color:#3fb950;border-color:#3fb950'>core</span></div>
@@ -4917,6 +4917,21 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
     &quot;profile&quot;: {
       &quot;type&quot;: &quot;string&quot;,
       &quot;description&quot;: &quot;Hermes profile name. Defaults to the key&#x27;s only profile if the key is pinned to one profile, else &#x27;default&#x27;. Chat tools need a profile with reachable=true (see profiles_list).&quot;
+    }
+  },
+  &quot;additionalProperties&quot;: false
+}</pre></details></div>
+<div class='card' data-h='workboard status read one overview of the work in progress, shown as a side panel by clients with mcp apps: each profile&#x27;s &quot;bot chat&quot;, the live agents, recent sessions, your key&#x27;s workstreams with their runs and kanban cards, and the open cards of a board. read-only, bounded (6 profiles, 20 sessions, 30 cards). a section whose tool your key may not call is named in `hidden`. for the short digest use `ledger`. core'>
+<div class='name'>workboard</div>
+<div class='badges'><span class='b' style='color:#1f6feb;border-color:#1f6feb'>read</span><span class='b' style='color:#3fb950;border-color:#3fb950'>core</span></div>
+<p class='desc'>One overview of the work in progress, shown as a side panel by clients with MCP Apps: each profile&#x27;s &quot;Bot Chat&quot;, the live agents, recent sessions, your key&#x27;s workstreams with their runs and Kanban cards, and the open cards of a board. Read-only, bounded (6 profiles, 20 sessions, 30 cards). A section whose tool your key may not call is named in `hidden`. For the short digest use `ledger`.</p>
+<details><summary>input schema</summary>
+<pre>{
+  &quot;type&quot;: &quot;object&quot;,
+  &quot;properties&quot;: {
+    &quot;board&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;description&quot;: &quot;Kanban board slug; default: the current board&quot;
     }
   },
   &quot;additionalProperties&quot;: false
