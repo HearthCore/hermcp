@@ -22,6 +22,7 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 - With approval requests on, `/approvals` also shows Hermes' own approvals and clarify questions and takes the owner's answer.
 - `/approvals` offers the configured OIDC sign-in on the shared auth boundary; a decision needs the explicit `decide_requests` scope on the mapped key, for SSO and key sessions alike.
 - `/approvals` has the Ledger's tiles, buttons and choice controls.
+- The pre-0.2.3 `/ledger/approvals` URL still works: it answers a 302 to `/approvals`, GET only, so an existing link keeps working without becoming a second way in.
 - `/approvals` and the Ledger share one session boundary: the page is a second surface on the same seam (own base, callback, cookie and state), so there is one parser, one deadline rule and one revocation path, and a surface refuses another surface's path.
 
 ## [0.2.2] - 2026-12-27
@@ -30,7 +31,7 @@ Hardening release. Four things can need action: list extra systemd units in `HER
 
 ### Added
 
-- **Approval requests (opt-in, `HERMCP_APPROVAL_REQUESTS=1`):** a call that needs admin can wait for the owner, who approves it once or denies it on `/approvals` (Hermes webapp login, or a key with the new `decide_requests` scope). The old `/ledger/approvals` URL still works as a redirect. Off by default. See [keys and scopes](docs/keys-and-scopes.md#approval-requests).
+- **Approval requests (opt-in, `HERMCP_APPROVAL_REQUESTS=1`):** a call that needs admin can wait for the owner, who approves it once or denies it on `/ledger/approvals` (Hermes webapp login, or a key with the new `decide_requests` scope). Off by default. See [keys and scopes](docs/keys-and-scopes.md#approval-requests).
 - **Clarification controls (#205):** `clarify_pending` and `clarify_answer` discover and answer the native Hermes `clarify` of an existing run — an answer to a question, never an approval. The answer forwards to the generation-bound `POST /v1/runs/{id}/clarify` control for the exact run, prompt identity and execution generation; the turn that asked resumes once, no new turn starts, and every non-success is typed (`stale`, `expired`, `unsupported`, `error`) with a readback. Discovery rides the existing views (`chat_run_status.clarifications`, `approvals_pending.pending_clarifications`). Question and option text need the new explicit `clarify` scope; `approvals` alone shows ids and state.
 - **Clarification lifecycle events:** `hermes.clarify.requested`, `.answered`, `.skipped`, `.expired`, `.cancelled`, ids-only payloads with the verified origin chain, addressable by `clarify_request` (one clarification) or `session_source` (any clarification raised inside a native session chain). Each transition is claimed once in the Ledger, so re-observation and restarts cannot redeliver it.
 - **Verified origin chain:** each clarification reports its root, verified delegating parents (native `_delegate_from` markers) and leaf run/session; unproven ancestors are only ever hints (`verified: false`). See [clarify controls](docs/clarify-controls.md) for the evidence-based compatibility matrix.
