@@ -110,11 +110,17 @@ def test_key_logins_need_the_approvals_scope_and_the_switch(rig):
     approval = refs(client.get(PAGE).text)[0]
     _, blind = rig.key("blind", decide_requests=True)
     assert "Which target?" not in login(rig, key=blind).get(PAGE).text
+    # An approvals key without the `clarify` scope may act on approvals but must NOT read a
+    # clarification's question text — "an answer is not permission" (#205, review of #231).
     _, looker = rig.key("looker", approvals=True)
     seen = login(rig, key=looker)
-    assert "Which target?" in seen.get(PAGE).text and not refs(seen.get(PAGE).text)
-    assert seen.post(PAGE + "/answer", data={"csrf": "x", "ref": approval, "choice": "once"},
-                     headers=ORIGIN).status_code == 403
+    assert "Which target?" not in seen.get(PAGE).text
+    # With the explicit clarify scope the text becomes visible, and answering still needs the switch.
+    _, reader = rig.key("reader", approvals=True, clarify=True)
+    reads = login(rig, key=reader)
+    assert "Which target?" in reads.get(PAGE).text and not refs(reads.get(PAGE).text)
+    assert reads.post(PAGE + "/answer", data={"csrf": "x", "ref": approval, "choice": "once"},
+                      headers=ORIGIN).status_code == 403
     _, other = rig.key("other", approvals=True, decide_requests=True, profiles=["researcher"])
     assert "Which target?" not in login(rig, key=other).get(PAGE).text
     _, decider = rig.key("decider", approvals=True, decide_requests=True)

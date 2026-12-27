@@ -22,7 +22,6 @@ CALLBACK_PATH = "/authorize/oidc/auth/callback"
 COOKIE_PATH = "/authorize/oidc"
 TRANSACTION_TTL = 300
 MAX_TRANSACTIONS = 512
-MAX_PAGE_LOGINS = 64     # sign-ins to a page of hermcp itself (`rid` ""): the oldest one makes room
 HEADERS = {
     "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
     "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
@@ -99,7 +98,6 @@ class OIDCFlow:
         self._logins: dict[str, _PendingLogin] = {}
         self._consents: dict[str, _PendingConsent] = {}
         self._starting = 0
-        self.page_login = None          # set by the approvals page: (request, identity, key record) -> response
 
     def _prune(self, now: float) -> None:
         self._logins = {k: v for k, v in self._logins.items() if v.expires > now}
@@ -151,30 +149,6 @@ class OIDCFlow:
             with self.p._lock:
                 self._starting -= 1
 
-    async def start_page_login(self) -> Response:
-        """Send the browser to the identity provider for `page_login`; no connector transaction is involved."""
-        if not self.available or self.page_login is None:
-            return _error(404)
-        try:
-            transaction = await run_in_threadpool(
-                oidc_adapter.begin_login, self.p.s.public_origin + CALLBACK_PATH)
-        except oidc_adapter.OIDCError:
-            return _error(503)
-        browser = secrets.token_urlsafe(32)
-        with self.p._lock:
-            now = time.time()
-            self._prune(now)
-            if transaction.state in self._logins:
-                return _error()
-            mine = [k for k, v in self._logins.items() if not v.rid]
-            for state in mine[:max(0, len(mine) - MAX_PAGE_LOGINS + 1)]:
-                del self._logins[state]
-            self._logins[transaction.state] = _PendingLogin("", transaction, browser, now + TRANSACTION_TTL)
-        response = RedirectResponse(transaction.authorization_url, status_code=303, headers=HEADERS)
-        response.set_cookie(_cookie_name(transaction.state), browser, path=COOKIE_PATH,
-                            max_age=TRANSACTION_TTL, secure=True, httponly=True, samesite="lax")
-        return response
-
     async def callback(self, req: Request) -> Response:
         if not self.available:
             return _error(404)
@@ -188,7 +162,7 @@ class OIDCFlow:
             if login is None or not _matches(req, state, login.browser):
                 return _error()
             self._logins.pop(state)
-            if login.rid and self.p._peek(login.rid) is None:
+            if self.p._peek(login.rid) is None:
                 return _error()
         if (req.query_params.get("error") or not code
                 or len(req.query_params.getlist("state")) != 1
@@ -198,14 +172,6 @@ class OIDCFlow:
             identity = await run_in_threadpool(oidc_adapter.complete_login, code, login.transaction)
         except oidc_adapter.OIDCError:
             return _error(403)
-        if not login.rid:
-            rec = self._mapped_key(identity)
-            if rec is None or self.page_login is None:
-                return _error(403)
-            response = self.page_login(req, identity, rec)
-            response.delete_cookie(_cookie_name(state), path=COOKIE_PATH,
-                                   secure=True, httponly=True, samesite="lax")
-            return response
         with self.p._lock:
             pending = self.p._peek(login.rid)
             rec = self._mapped_key(identity)

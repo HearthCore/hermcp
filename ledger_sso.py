@@ -522,7 +522,14 @@ class LedgerSessions:
 
         `session_principal` answers "who"; a page that also needs the mapped key id, its token
         fingerprint and the exact deadline needs the session itself. Same store, same checks.
+
+        The feature's own opt-in is enforced HERE, before the store is consulted: a cookie left
+        over from an enabled period must not keep a surface working after the switch is turned
+        off. A surface that merely asks "who is this" gets the same answer as one that asks "is
+        this still allowed".
         """
+        if not self.opt_in:
+            return None, self._opt_in_reason(self.p.settings)
         creds = _creds(request, self.surface.session_cookie)
         if creds is None:
             return None, ""

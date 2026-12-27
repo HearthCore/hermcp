@@ -114,7 +114,7 @@ MCP servers: `mcp_add` adds HTTP servers only. Set up stdio servers with `hermes
 Off by default. With `HERMCP_APPROVAL_REQUESTS=1` (needs `HERMCP_LEDGER=1` and `HERMCP_LEDGER_AUTH=key`), a call that needs admin records a request instead of only being refused.
 
 1. The call returns `approval_pending` with `request_id`, `approve_at` and the remaining time.
-2. The owner opens `/ledger/approvals`, signs in and chooses **approve once** or **deny**. The card shows key, profile, tool, arguments (secrets hidden), the current value for config changes and the reason.
+2. The owner opens `/approvals` (the pre-0.2.3 `/ledger/approvals` redirects there), signs in and chooses **approve once** or **deny**. The card shows key, profile, tool, arguments (secrets hidden), the current value for config changes and the reason.
 3. After approval the caller repeats exactly the same call. It passes once.
 
 | Rule | Value |
@@ -130,7 +130,7 @@ Off by default. With `HERMCP_APPROVAL_REQUESTS=1` (needs `HERMCP_LEDGER=1` and `
 
 Who can decide:
 
-| Sign-in on `/ledger/approvals` | Sees | Decides |
+| Sign-in on `/approvals` | Sees | Decides |
 |---|---|---|
 | Hermes webapp username and password | everything | everything |
 | OIDC sign-in (button on the page, when [OIDC](oauth.md#optional-hermes-self-hosted-oidc-sign-in) is configured) | own requests of the mapped key; with `approvals`, those within its scope | requests for a tool and profile the mapped key could use itself |
@@ -153,8 +153,13 @@ The same page shows what Hermes itself waits for, whatever the scope of the agen
 | Sign-in | Sees | Can answer |
 |---|---|---|
 | Hermes webapp login | everything | `once`, `session`, `deny`; clarify options, own text or skip |
-| hermcp key with `approvals` and `decide_requests` | the profiles of the key | `once`, `deny`; clarify |
-| OIDC sign-in, mapped key has `approvals` | the profiles of the key | `once`, `deny`; clarify |
-| hermcp key with `approvals` only | the profiles of the key | nothing |
+| hermcp key with `approvals` and `decide_requests` | the profiles of the key | `once`, `deny`; a clarify question's text only with `clarify` |
+| OIDC sign-in, mapped key has `approvals` | the profiles of the key | `once`, `deny`; a clarify question's text only with `clarify` |
+| hermcp key with `approvals` only | the profiles of the key | nothing; a clarify's text is never shown without `clarify` |
+
+The `clarify` scope governs clarification **content** — the question text and its options — and is
+never implied by `approvals`: an answer is not permission (#205). A key or SSO sign-in without it
+sees no clarify card at all, rather than a card whose question is visible and only the button is
+withheld. `decide_requests` is what permits approving; the two are checked separately.
 
 `always` is not offered on the page. Nothing is stored by hermcp: the prompts are read live, so a restart of hermcp loses none. Answers are audited without the text of a clarify answer. The page reloads itself every 20 seconds, except while a question with a text field is open.

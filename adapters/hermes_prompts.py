@@ -102,11 +102,17 @@ def _runs(settings: Settings, profiles: list[str]) -> tuple[list[Prompt], bool]:
                 description=_text(approval["description"]),
                 choices=["once", "deny"] if offered is None else [c for c in offered if c in CHOICES]))
         for p in st.get("pending_controls") or []:
+            # The generation is the CONTROL's, not the run's. #226's generation-bound projection
+            # stamps every entry with the generation that registered it, and the gateway resolves
+            # a waiter only inside that turn. Reading the run's top-level field instead could
+            # answer a prompt from a later turn with an older generation — refused by the watcher,
+            # or worse, accepted against the wrong turn.
+            entry_gen = p.get("execution_generation") if isinstance(p, dict) else None
             if (isinstance(p, dict) and p.get("kind") == "clarify" and isinstance(p.get("prompt_id"), str)
-                    and gen is not None):
+                    and type(entry_gen) is int):
                 out.append(Prompt(
                     source="run", kind="clarify", profile=profile, prompt_id=p["prompt_id"], run_id=run_id,
-                    generation=gen, text=_text(p.get("question")),
+                    generation=entry_gen, text=_text(p.get("question")),
                     choices=[c for c in p.get("choices") or [] if isinstance(c, str)],
                     multi_select=p.get("multi_select") is True))
     return out, complete

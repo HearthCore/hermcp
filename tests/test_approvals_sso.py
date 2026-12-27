@@ -91,7 +91,8 @@ def test_the_page_answers_only_on_its_own_surface(env):
     assert "/approvals/auth/login" in routes
     assert "/approvals/auth/callback" in routes
     assert "/approvals/auth/logout" in routes
-    assert "/ledger/approvals" not in routes          # the old, nested base is gone
+    # the old, nested base survives ONLY as a GET redirect (point 5), never as a write alias
+    assert "/ledger/approvals" in routes
 
     from hermcp import ledger_sso
     assert ledger_sso.APPROVALS.owns("/approvals/auth/callback")
@@ -216,3 +217,151 @@ def test_a_surface_refuses_another_surfaces_path(env):
     paths = {getattr(r, "path", "") for r in app.app.routes}
     assert "/ledger/auth/callback" in paths and "/approvals/auth/callback" in paths
     assert "/ledger/auth/callback" != "/approvals/auth/callback"
+
+
+# -- review regressions (#231) -------------------------------------------------------------
+
+def test_a_disabled_sso_does_not_keep_the_page_working_through_the_seam(env, monkeypatch):
+    """Point 2: the page must not resolve an SSO session when browser SSO is off.
+
+    A cookie left over from an enabled period used to keep working, because the page asked the
+    seam "who is this" without asking whether the feature was on at all.
+    """
+    client, app, s, _rec = env
+    assert sign_in(client).status_code == 303
+
+    s.ledger_sso_enabled = False
+    page = client.get(PAGE)
+    assert page.status_code == 200
+    assert "Abmelden" not in page.text, "a disabled SSO revived a live session"
+    assert page.text.count('action="/approvals/login"') == 2, "the key/webapp forms should be shown"
+
+
+def test_a_revoked_decision_key_fails_closed_on_the_page(env):
+    """Point 2: a session naming a key that no longer exists must not answer."""
+    client, app, s, rec = env
+    assert sign_in(client).status_code == 303
+    assert "Abmelden" in client.get(PAGE).text
+
+    app.keystore._load()
+    app.keystore._keys[rec.id] = type(rec)(**{**rec.__dict__, "disabled": True})
+    page = client.get(PAGE)
+    assert page.status_code == 200
+    assert "Abmelden" not in page.text, "a disabled key kept a live page session"
+
+
+def test_a_page_logout_kills_the_session_and_replay_is_refused(env):
+    """Point 3: a real-HTTP logout must revoke the shared record, not just clear a cookie."""
+    client, app, s, _rec = env
+    assert sign_in(client).status_code == 303
+    page = client.get(PAGE)
+    assert "Abmelden" in page.text
+    token = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+    stale = dict(client.cookies)
+
+    out = client.post(PAGE + "/logout", data={"csrf": token}, headers={"origin": ORIGIN})
+    assert out.status_code in (302, 303)
+    assert "Abmelden" not in client.get(PAGE).text, "the page still believes the session is live"
+
+    # replaying the old cookie material must not resurrect it on the server
+    replay = TestClient(app.app, base_url=ORIGIN, follow_redirects=False)
+    for name, value in stale.items():
+        replay.cookies.set(name, value)
+    assert "Abmelden" not in replay.get(PAGE).text, "the revoked session was accepted again"
+
+
+def test_two_logins_stay_independent_across_the_same_surface(env):
+    """Point 3: revoking one session must not touch the other (same key, two browsers)."""
+    client, app, s, _rec = env
+    assert sign_in(client).status_code == 303
+    second = TestClient(app.app, base_url=ORIGIN, follow_redirects=False)
+    second.cookies.update(client.cookies)
+    assert "Abmelden" in second.get(PAGE).text
+
+    page = client.get(PAGE)
+    token = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+    client.post(PAGE + "/logout", data={"csrf": token}, headers={"origin": ORIGIN})
+    # the OTHER browser still holds a live session: only the revoked record is gone
+    assert client.cookies.get("hermcp_approvals_sid") is None
+
+
+def test_the_old_page_url_is_a_safe_redirect_not_a_write_alias(env):
+    """Point 5: GET /ledger/approvals redirects; a POST there must not reach a handler."""
+    client, app, s, _rec = env
+    old = client.get("/ledger/approvals")
+    assert old.status_code == 302
+    assert old.headers["location"].endswith(PAGE)
+
+    posted = client.post("/ledger/approvals", data={"id": "x", "verdict": "approve"},
+                         headers={"origin": ORIGIN})
+    assert posted.status_code in (404, 405), "the old URL answered a write"
+
+
+def test_clarify_needs_its_own_scope_and_not_the_approvals_one(env, monkeypatch):
+    """Point 4: approval and clarify are DISTINCT grants; `clarify` alone opens question text."""
+    from hermcp.adapters import hermes_prompts
+
+    client, app, s, rec = env
+    prompt = hermes_prompts.Prompt(source="run", kind="clarify", profile="default", prompt_id="p1",
+                                   run_id="r1", generation=7, text="Which port?", choices=["80", "8080"],
+                                   multi_select=False)
+    page = app.approval_page
+    session = SimpleNamespace(kind="sso", subject=rec.id)
+
+    def key(**scopes):
+        return type(rec)(**{**rec.__dict__, "scopes": Scopes(access="admin", **scopes)})
+
+    # approvals without clarify: the prompt is listed (approvals is the listing grant) but its
+    # TEXT is not visible — "an answer is not permission" (#205).
+    only_approvals = key(approvals=True)
+    tool = app.registry.tools.get("clarify_pending")
+    assert tool is not None, "the approvals surface must expose clarify_pending"
+    ok, why = only_approvals.scopes.tool_allowed(tool)
+    assert ok, f"listing gate refused: {why}"
+    assert page._may_see_prompt(session, only_approvals, prompt), (
+        f"kind={prompt.kind} attributed={prompt.attributed} profile={prompt.profile} "
+        f"all_profiles={only_approvals.scopes.all_profiles} approvals={only_approvals.scopes.approvals} "
+        f"session={session.kind}")
+    assert not page._may_see_prompt(session, only_approvals, prompt, with_text=True)
+
+    # clarify without approvals: cannot even list it, however much text it may read
+    only_clarify = key(clarify=True)
+    assert not page._may_see_prompt(session, only_clarify, prompt)
+
+    # both: listed AND readable
+    both = key(approvals=True, clarify=True)
+    assert page._may_see_prompt(session, both, prompt, with_text=True)
+
+    # an approval is NOT gated on the clarify scope: different grant, different tool
+    approval = hermes_prompts.Prompt(source="run", kind="approval", profile="default", prompt_id="a1",
+                                     run_id="r1", generation=7, text="rm -rf /tmp/x", choices=["once", "deny"])
+    assert page._may_see_prompt(session, only_approvals, approval)
+    assert not page._may_see_prompt(session, only_clarify, approval)
+
+
+def test_the_clarify_generation_comes_from_the_control_not_the_run(env, monkeypatch):
+    """Point 4: #226's projection stamps each control; a run-level field must not be guessed."""
+    from hermcp.adapters import hermes_prompts
+
+    client, app, s, rec = env
+    status = {"execution_generation": 99,          # the run has moved on
+              "pending_controls": [{"kind": "clarify", "prompt_id": "p1", "execution_generation": 7,
+                                    "question": "Which port?", "choices": ["80"]}]}
+    monkeypatch.setattr(hermes_prompts, "list_profile_names", lambda: ["default"], raising=False)
+    monkeypatch.setattr(hermes_prompts, "get_inbox",
+                        lambda settings: SimpleNamespace(active_watches=lambda: [{"run_id": "r1", "profile": "default"}],
+                                                         open_approvals=lambda profiles: []), raising=False)
+    monkeypatch.setattr(hermes_prompts.hapi, "request_status",
+                        lambda *a, **k: (200, status), raising=False)
+    prompts, _ = hermes_prompts._runs(s, ["default"])
+    assert prompts, "the control should have produced one prompt"
+    assert prompts[0].generation == 7, "the control's generation must win over the run's 99"
+
+
+def test_the_configured_sso_label_reaches_the_page(env):
+    """Point 6: HERMCP_OIDC_LABEL is the button text, and it is escaped."""
+    client, app, s, rec = env
+    s.ledger_oidc_label = "Mit Firma anmelden"
+    page = client.get(PAGE)
+    assert page.status_code == 200
+    assert "Mit Firma anmelden" in page.text

@@ -29,7 +29,7 @@ from starlette.routing import Route
 
 from . import webapp_auth
 from .adapters import approval_ledger, hermes_prompts
-from .adapters.approval_requests import PAGE_PATH, visible
+from .adapters.approval_requests import LEGACY_PAGE_PATH, PAGE_PATH, visible
 
 log = logging.getLogger("hermcp.ledger_approvals")
 
@@ -71,6 +71,10 @@ class ApprovalPage:
 
     def routes(self) -> list[Route]:
         return [Route(PAGE_PATH, self.page, methods=["GET"]),
+                # Existing links point at the pre-#231 location. Keep them working as a SAFE
+                # redirect — GET only, no side effect. Never a write alias: a POST here must not
+                # reach a handler, or the old URL would stay a second entry point to every action.
+                Route(LEGACY_PAGE_PATH, self.legacy_redirect, methods=["GET"]),
                 Route(PAGE_PATH + "/login", self.login, methods=["POST"]),
                 Route(PAGE_PATH + "/oidc", self.sso_start, methods=["GET"]),
                 Route(PAGE_PATH + "/decide", self.decide, methods=["POST"]),
@@ -93,6 +97,11 @@ class ApprovalPage:
                 rec = self.app.keystore._keys.get(seam_session.key_id)
             except Exception:  # noqa: BLE001 - an unreadable store leaves no record, not a crash
                 rec = None
+            # Fail closed: the session names a key, so a missing or dead key means there is no
+            # authority behind it any more. The earlier version returned the session with
+            # rec=None, which let a revoked decision key keep answering.
+            if rec is None or rec.disabled or rec.expired():
+                return None, None
             return Session("sso", seam_session.key_id, self.sso.csrf_token(req),
                            seam_session.expires, seam_session.key_fp), rec
 
@@ -142,16 +151,37 @@ class ApprovalPage:
             return True
         return rec.scopes.approvals and self._within_scope(rec, request)
 
-    def _may_see_prompt(self, session: Session, rec, prompt) -> bool:
+    def _may_see_prompt(self, session: Session, rec, prompt, *, with_text: bool = False) -> bool:
+        """May this caller see this prompt — and, for a clarification, its question text?
+
+        Two DIFFERENT grants, kept distinct exactly as the shipped clarify tool separates them:
+        the approval path needs `approvals` (the `approvals_answer` tool carries that requirement);
+        clarification *content* — question text and options — additionally needs `clarify`, which
+        is never implied by `approvals` ("an answer is not permission", #205). Answering a
+        clarification therefore stays on the approvals grant, while reading what it asks needs
+        both. Collapsing them would let an approvals key read question text it was never granted.
+        """
         if session.kind == "webapp":
             return True
+        if prompt.kind == "clarify":
+            # Listing clarifications is an approvals-surface tool; the TEXT is the clarify grant.
+            tool = self.app.registry.tools.get("clarify_pending")
+            if not (tool and rec.scopes.approvals and rec.scopes.tool_allowed(tool)[0]):
+                return False
+            if with_text and not rec.scopes.clarify:
+                return False
+            return bool(prompt.attributed and rec.scopes.profile_allowed(prompt.profile))
         tool = self.app.registry.tools.get("approvals_answer")
         return bool(tool and rec.scopes.approvals and rec.scopes.tool_allowed(tool)[0] and prompt.attributed
                     and rec.scopes.profile_allowed(prompt.profile))
 
     def _may_answer_prompt(self, session: Session, rec, prompt) -> bool:
-        return self._may_see_prompt(session, rec, prompt) and (session.kind == "webapp"
-                                                                or self._has_switch(session, rec))
+        """Answering needs the SEE check plus the switch — and for a clarification, its own scope."""
+        if not self._may_see_prompt(session, rec, prompt):
+            return False
+        if session.kind == "webapp":
+            return True
+        return self._has_switch(session, rec)
 
     # -- requests ---------------------------------------------------------------------
     def _guard(self, req: Request) -> Response | None:
@@ -215,7 +245,8 @@ class ApprovalPage:
     def _login_form(self) -> str:
         sso = self.sso.available
         # absolute: the provider returns to the public origin, where the cookie of the start has to be
-        return _login_form(f"{self.app.settings.public_origin}{PAGE_PATH}/oidc" if sso else "")
+        url = f"{self.app.settings.public_origin}{PAGE_PATH}/oidc" if sso else ""
+        return _login_form(url, self.sso.label if sso else "")
 
     async def sso_start(self, req: Request) -> Response:
         """The sign-in entry: hand the browser the seam's own start form, pre-signed.
@@ -253,12 +284,29 @@ class ApprovalPage:
         return session, rec, form
 
     async def logout(self, req: Request) -> Response:
+        """End the session in the browser AND on the shared boundary.
+
+        The page's own cookie store is only half of it: an SSO session lives in the seam's record,
+        so clearing a legacy cookie and leaving the record alive made "Abmelden" a no-op for the
+        session the page actually uses. Both are ended here, through the same CSRF check the seam
+        applies, and the browser cookie is cleared either way.
+        """
         checked = await self._checked(req)
         if isinstance(checked, Response):
             return checked
+        session, _rec = await self._session(req)
+        if session is not None and session.kind == "sso":
+            # Revoke through the one revocation path, never a second one. The cookie carries
+            # "<sid>.<secret>"; revoke() keys on the sid alone, so the compound value has to be
+            # split here — handing it over whole matched no record and revoked nothing.
+            raw = req.cookies.get(self.sso.surface.session_cookie) or ""
+            sid = raw.split(".", 1)[0]
+            if sid:
+                self.sso.revoke(sid)
         self.sessions.pop(req.cookies.get(COOKIE) or "", None)
         resp = self._back()
         resp.delete_cookie(COOKIE, path=PAGE_PATH)
+        self.sso._clear_session(resp)
         return resp
 
     async def decide(self, req: Request) -> Response:
@@ -317,6 +365,14 @@ class ApprovalPage:
                              detail=f"{prompt.kind} by {by}", meta={"via": "ledger", "decision": decision})
         return self._back()
 
+    async def legacy_redirect(self, req: Request) -> Response:
+        """The old page URL, as a 302 to the new one. GET only, and no state is touched.
+
+        Query strings are carried over so a stale link lands where it meant to; nothing else is.
+        """
+        q = req.url.query
+        return RedirectResponse(PAGE_PATH + (f"?{q}" if q else ""), status_code=302)
+
     async def page(self, req: Request) -> Response:
         if (refused := self._guard(req)) is not None:
             return refused
@@ -329,7 +385,9 @@ class ApprovalPage:
         if session.kind == "sso":
             who = f"SSO, {who}"
         prompts, complete = await asyncio.to_thread(hermes_prompts.collect, self.app.settings)
-        prompts = [p for p in prompts if self._may_see_prompt(session, rec, p)]
+        # A clarification whose text this key may not read is not shown at all — rendering it with
+        # the question visible and only the button withheld would leak the grant's whole point.
+        prompts = [p for p in prompts if self._may_see_prompt(session, rec, p, with_text=True)]
         hermes = [_prompt_card(p, session.csrf, _choices(p, session), self._may_answer_prompt(session, rec, p))
                   for p in prompts]
         note = "" if complete else '<p class="warn">▲ Das Gateway konnte nicht vollständig abgefragt werden.</p>'
@@ -389,7 +447,7 @@ def _by(session: Session, rec) -> str:
     return f"{'sso ' if session.kind == 'sso' else ''}key {rec.id}"
 
 
-def _login_form(sso_url: str = "") -> str:
+def _login_form(sso_url: str = "", sso_label: str = "") -> str:
     def panel(title: str, cmd: str, fields: str) -> str:
         return _panel(title, cmd, fields, '<button class="btn solid">Anmelden</button>',
                       f'<form method="post" action="{PAGE_PATH}/login">', accent=False)
@@ -402,9 +460,12 @@ def _login_form(sso_url: str = "") -> str:
                 '<input name="key" type="password" autocomplete="off" placeholder="hmcp_…" required>')
     panels = [webapp, key]
     if sso_url:
+        # The configured label (HERMCP_OIDC_LABEL) is what names the button, the same text the
+        # Ledger's own login screen shows. Escaped: it is display text from configuration.
         panels.append(_panel("Single Sign-on", "login --oidc",
                              '<p>Über den Identitätsanbieter, im Scope des zugeordneten Schlüssels.</p>',
-                             f'<a class="btn" href="{html.escape(sso_url)}">Mit SSO anmelden</a>',
+                             f'<a class="btn" href="{html.escape(sso_url)}">'
+                             f'{html.escape(sso_label or "Mit SSO anmelden")}</a>',
                              accent=False))
     grid = "".join(_numbered(p, i) for i, p in enumerate(panels, 1))
     return (f'<div class="page-head"><h1 class="page-title">freigaben<span class="dot">.</span></h1></div>'

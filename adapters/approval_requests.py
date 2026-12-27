@@ -32,6 +32,9 @@ GRANT_TTL = 10 * 60          # an approval must be used within this time
 DENY_COOLDOWN = 60 * 60      # no new request for a call that was just denied
 MAX_PENDING_PER_KEY = 3
 PAGE_PATH = "/approvals"
+# Where the page lived before the approvals surface moved onto its own base. Kept as a redirect
+# only; see LedgerApprovalsPage.legacy_redirect.
+LEGACY_PAGE_PATH = "/ledger/approvals"
 _ENV_REF = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
 
 
