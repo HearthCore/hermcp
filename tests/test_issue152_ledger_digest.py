@@ -252,8 +252,8 @@ def _cron_jobs(home, profile, *, failed=0, total=3):
     """jobs.json is all `cron_summary` reads: no Hermes state, no new scan (OV.cron_summary)."""
     d = home / "profiles" / profile / "cron"
     d.mkdir(parents=True, exist_ok=True)
-    jobs = [{"id": f"job{profile}{i}", "name": f"nightly-{profile}-{i}", "enabled": i >= failed,
-             "state": "scheduled" if i >= failed else "paused",
+    jobs = [{"id": f"job{profile}{i}", "name": f"nightly-{profile}-{i}", "enabled": True,
+             "state": "scheduled",
              "last_status": "error" if i < failed else "ok",
              "last_run_at": "2026-12-22T03:00:00Z", "last_error": "secret-cron-error" if i < failed else None}
             for i in range(total)]

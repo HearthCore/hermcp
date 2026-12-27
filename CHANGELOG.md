@@ -6,6 +6,26 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+### Fixed
+
+- **Health reports crashing plugin hosts
+  ([#242](https://github.com/HearthCore/hermcp/issues/242)):** when a profile's plugin host exits
+  three times or more within 10 minutes (read from Hermes' `errors.log`), `gateway.health` and the
+  `ledger` verdict are `degraded`, `gateway.plugin_hosts.crashing` names the profiles in the key's
+  scope and `ledger.attention` counts them as `plugin_host_crash`.
+- **Paused and disabled entries are no longer counted as failed or active
+  ([#243](https://github.com/HearthCore/hermcp/issues/243)):** `ledger` `failed_cron`,
+  `cron_list view=summary` and `plugins_list view=summary`.
+- **`last_used` of a key stays current
+  ([#245](https://github.com/HearthCore/hermcp/issues/245)):** OAuth access tokens update it, and
+  the write throttle is per key.
+
+### Added
+
+- **Workboard ([#244](https://github.com/HearthCore/hermcp/issues/244)):** a health line, a list of
+  failed cron jobs and runs, rows that open for details, and a note naming the profiles the view
+  leaves out.
+
 ## [0.2.4] - 2026-12-27
 
 Feature release for MCP Apps clients, plus a read-only Ledger route foundation and one auth-output

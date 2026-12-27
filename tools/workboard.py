@@ -12,11 +12,13 @@ from typing import Any
 
 from .. import workboard_card
 from ..adapters import hsessions, named_chats
+from ..adapters import overview as OV
 from ..adapters.common import list_profile_names
-from ..adapters.inbox_store import get_inbox
+from ..adapters.inbox_store import FAILURE_KINDS, get_inbox
 from ..adapters.served import served_info
 from ..redact import redact_result
 from ..registry import ToolError
+from ..toolsets import scope_view
 from . import reg
 
 MAX_PROFILES = 6
@@ -26,6 +28,7 @@ MAX_LIVE = 15
 MAX_WORKSTREAMS = 10
 MAX_MEMBERS = 20
 MAX_CARDS = 30
+MAX_FAILURES = 10
 MAX_BOARDS = 3
 CARD_ROWS = 200
 TEXT = 100
@@ -93,6 +96,26 @@ def _live(src: _Sections) -> list[dict]:
         src.errors["live"] = "gateway_unavailable"
     keep = ("kind", "profile", "session_id", "session_title", "source", "run_id", "elapsed_s", "current_tool")
     return [{k: _cut(a[k]) for k in keep if a.get(k) is not None} for a in (res.get("agents") or [])[:MAX_LIVE]]
+
+
+def _cron_failures(src: _Sections, names: list[str]) -> list[dict]:
+    """Jobs whose last run failed and that will run again, from each jobs.json (no route lookup, which is slow)."""
+    rows = []
+    for profile in scope_view(src.ctx.principal.scopes, "cron", names).profiles:
+        summary = src.guard("failed_cron", lambda: redact_result("cron", "cron_list", OV.cron_summary(profile),
+                                                                 {"profile": profile}, "read")) or {}
+        rows += [{"profile": profile, "job_id": j.get("id"), "name": _cut(j.get("name")), "state": j.get("state"),
+                  "last_run_at": j.get("last_run_at"), "error": j.get("last_error")}
+                 for j in summary.get("last_status_error") or [] if j.get("state") not in ("paused", "disabled")]
+    return rows[:MAX_FAILURES]
+
+
+def _run_failures(src: _Sections) -> list[dict]:
+    """Failed or lost runs nothing has settled yet, as `inbox_list` shows them to this key."""
+    res = src.call("failed_runs", "inbox_list", attention_only=True, limit=CARD_ROWS) or {}
+    keep = ("run_id", "profile", "session_id", "kind", "summary", "ts")
+    return [{k: _cut(e[k]) for k in keep if e.get(k) is not None}
+            for e in res.get("events") or [] if e.get("kind") in FAILURE_KINDS][:MAX_FAILURES]
 
 
 def _card_row(task: dict, board: str | None) -> dict:
@@ -183,7 +206,8 @@ def _workstreams(src: _Sections) -> list[dict]:
           description=(
               "One overview of the work in progress, shown as a side panel by clients with MCP Apps: each profile's "
               "\"Bot Chat\", the live agents, recent sessions, your key's workstreams with their runs and Kanban "
-              "cards, and the open cards of a board. Read-only, bounded (6 profiles, 20 sessions, 30 cards). A "
+              "cards, and the open cards of a board, plus `health` (the ledger verdict) and what is failing "
+              "(`failed_cron`, `failed_runs`). Read-only, bounded (6 profiles, 20 sessions, 30 cards, 10 failures). A "
               "section whose tool your key may not call is named in `hidden`. For the short digest use `ledger`."),
           properties={"board": {"type": "string", "description": "Kanban board slug; default: the current board"}})
 def workboard(ctx, board=None):
@@ -193,6 +217,8 @@ def workboard(ctx, board=None):
     names.sort(key=lambda n: (n not in served, n != "default", n))
     profiles = names[:MAX_PROFILES]
     out: dict[str, Any] = {"generated_at": time.time(), "profiles": {"shown": len(profiles), "total": len(names)}}
+    if names[MAX_PROFILES:]:
+        out["profiles"]["not_shown"] = names[MAX_PROFILES:]
 
     def section(key: str, tool: str, build):
         if src.may(tool):
@@ -200,6 +226,10 @@ def workboard(ctx, board=None):
         else:
             src.hidden.append(key)
 
+    section("health", "ledger", lambda: {k: v for k, v in (src.call("health", "ledger") or {}).items()
+                                         if k in ("verdict", "profiles", "attention")})
+    section("failed_cron", "cron_list", lambda: _cron_failures(src, names))   # all profiles, not only the shown six
+    section("failed_runs", "inbox_list", lambda: _run_failures(src))
     section("bot_chats", "chat_named_chats", lambda: _bot_chats(src, profiles))
     section("live", "agents_live", lambda: _live(src))
     skip = {(c["profile"], c["session_id"]) for c in out.get("bot_chats", [])}

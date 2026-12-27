@@ -31,6 +31,13 @@ h2 { font: 600 11px/1.2 var(--sans); letter-spacing: .08em; text-transform: uppe
 ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 li { background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 7px 10px;
      min-width: 0; overflow-wrap: anywhere; }
+summary { cursor: pointer; list-style-position: outside; margin-left: 12px; }
+summary:focus-visible { outline: 1px solid var(--green); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 8px; margin: 6px 0 0; font-size: 11px; }
+dt { color: var(--dim); }
+dd { margin: 0; }
+li.bad { border-color: var(--amber); }
+#health.bad, #note.bad { color: var(--amber); }
 li.busy { border-color: var(--line2); box-shadow: inset 2px 0 0 var(--green); }
 .meta { color: var(--dim); font-size: 11px; }
 .sub { margin: 4px 0 0; padding-left: 9px; border-left: 1px solid var(--line2); }
@@ -38,7 +45,7 @@ li.busy { border-color: var(--line2); box-shadow: inset 2px 0 0 var(--green); }
 .tag { display: inline-block; border: 1px solid var(--line); border-radius: 3px; padding: 0 5px; margin-right: 6px;
        font-size: 10.5px; color: var(--cyan); }
 .tag.run { color: var(--green); border-color: var(--line2); }
-.tag.blocked, .tag.failed, .tag.lost, .tag.interrupted { color: var(--amber); }
+.tag.blocked, .tag.failed, .tag.lost, .tag.interrupted, .tag.error, .tag.run_failed, .tag.run_lost { color: var(--amber); }
 button { font: 600 12px/1 var(--mono); color: var(--ink); background: var(--panel); border: 1px solid var(--line2);
          border-radius: 3px; padding: 7px 11px; cursor: pointer; }
 button:hover, button:focus-visible { border-color: var(--green); }
@@ -55,7 +62,9 @@ p { margin: 8px 0 0; }
   <button type="button" id="expand" hidden></button>
 </header>
 <div class="tiles" id="tiles"></div>
+<p id="health" hidden></p>
 <p class="dim" id="note"></p>
+<section id="failures-box" hidden><h2 id="failures-title"></h2><ul id="failures"></ul></section>
 <div class="cols">
   <div>
     <section id="bot_chats-box" hidden><h2 id="bot_chats-title"></h2><ul id="bot_chats"></ul></section>
@@ -80,13 +89,22 @@ p { margin: 8px 0 0; }
       bot_chats: "Bot chats", live: "Running now", sessions: "Recent sessions", workstreams: "Your workstreams",
       kanban: "Open Kanban cards", empty: "Nothing to show.", unreadable: "The result could not be read.",
       hidden: "Not visible to this key:", errors: "Not readable right now:", msgs: "messages", more: "more",
-      cancelled: "The call was cancelled.", untitled: "(untitled)", min: "min" },
+      cancelled: "The call was cancelled.", untitled: "(untitled)", min: "min", health: "Health:",
+      profiles_cut: "Profiles shown:", not_shown: "not shown", failures: "Failing", failed_cron: "failed cron jobs",
+      failed_runs: "failed runs", run: "run", attention: { failed_cron: "failed cron jobs",
+      failed_runs_24h: "failed runs (24 h)", approvals: "approvals waiting",
+      waiting_for_approval: "runs waiting for approval", plugin_host_crash: "plugin hosts crashing" } },
     de: { loading: "Warte auf das Workboard…", refresh: "Aktualisieren", expand: "Vergrößern", asof: "Stand",
       running: "Agenten laufen", chats: "Bot-Chats", streams: "Workstreams", open: "offene Karten",
       bot_chats: "Bot-Chats", live: "Läuft gerade", sessions: "Letzte Sessions", workstreams: "Deine Workstreams",
       kanban: "Offene Kanban-Karten", empty: "Nichts zu zeigen.", unreadable: "Das Ergebnis ist nicht lesbar.",
       hidden: "Für diesen Key nicht sichtbar:", errors: "Gerade nicht lesbar:", msgs: "Nachrichten", more: "weitere",
-      cancelled: "Der Aufruf wurde abgebrochen.", untitled: "(ohne Titel)", min: "min" },
+      cancelled: "Der Aufruf wurde abgebrochen.", untitled: "(ohne Titel)", min: "min", health: "Zustand:",
+      profiles_cut: "Profile angezeigt:", not_shown: "nicht angezeigt", failures: "Fehler",
+      failed_cron: "fehlgeschlagene Cron-Jobs", failed_runs: "fehlgeschlagene Läufe", run: "Lauf",
+      attention: { failed_cron: "fehlgeschlagene Cron-Jobs", failed_runs_24h: "fehlgeschlagene Läufe (24 h)",
+      approvals: "offene Freigaben", waiting_for_approval: "Läufe warten auf Freigabe",
+      plugin_host_crash: "Plugin-Hosts stürzen ab" } },
   };
   let t = TEXT.en, locale = "en", data = null, nextId = 1, mode = "inline", canExpand = false, fallback = null;
   const waiting = new Map();
@@ -113,12 +131,19 @@ p { margin: 8px 0 0; }
     ? new Date(ts * 1000).toLocaleString(locale, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
     : (ts || "");
 
-  function item(status, title, meta, busy) {
+  /** One row; `detail` (field name to value) opens on click and shows what the answer already carries. */
+  function item(status, title, meta, busy, detail) {
     const li = el("li", null, busy ? "busy" : "");
-    const head = el("div");
+    const fields = Object.entries(detail || {}).filter(([, v]) => v !== undefined && v !== null && v !== "");
+    const head = el(fields.length ? "summary" : "div");
     if (status) head.append(tag(status));
     head.append(document.createTextNode(title || t.untitled));
-    li.append(head);
+    if (fields.length) {
+      const more = el("details"), dl = el("dl");
+      for (const [k, v] of fields) dl.append(el("dt", k), el("dd", Array.isArray(v) ? v.join(", ") : v));
+      more.append(head, dl);
+      li.append(more);
+    } else li.append(head);
     if (meta) li.append(el("div", meta, "meta"));
     return li;
   }
@@ -165,7 +190,8 @@ p { margin: 8px 0 0; }
 
     const byId = new Map(streams.map((w) => [w.id, w]));
     list("bot_chats", bots.map((c) => {
-      const li = item(c.running, c.title, c.profile + " · " + clock(c.last_active), !!c.running);
+      const li = item(c.running, c.title, c.profile + " · " + clock(c.last_active), !!c.running,
+        { profile: c.profile, session_id: c.session_id });
       for (const id of c.workstreams || []) {
         if (!byId.has(id)) continue;
         li.append(el("div", id, "meta"), members(byId.get(id)));
@@ -175,10 +201,11 @@ p { margin: 8px 0 0; }
     list("live", live.map((a) => item("running", a.session_title || a.kind,
       [a.kind, a.profile, a.source, a.current_tool,
         typeof a.elapsed_s === "number" ? Math.ceil(a.elapsed_s / 60) + " " + t.min : null]
-        .filter(Boolean).join(" · "), true)));
+        .filter(Boolean).join(" · "), true, a)));
     list("sessions", sessions.map((s) => item(s.running, s.title,
       [s.profile, s.source, s.messages ? s.messages + " " + t.msgs : null, clock(s.last_active)]
-        .filter(Boolean).join(" · "), !!s.running)));
+        .filter(Boolean).join(" · "), !!s.running,
+      { profile: s.profile, session_id: s.session_id, source: s.source, workstreams: s.workstreams })));
     const shown = new Set(bots.flatMap((c) => c.workstreams || []));
     const loose = streams.filter((w) => !shown.has(w.id));
     list("workstreams", loose.map((w) => {
@@ -192,14 +219,39 @@ p { margin: 8px 0 0; }
       const order = ["running", "blocked", "ready", "todo", "triage"];
       const rank = (s) => (order.indexOf(s) + 1) || order.length + 1;
       list("kanban", [...kanban.cards].sort((a, b) => rank(a.status) - rank(b.status)).map((c) =>
-        item(c.status, c.title, [c.card_id, c.assignee].filter(Boolean).join(" · "), c.status === "running")), kanban.open);
+        item(c.status, c.title, [c.card_id, c.assignee].filter(Boolean).join(" · "), c.status === "running",
+          { card_id: c.card_id, board: c.board, status: c.status, assignee: c.assignee })), kanban.open);
     }
+    const health = data.health;
+    $("health").hidden = !health || !health.verdict;
+    if (health && health.verdict) {
+      const open = (health.attention || []).map((a) => a.count + " " + (t.attention[a.kind] || a.kind));
+      $("health").textContent = [t.health + " " + health.verdict, ...open].join(" · ");
+      $("health").className = health.verdict === "ok" && !open.length ? "" : "bad";
+    }
+    const failures = [
+      ...(data.failed_cron || []).map((j) => item("error", j.name || j.job_id,
+        [t.failed_cron, j.profile, j.last_run_at].filter(Boolean).join(" · "), false, j)),
+      ...(data.failed_runs || []).map((r) => item(r.kind, r.summary || r.run_id,
+        [t.run, r.profile, clock(r.ts)].filter(Boolean).join(" · "), false, r)),
+    ];
+    for (const li of failures) li.classList.add("bad");
+    $("failures-box").hidden = !failures.length;
+    $("failures-title").textContent = t.failures;
+    $("failures").replaceChildren(...failures);
+
     const foot = [];
+    const shownProfiles = data.profiles;
+    if (shownProfiles.total > shownProfiles.shown) {
+      foot.push(t.profiles_cut + " " + shownProfiles.shown + "/" + shownProfiles.total + " (" + t.not_shown + ": "
+        + (shownProfiles.not_shown || []).join(", ") + ")");
+    }
     if (data.hidden) foot.push(t.hidden + " " + data.hidden.map((k) => t[k] || k).join(", "));
     if (data.errors) foot.push(t.errors + " " + Object.entries(data.errors).map(([k, v]) => (t[k] || k) + " (" + v + ")").join(", "));
     $("foot").textContent = foot.join(" · ");
     $("stamp").textContent = t.asof + " " + clock(data.generated_at);
     $("note").textContent = "";
+    $("note").className = "dim";
   }
 
   /** Every hermcp tool answers one JSON text block {ok, result|error}. */

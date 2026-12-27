@@ -133,6 +133,8 @@ def cron_summary(profile: str) -> dict[str, Any]:
     errors = []
     for j in jobs:
         st = j.get("state") or ("scheduled" if j.get("enabled") else "disabled")
+        if st == "scheduled" and j.get("enabled") is False:
+            st = "disabled"
         by_state[st] = by_state.get(st, 0) + 1
         if j.get("last_status") == "error":
             errors.append({"id": (j.get("id") or "")[:12], "name": (j.get("name") or "")[:60], "state": st,

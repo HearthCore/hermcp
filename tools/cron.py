@@ -90,7 +90,7 @@ def cron_list(ctx, include_disabled=True, view="list", include="active", query=N
                   "active_means": "enabled and state not paused / completed; failing jobs are always shown by default"})
     if view == "summary":
         return {"profiles": names, "matching": len(rows), "active": len(active),
-                "by_state": L.tally([{"state": r.get("state"), "active": True} for r in rows], "state"),
+                "by_state": L.tally([{"state": r.get("state"), "active": _is_active(r)} for r in rows], "state"),
                 "failing": [{"id": r["id"], "name": r.get("name"), "state": r.get("state"),
                              "last_run_at": r.get("last_run_at")} for r in failing],
                 "defaults": defaults}
