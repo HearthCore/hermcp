@@ -1,0 +1,12 @@
+{
+  "name": "hermcp",
+  "label": "Ledger",
+  "description": "Read-only H.E.R.MCP Ledger: runs, sessions and costs across every profile, opened from a verified native app session without a second sign-in",
+  "icon": "Activity",
+  "version": "1.0.0",
+  "tab": {
+    "path": "/hermcp",
+    "position": "end"
+  },
+  "api": "plugin_api.py"
+}

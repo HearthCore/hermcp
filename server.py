@@ -155,6 +155,11 @@ class HermcpApp:
         from . import ledger_sso
         self.ledger_sso = ledger_sso.LedgerSessions(self)
         ledger_sso.register(self)
+        # #207: the dashboard plugin (mounted by the Hermes gateway on ITS FastAPI app, not this
+        # Starlette app) needs the settings and the session boundary to hand off into. Published
+        # here as process state so the plugin never re-derives a policy of its own.
+        from . import ledger_native
+        ledger_native.publish(settings, self.ledger_sso)
         self.limiter = FailLimiter(settings.auth_fail_limit, settings.auth_fail_window)
         # Per-key call budget (#108): 120 calls/min overall, read 60 / write 20 / admin 5 when the
         # settings are left at their defaults. Counted inside `registry.invoke`, so `tools/call`,
@@ -309,11 +314,14 @@ class HermcpApp:
         principal = self.authenticate(req)
         if principal is not None:
             return principal, "", ""
-        if self.ledger_sso.available:
+        if self.ledger_sso.available or ledger_sso.presented(req):
+            # The SSO boundary also resolves a #207 native session; reading the cookie when one is
+            # present is what lets a native handoff work on a deployment where browser SSO is not
+            # configured at all, without giving the key path anything it did not already have.
             session, reason = self.ledger_sso.session_principal(req)
             if session is not None:
                 return session, "", ""
-            if reason:
+            if reason and self.ledger_sso.available:
                 return None, "", reason
         token = req.query_params.get("key") or req.cookies.get(self.LEDGER_COOKIE) or ""
         if not token:

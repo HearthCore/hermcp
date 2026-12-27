@@ -54,7 +54,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
-from . import oidc_adapter
+from . import ledger_native, oidc_adapter
 from .registry import Principal
 from .settings import ledger_sso_error
 
@@ -162,6 +162,19 @@ class Session:
 def _fp(rec) -> str:
     """A fingerprint of the key *token* material: prefix of the stored hash."""
     return str(rec.hash[:16])
+
+
+class _NativeRec:
+    """The store record shape a #207 native session needs: an id and a stable ``hash``.
+
+    There is no key behind a native session, so the "token material" the cookie is bound to is the
+    principal id itself. That is deliberate: the binding only has to change when the session's
+    identity changes, and a native session has no token to leak or rotate.
+    """
+
+    def __init__(self, ident: str):
+        self.id = ident
+        self.hash = hashlib.sha256(f"native\0{ident}".encode()).hexdigest()
 
 
 def _safe_return(value: Optional[str], base: str = "/ledger") -> str:
@@ -404,7 +417,6 @@ class LedgerSessions:
 
     def _resolve_native(self, rec: "_SessionRec") -> tuple[Optional[Session], str]:
         """A #228 native session: same record, same deadline, no key behind it."""
-        from . import ledger_native          # #207 only: absent on the #206 branch
         if ledger_native.policy_error(self.p.settings):
             return None, "revoked"
         profile_id = self._native_ids.get(rec.sid)
@@ -414,6 +426,17 @@ class LedgerSessions:
         if principal is None:
             return None, "revoked"
         return Session(rec.sid, rec.key_fp, principal, rec.expires), ""
+
+    def set_native_session(self, response: Response, principal) -> None:
+        """Hand a verified native request the same kind of session a browser sign-in gets.
+
+        Used only by the #207 handoff, after its own policy checks. It goes through `_issue`, so it
+        inherits the identical deadline, revocation and bounded store - a native session is not a
+        second, weaker session type.
+        """
+        issued = self._issue("", "", str(principal.id), native=True, max_age=self.session_ttl)
+        self._native_ids[issued.sid] = str(principal.id)
+        self._set_session(response, issued)
 
     # -- cookie helpers (an opaque handle into the session store, nothing more) -------------
     @staticmethod
