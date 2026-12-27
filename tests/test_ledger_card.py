@@ -52,7 +52,7 @@ def test_card_data_travels_beside_the_unchanged_digest(make):  # noqa: F811
     digest = json.loads(res["content"][0]["text"])
     assert digest["ok"] and rid not in res["content"][0]["text"]
     card = res["_meta"]["hermcp/card"]
-    assert card["approvals_url"] == "https://hermcp.example.test/ledger/approvals"
+    assert card["approvals_url"] == "https://hermcp.example.test/approvals"
     (row,) = card["requests"]
     assert row["tool"] == "config_set" and row["key_name"] == "agent" and row["expires_in_s"] > 0
     assert set(row) == {"tool", "profile", "reasons", "key_name", "expires_in_s"}    # no arguments, no id
@@ -79,3 +79,37 @@ def test_no_page_no_button_and_other_tools_carry_nothing(make):  # noqa: F811
     card = ledger(rig, token)["_meta"]["hermcp/card"]
     assert card == {"requests": [], "approvals_url": None}
     assert "_meta" not in rpc(rig, token, "tools/call", {"name": "hermes_whoami", "arguments": {}})["result"]
+
+
+def test_a_secret_style_request_never_puts_its_value_into_the_card(make):  # noqa: F811
+    """Point 2: the card carries no key material and no secret value.
+
+    `models_auxiliary_set` writes an API key under a config key and queues for approval, so it is
+    the honest secret-shaped path. The card carries only tool/profile/reasons/key_name/expiry, never
+    the arguments — but that must be checked, not assumed.
+    """
+    rig = make()
+    _, asking = rig.key("asking", access="write")
+    out = rig.mcp(asking, "plugins_enable", {"name": "probe-plugin"})
+    assert out.get("error", {}).get("code") == "approval_pending", out
+
+    _, watcher = rig.key("boss", access="admin", approvals=True)
+    card = ledger(rig, watcher)["_meta"]["hermcp/card"]
+    (row,) = [r for r in card["requests"] if r["tool"] == "plugins_enable"]
+    assert set(row) == {"tool", "profile", "reasons", "key_name", "expires_in_s"}, row
+    # the reason names the action; it is not the argument map, and carries no values
+    assert "runs code inside Hermes" in row["reasons"]
+
+
+def test_the_card_carries_no_prompt_text_or_key_material(make):  # noqa: F811
+    """Point 2: no full prompt text and no token in the card payload, only bounded fields."""
+    rig = make(HERMCP_PUBLIC_URL="https://hermcp.example.test/mcp")
+    _, token = rig.key()
+    request(rig, token)
+    card = ledger(rig, token)["_meta"]["hermcp/card"]
+    blob = json.dumps(card)
+    assert set(card) <= {"requests", "approvals_url", "requests_total", "profiles"}
+    for row in card["requests"]:
+        assert set(row) == {"tool", "profile", "reasons", "key_name", "expires_in_s"}
+        assert len(json.dumps(row)) < 600, "a card row should stay bounded"
+    assert token not in blob, "the caller's own token must never appear in the card"

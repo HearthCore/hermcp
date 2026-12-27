@@ -9,10 +9,10 @@ Clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/
 | Verdict and counts | the `ledger` digest | every key that may call `ledger` |
 | Running runs | `runs_active`, called by the card | as that tool allows |
 | Agent commands waiting | `approvals_pending`, called by the card, at most 6 profiles | keys with `approvals` |
-| Refused calls waiting for the owner | `_meta` of the `ledger` result | the same requests `/ledger/approvals` would list for that key |
+| Refused calls waiting for the owner | `_meta` of the `ledger` result | the same requests `/approvals` would list for that key |
 | Button to the approvals page | `_meta` of the `ledger` result | needs `HERMCP_APPROVAL_REQUESTS=1` and `HERMCP_PUBLIC_URL` |
 
-The card cannot decide anything. A click in a card travels over the same connection and the same key as the agent's calls, so hermcp cannot tell the two apart. The button asks the client to open `/ledger/approvals`, where the owner signs in.
+The card cannot decide anything. A click in a card travels over the same connection and the same key as the agent's calls, so hermcp cannot tell the two apart. The button asks the client to open `/approvals` (the older `/ledger/approvals` redirects there), where the owner signs in.
 
 The card loads nothing from the network, so it declares no content security policy exceptions. It renders all data as text.
 
