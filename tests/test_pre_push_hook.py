@@ -237,3 +237,141 @@ def test_malformed_identity_policy_fails_closed(repo, source):
     res = repo.hook(tip, base)
     assert res.returncode != 0
     assert "fail-closed" in res.stderr
+
+
+# -- bounded plus-address family (BOT_IDENTITY_ALIASES) ------------------------------------------
+# One base account, one domain, one name template. Only the author/committer identity spans can
+# ever be exempted, exactly as with the exact BOT_IDENTITIES entries. Fixtures are synthetic.
+ALIAS_BASE = "worker@example.com"
+ALIAS_TEMPLATE = f"Worker {BAD} ({{tag}})"
+
+
+def configure_alias(repo, *, base=ALIAS_BASE, template=ALIAS_TEMPLATE, allow=True):
+    scan = Path(repo.env["HERMCP_SCAN_FILE"])
+    pats = {"personal": BAD, "email": r"worker[+][a-z0-9-]+@example[.]com"}
+    config = f"PATS = {pats!r}\n"
+    if allow:
+        config += f"BOT_IDENTITY_ALIASES = {[(base, template)]!r}\n"
+    scan.write_text(config)
+
+
+def alias_identity(tag, template=ALIAS_TEMPLATE):
+    return template.replace("{tag}", tag), f"worker+{tag}@example.com"
+
+
+@pytest.mark.parametrize("tag", ["dev", "vibe", "qa-reviewer", "a", "x" * 32])
+def test_alias_identity_is_allowed(repo, tag):
+    base = repo.commit()
+    publish(repo)
+    configure_alias(repo)
+    name, email = alias_identity(tag)
+    tip = repo.commit("g.txt", who=name, email=email)
+    res = repo.hook(tip, base)
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize("tag", ["Dev", "UPPER", "with space", "under_score", "x" * 33, "-lead",
+                                 "trail-", "a.b", "ümlaut"])
+def test_alias_identity_rejects_malformed_tag(repo, tag):
+    base = repo.commit()
+    publish(repo)
+    configure_alias(repo)
+    name = ALIAS_TEMPLATE.replace("{tag}", tag)
+    tip = repo.commit("g.txt", who=name, email=f"worker+{tag}@example.com")
+    assert repo.hook(tip, base).returncode == 1
+
+
+def test_alias_identity_rejects_other_domain(repo):
+    """Same local part, a different reserved domain: the family is bound to the base domain.
+
+    A reserved suffix keeps the email pattern out of this case, so what it measures is the alias
+    rule alone. The marker pattern fires regardless of the address, which is what it asserts on.
+    """
+    base = repo.commit()
+    publish(repo)
+    configure_alias(repo)
+    name = ALIAS_TEMPLATE.replace("{tag}", "dev")
+    control = repo.commit("c.txt", who=name, email="worker+dev@example.com")
+    assert repo.hook(control, base).returncode == 0, repo.hook(control, base).stderr
+    tip = repo.commit("g.txt", who=name, email="worker+dev@example.net")
+    res = repo.hook(tip, base)
+    assert res.returncode == 1
+    assert "(commit metadata)" in res.stderr   # the identity was refused, not the file content
+
+
+def test_alias_identity_rejects_other_local_stem(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_alias(repo)
+    name = ALIAS_TEMPLATE.replace("{tag}", "dev")
+    tip = repo.commit("g.txt", who=name, email="someone-else+dev@example.com")
+    assert repo.hook(tip, base).returncode == 1
+
+
+def test_alias_identity_rejects_name_not_matching_template(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_alias(repo)
+    tip = repo.commit("g.txt", who=f"Worker {BAD}", email="worker+dev@example.com")  # no tag suffix
+    assert repo.hook(tip, base).returncode == 1
+
+
+def test_alias_identity_rejects_bare_base_address(repo):
+    """The bare base only works as an ordinary exact entry; an alias alone must not approve it."""
+    base = repo.commit()
+    publish(repo)
+    configure_alias(repo)
+    tip = repo.commit("g.txt", who=f"Worker {BAD}", email=ALIAS_BASE)
+    assert repo.hook(tip, base).returncode == 1
+
+
+def test_bare_base_address_still_works_as_exact_entry(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_bot(repo, name=f"Worker {BAD}", email=ALIAS_BASE)
+    tip = repo.commit("g.txt", who=f"Worker {BAD}", email=ALIAS_BASE)
+    assert repo.hook(tip, base).returncode == 0, repo.hook(tip, base).stderr
+
+
+def test_alias_never_exempts_message_or_file_content(repo):
+    base = repo.commit()
+    publish(repo)
+    configure_alias(repo)
+    name, email = alias_identity("dev")
+    tip = repo.commit("g.txt", text=f"{name} <{email}>\n", who=name, email=email,
+                      msg=f"by {name}")
+    res = repo.hook(tip, base)
+    assert res.returncode == 1
+    assert "g.txt" in res.stderr and "(commit metadata)" in res.stderr
+
+
+@pytest.mark.parametrize("source", [
+    "BOT_IDENTITY_ALIASES = 'worker@example.com'",
+    "BOT_IDENTITY_ALIASES = [('worker@example.com',)]",
+    "BOT_IDENTITY_ALIASES = [('worker@example.com', 'NoPlaceholder')]",
+    "BOT_IDENTITY_ALIASES = [('worker@example.com', '{tag} {tag}')]",
+    "BOT_IDENTITY_ALIASES = [('*@example.com', 'Worker ({tag})')]",
+    "BOT_IDENTITY_ALIASES = [('worker@exam ple', 'Worker ({tag})')]",
+    "BOT_IDENTITY_ALIASES = [(123, 'Worker ({tag})')]",
+    "BOT_IDENTITY_ALIASES = [('worker@example.com', 'Worker ({tag})', 'extra')]",
+    "BOT_IDENTITY_ALIASES = {('worker@example.com', 'Worker ({tag})')}",
+])
+def test_malformed_alias_policy_fails_closed(repo, source):
+    base = repo.commit()
+    publish(repo)
+    scan = Path(repo.env["HERMCP_SCAN_FILE"])
+    scan.write_text(scan.read_text() + source + "\n")
+    tip = repo.commit("g.txt", who=BOT_NAME, email=BOT_EMAIL)
+    res = repo.hook(tip, base)
+    assert res.returncode != 0
+    assert "fail-closed" in res.stderr
+
+
+def test_alias_absent_keeps_exact_only_behaviour(repo):
+    """No BOT_IDENTITY_ALIASES block: a plus address that is not an exact entry stays blocked."""
+    base = repo.commit()
+    publish(repo)
+    configure_bot(repo)  # exact entry for worker+dev only
+    tip = repo.commit("g.txt", who=ALIAS_TEMPLATE.replace("{tag}", "vibe"),
+                      email="worker+vibe@example.com")
+    assert repo.hook(tip, base).returncode == 1
