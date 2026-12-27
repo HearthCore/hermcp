@@ -38,7 +38,11 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "sso_default": "Sign in with SSO",
         "sso_hint": "You will be redirected to your configured identity provider.",
         "sso_pending": "Connecting…",
-        "sso_unavailable": "Single sign-on is temporarily unavailable.",
+        "sso_off": "Single sign-on is not switched on for this page.",
+        "sso_setup": "Single sign-on is switched on but not fully set up. The server owner finds the "
+                     "missing setting in the server log or with 'hermes hermcp doctor'.",
+        "sso_unreachable": "Single sign-on could not be started. The identity provider did not answer "
+                           "as expected; try again or use an API key.",
         "key_only": "KEY ACCESS",
         "none": "NO ACCESS METHOD CONFIGURED",
         "failed": "Sign-in failed. Check your key and try again.",
@@ -61,7 +65,11 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "sso_default": "Mit SSO anmelden",
         "sso_hint": "Du wirst zum konfigurierten Identitätsanbieter weitergeleitet.",
         "sso_pending": "Verbinde …",
-        "sso_unavailable": "Single Sign-on ist derzeit nicht verfügbar.",
+        "sso_off": "Single Sign-on ist für diese Seite nicht eingeschaltet.",
+        "sso_setup": "Single Sign-on ist eingeschaltet, aber nicht vollständig eingerichtet. Die fehlende "
+                     "Einstellung steht im Server-Log oder in 'hermes hermcp doctor'.",
+        "sso_unreachable": "Single Sign-on ließ sich nicht starten. Der Identitätsanbieter hat nicht wie "
+                           "erwartet geantwortet; erneut versuchen oder einen API-Schlüssel nutzen.",
         "key_only": "SCHLÜSSEL-ZUGANG",
         "none": "KEINE ZUGANGSART KONFIGURIERT",
         "failed": "Anmeldung fehlgeschlagen. Prüfe den Schlüssel und versuche es erneut.",
@@ -117,7 +125,7 @@ def _head(strings: Dict[str, str], extra: str = "") -> str:
             f'{extra}</head>')
 
 
-def login_html(*, lang: str, label: str, sso_available: bool, sso_reason: str = "",
+def login_html(*, lang: str, label: str, sso_available: bool, sso_state: str = "",
                key_available: bool = True, csrf: str = "", next_path: str = "/ledger",
                message: str = "", status_hint: str = "") -> str:
     """The compact login screen: explicit API-key form, optional SSO button, bounded states."""
@@ -133,9 +141,9 @@ def login_html(*, lang: str, label: str, sso_available: bool, sso_reason: str = 
     alert = ""
     if message:
         alert = f'<div class="login__error" role="alert">{_e(message)}</div>'
-    elif not sso_available and sso_reason and key_available:
-        # style guide, "OIDC unavailable": say it, keep the key path, do not echo config values
-        alert = f'<div class="login__error" role="note">{_e(strings["sso_unavailable"])}</div>'
+    elif not sso_available and sso_state in ("off", "setup") and key_available:
+        # style guide, "OIDC unavailable": say which kind, keep the key path, never echo config values
+        alert = f'<div class="login__error" role="note">{_e(strings["sso_" + sso_state])}</div>'
     parts = [
         _head(strings),
         '<body class="login-body"><main class="login-main"><div class="login__card">',
@@ -188,7 +196,7 @@ def auth_result_html(*, status: int, unavailable: bool = False, message: str = "
                      label: str = "Sign in with SSO", lang: str = "en") -> str:
     """The small answer for the auth routes (callback failure, expired CSRF, unavailable SSO)."""
     strings = STRINGS.get(lang) or STRINGS["en"]
-    text = message or (strings["unavailable"] if unavailable else strings["failed"])
+    text = message or (strings["sso_unreachable"] if unavailable else strings["failed"])
     return "".join([
         _head(strings),
         '<body class="login-body"><main class="login-main"><div class="login__card">',
