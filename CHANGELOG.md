@@ -6,6 +6,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+### Changed
+
+- The connector sign-in pages (OAuth consent with its OIDC button, the OIDC consent step and its error page) use the GDev login look of the Ledger instead of unstyled browser HTML. Forms, checks and permissions are unchanged; their CSP now also allows the inline stylesheet.
+
 ### Added
 
 - **Workboard (`workboard`, MCP Apps):** one read-only view of bot chats, running agents, recent sessions, the key's workstreams and open Kanban cards. Clients can open it from their sidebar or as a side panel. Every section needs the right to call the tool behind it; a section whose tool the key may not call is named in `hidden`. A profile-restricted key only ever sees the profiles it is scoped to. See [Workboard](docs/workboard.md).

@@ -48,7 +48,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from . import client_ip
+from . import auth_page, client_ip
 from .keys import KeyStore
 from .registry import Principal
 from .settings import Settings
@@ -520,24 +520,19 @@ class HermcpOAuthProvider:
 
     # -- consent page -------------------------------------------------------------------------
     def _page(self, rid: str, error: str = "", status: int = 200) -> HTMLResponse:
-        err = f'<p class="err">{html.escape(error)}</p>' if error else ""
+        err = f'<p class="err" role="alert">{html.escape(error)}</p>' if error else ""
         oidc = ""
         if self.oidc.available:
-            oidc = (f'<form method="post" action="/authorize/oidc/start">'
+            oidc = (f'<div class="or">or</div><form method="post" action="/authorize/oidc/start">'
                     f'<input type="hidden" name="rid" value="{html.escape(rid)}">'
-                    '<button type="submit">Sign in with OIDC</button></form>')
-        body = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize hermcp</title>
-<style>body{{font:16px system-ui;max-width:30rem;margin:12vh auto;padding:0 1rem}}
-input{{width:100%;padding:.6rem;margin:.5rem 0;box-sizing:border-box;font:14px monospace}}
-button{{padding:.6rem 1.2rem}}.err{{color:#b00020}}</style></head><body>
-<h1>Authorize connector</h1>
+                    '<button class="alt" type="submit">Sign in with OIDC</button></form>')
+        body = auth_page.render("Authorize connector", f"""
 <p>An MCP client (for example Claude or ChatGPT) asks for access to your Hermes control surface. Paste an
 <code>hmcp_…</code> key; the connector gets exactly that key's permissions.</p>{err}
 <form method="post" action="/authorize/consent" autocomplete="off">
 <input type="hidden" name="rid" value="{html.escape(rid)}">
-<input type="password" name="key" placeholder="hmcp_…" required autofocus>
-<button type="submit">Authorize</button></form>{oidc}</body></html>"""
+<label>API key<input type="password" name="key" placeholder="hmcp_…" required autofocus></label>
+<button type="submit">Authorize</button></form>{oidc}""")
         return HTMLResponse(body, status_code=status, headers={
             "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"})
