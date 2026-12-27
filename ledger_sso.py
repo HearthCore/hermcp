@@ -154,6 +154,46 @@ def presented(request: Request) -> bool:
     return bool(request.cookies.get(SESSION_COOKIE, ""))
 
 
+@dataclass(frozen=True)
+class Surface:
+    """Everything that legitimately differs between two browser surfaces sharing one boundary.
+
+    The Ledger page and a Ledger approvals page authenticate the same way against the same IdP and
+    must share one validation path — a second flow would be a second place to get CSRF, replay and
+    expiry wrong. What they *do* differ in is where they live: their return base, the paths their
+    routes answer on, and their cookie names, which must not collide because one origin sends every
+    cookie and two surfaces would otherwise overwrite each other's session.
+
+    ``LEDGER`` is the default and reproduces the pre-parameterisation constants exactly, so the
+    existing surface cannot drift when a second one is added.
+    """
+
+    name: str                               # short label, used in messages and logs
+    base: str                               # every path this surface owns starts with this
+    callback_path: str                      # the exact redirect URI registered with the IdP
+    session_cookie: str                     # <sid>.<secret>, HttpOnly
+    csrf_cookie: str                        # "<nonce>.<hmac(secret, nonce)>"
+    login_path: str
+    logout_path: str
+    state_prefix: str                       # so a callback cannot consume another surface's login
+
+    @property
+    def cookie_path(self) -> str:
+        return self.base
+
+
+LEDGER = Surface(
+    name="Ledger",
+    base=COOKIE_PATH,
+    callback_path=CALLBACK_PATH,
+    session_cookie=SESSION_COOKIE,
+    csrf_cookie=CSRF_COOKIE,
+    login_path=LOGIN_PATH,
+    logout_path=LOGOUT_PATH,
+    state_prefix=STATE_PREFIX,
+)
+
+
 def _creds(request: Request) -> Optional[tuple[str, str]]:
     """``(sid, secret)`` from the session cookie, or None."""
     raw = request.cookies.get(SESSION_COOKIE, "")
@@ -170,8 +210,9 @@ class LedgerSessions:
     It never raises: an incomplete configuration disables SSO and leaves the key path untouched.
     """
 
-    def __init__(self, app):
+    def __init__(self, app, surface: Surface = LEDGER):
         self.p = app
+        self.surface = surface
         self._lock = threading.Lock()
         self._pending: dict[str, _Pending] = {}
         self._starting = 0
@@ -273,11 +314,13 @@ class LedgerSessions:
         return f"{sid}.{self._cookie_secret(sid, rec)}"
 
     def _set_session(self, response: Response, sid: str, rec, max_age: int) -> None:
-        response.set_cookie(SESSION_COOKIE, self._session_cookie_value(sid, rec), path=COOKIE_PATH,
+        response.set_cookie(self.surface.session_cookie, self._session_cookie_value(sid, rec),
+                            path=self.surface.cookie_path,
                             max_age=max_age, secure=True, httponly=True, samesite="lax")
 
     def _clear_session(self, response: Response) -> None:
-        response.delete_cookie(SESSION_COOKIE, path=COOKIE_PATH, secure=True, httponly=True,
+        response.delete_cookie(self.surface.session_cookie, path=self.surface.cookie_path,
+                               secure=True, httponly=True,
                                samesite="lax")
 
     def session_principal(self, request: Request) -> tuple[Optional[Principal], str]:
@@ -343,7 +386,8 @@ class LedgerSessions:
             self._starting += 1
         try:
             transaction = await run_in_threadpool(
-                oidc_adapter.begin_login, self.p.settings.public_origin + CALLBACK_PATH)
+                oidc_adapter.begin_login,
+                self.p.settings.public_origin + self.surface.callback_path)
         except oidc_adapter.OIDCError:
             # Adapter refusal (configuration, discovery, issuer mismatch): "unavailable", never why.
             return self._html(request, 503, unavailable=True)
@@ -361,7 +405,7 @@ class LedgerSessions:
             with self._lock:
                 self._starting -= 1
         response = RedirectResponse(transaction.authorization_url, status_code=303, headers=HEADERS)
-        response.set_cookie(_bind_name(transaction.state), browser, path=COOKIE_PATH,
+        response.set_cookie(_bind_name(transaction.state), browser, path=self.surface.cookie_path,
                             max_age=int(TRANSACTION_TTL), secure=True, httponly=True,
                             samesite="lax")
         return response
@@ -401,7 +445,8 @@ class LedgerSessions:
             return self._html(request, 403, message=reason_text("denied"))
         max_age = int(min(self.session_ttl, max(1.0, identity.expires_at - time.time())))
         response = RedirectResponse(_safe_return(pending.return_to), status_code=303, headers=HEADERS)
-        response.delete_cookie(_bind_name(state), path=COOKIE_PATH, secure=True, httponly=True,
+        response.delete_cookie(_bind_name(state), path=self.surface.cookie_path,
+                                   secure=True, httponly=True,
                                samesite="lax")
         self._set_session(response, rec.id, rec, max_age)
         return response
@@ -428,7 +473,7 @@ class LedgerSessions:
 
     def _csrf_value(self, request: Request) -> str:
         """The browser's CSRF value: the existing valid one, or a fresh one (set on the answer)."""
-        raw = request.cookies.get(CSRF_COOKIE, "")
+        raw = request.cookies.get(self.surface.csrf_cookie, "")
         nonce, dot, sig = (raw or "").partition(".")
         if dot and nonce and hmac.compare_digest(self._csrf_sig(nonce), sig):
             return raw
@@ -451,7 +496,8 @@ class LedgerSessions:
         """Attach the CSRF cookie to an answer that carried the token (login screen, page)."""
         token = getattr(request.state, "hermcp_csrf_new", "")
         if token:
-            response.set_cookie(CSRF_COOKIE, token, path=COOKIE_PATH, secure=True, httponly=True,
+            response.set_cookie(self.surface.csrf_cookie, token, path=self.surface.cookie_path,
+                                secure=True, httponly=True,
                                 samesite="strict", max_age=86400)
         return response
 
@@ -464,8 +510,8 @@ class LedgerSessions:
                                   label=self.label, lang=self._lang(request))
         response = HTMLResponse(body, status_code=status, headers=HEADERS)
         state = request.query_params.get("state", "")
-        if state.startswith(STATE_PREFIX):
-            response.delete_cookie(_bind_name(state), path=COOKIE_PATH,
+        if state.startswith(self.surface.state_prefix):
+            response.delete_cookie(_bind_name(state), path=self.surface.cookie_path,
                                    secure=True, httponly=True, samesite="lax")
         return response
 

@@ -176,9 +176,9 @@ class HermcpApp:
             Route("/health", self.health, methods=["GET"]),
             Route("/mcp", self.mcp, methods=["POST", "GET", "DELETE"]),
             Route("/inbox", self.inbox_http, methods=["POST"]),
-            *([Route("/ledger/auth/login", self.ledger_sso_start, methods=["POST"]),
-               Route("/ledger/auth/callback", self.ledger_sso_callback, methods=["GET"]),
-               Route("/ledger/auth/logout", self.ledger_sso_logout, methods=["POST"]),
+            *([Route(self.ledger_sso.surface.login_path, self.ledger_sso_start, methods=["POST"]),
+               Route(self.ledger_sso.surface.callback_path, self.ledger_sso_callback, methods=["GET"]),
+               Route(self.ledger_sso.surface.logout_path, self.ledger_sso_logout, methods=["POST"]),
                # POST: the explicit API-key form on the login screen (#206)
                Route("/ledger", self.ledger_page, methods=["GET", "POST"]),
                Route("/ledger/sessions", self.ledger_page, methods=["GET"]),
