@@ -359,9 +359,23 @@ def test_the_clarify_generation_comes_from_the_control_not_the_run(env, monkeypa
 
 
 def test_the_configured_sso_label_reaches_the_page(env):
-    """Point 6: HERMCP_OIDC_LABEL is the button text, and it is escaped."""
+    """Point 6: HERMCP_OIDC_LABEL is the button text, inside the shared GDev login pattern."""
     client, app, s, rec = env
     s.ledger_oidc_label = "Mit Firma anmelden"
     page = client.get(PAGE)
     assert page.status_code == 200
-    assert "Mit Firma anmelden" in page.text
+    body = page.text
+    # the configured label, not the hardcoded fallback
+    assert "Mit Firma anmelden" in body
+    assert "Mit SSO anmelden" not in body
+    # the GDev login pattern: numbered panels, an API-key form, the `or` separator, the SSO button
+    assert 'action="/approvals/login"' in body
+    assert 'name="key"' in body and 'name="webapp"' in body or 'name="username"' in body
+    assert "/approvals/oidc" in body
+    assert 'class="ap-grid"' in body and "panel-no" in body
+
+    # configuration text is display text: a quote or tag must not become markup
+    s.ledger_oidc_label = 'Mit <script>alert(1)</script> "anmelden"'
+    escaped = client.get(PAGE).text
+    assert "<script>alert(1)</script>" not in escaped
+    assert "&lt;script&gt;" in escaped
