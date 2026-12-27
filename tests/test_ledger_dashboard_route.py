@@ -192,24 +192,49 @@ def test_a_secondary_profile_grant_is_denied_explicitly(mounted):
 
 
 def test_the_bound_profile_decides_the_data_root(mounted):
-    """``settings.data_dir`` must follow the bound profile, not the ambient process env."""
+    """The ROUTE binds the profile explicitly; nothing global changes."""
     _client, _plugin, _app = mounted
-    from hermes_cli.dashboard_auth.native_http import grant_home_scope
     from hermcp.settings import data_dir
 
-    primary = data_dir()
-    assert primary == Path(os.environ["HERMES_HOME"]) / "plugin-data" / "hermcp"
+    process_home = Path(os.environ["HERMES_HOME"])
+    assert data_dir() == process_home / "plugin-data" / "hermcp"
+    assert data_dir(process_home) == process_home / "plugin-data" / "hermcp"
 
-    secondary_home = Path(os.environ["HERMES_HOME"]).parent / "secondary-home"
-    secondary_home.mkdir()
-    with grant_home_scope({"profile_id": str(secondary_home)}):
-        inside = data_dir()
 
-    outside = data_dir()
-    assert inside == secondary_home / "plugin-data" / "hermcp", (
-        "the bound profile was ignored — the root cause: settings resolved the process home "
-        "instead of the authenticated one")
-    assert outside == primary, "the override leaked past its scope"
+def test_an_unrelated_caller_still_sees_the_process_home(mounted):
+    """CORRECTION 1: no global semantics change.
+
+    ``settings.hermes_home()`` is a process-level default. Even with a native grant bound elsewhere
+    in the same process, an unrelated caller must still resolve the process home — that is the
+    behaviour that existed before this PR.
+    """
+    _client, _plugin, _app = mounted
+    from hermes_cli.dashboard_auth.native_http import grant_home_scope
+    from hermcp.settings import hermes_home
+
+    process_home = Path(os.environ["HERMES_HOME"])
+    assert hermes_home() == process_home
+
+    other = Path(os.environ["HERMES_HOME"]).parent / "unrelated-home"
+    other.mkdir()
+    with grant_home_scope({"profile_id": str(other)}):
+        # A request-scoped binding must NOT move the process-level default.
+        assert hermes_home() == process_home, (
+            "settings.hermes_home() followed the request-scoped override: that is the "
+            "process-wide behaviour change this correction removes")
+    assert hermes_home() == process_home
+
+
+def test_a_rejected_profile_is_never_created_on_disk(mounted):
+    """The comparison happens BEFORE any mkdir: a denied home must not appear."""
+    client, _plugin, app = mounted
+    probe = Path(os.environ["HERMES_HOME"]).parent / "never-created-home"
+    assert not probe.exists()
+
+    _as_principal(app, native_grant(profile_id=str(probe)))
+    r = client.get(LEDGER)
+    assert r.status_code == 403, r.text
+    assert not probe.exists(), "a rejected profile home was created on disk"
 
 
 # -- finding 3: hosted isolation refuses for real ---------------------------------------
@@ -225,6 +250,33 @@ def test_the_real_hosted_admit_wrapper_carries_no_principal(mounted):
     wrapped = with_hosted_admission(app, True)
     r = STC(wrapped).get(LEDGER)
     assert r.status_code == 401, f"a hosted caller with no principal was admitted: {r.text}"
+
+
+def test_a_hosted_wrapper_with_an_otherwise_valid_token_is_refused(mounted, monkeypatch):
+    """CORRECTION 2, the decisive case.
+
+    A genuine hosted wrapper presenting the app's own valid loopback session token must still be
+    refused: hosted isolation is checked before the loopback fallback, so a hosted request can never
+    reach it. Without the ordering fix this request would be admitted as ``loopback_owner``.
+    """
+    import hermes_cli.web_server as ws
+    from hermes_cli.plugin_host_http_auth import with_hosted_admission
+    from starlette.testclient import TestClient as STC
+
+    _client, _plugin, app = mounted
+    monkeypatch.setattr(ws, "_SESSION_TOKEN", "tok-abc123", raising=False)
+
+    headers = {"Authorization": "Bearer tok-abc123"}
+
+    # Control: the same token without the hosted wrapper is accepted (past auth, bridge refuses).
+    assert app and STC(app).get(LEDGER, headers=headers).status_code == 503
+
+    # Decisive: wrap the SAME app hosted, present the SAME valid token, and it must refuse.
+    hosted = STC(with_hosted_admission(app, True))
+    r = hosted.get(LEDGER, headers=headers)
+    assert r.status_code == 401, (
+        f"a hosted request with a valid token was admitted: {r.text} — hosted isolation must be "
+        "checked before the loopback fallback")
 
 
 # -- finding 4: the loopback path proves a real token ------------------------------------

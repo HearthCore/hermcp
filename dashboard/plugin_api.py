@@ -26,6 +26,7 @@ A request admitted only by those two is refused, not silently served.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Optional
 
 from fastapi import APIRouter, Request
@@ -58,6 +59,14 @@ def resolve_principal(request: Request) -> Optional[dict[str, Any]]:
         return {"kind": "native", "subject": native["subject"],
                 "profile_id": native["profile_id"]}
 
+    # Hosted isolation refuses unconditionally, and BEFORE any loopback fallback. A hosted child is
+    # admitted by the gateway over private IPC and forwards only "the guard passed" — it carries no
+    # principal. Checking this first is what makes a genuine hosted wrapper refuse even when it also
+    # presents an otherwise valid session token: a hosted request must not be able to reach the
+    # loopback branch at all.
+    if _is_hosted_admitted(request):
+        return None
+
     session = getattr(request.state, "session", None)
     if session is not None and getattr(session, "user_id", None):
         return {"kind": "session", "subject": session.user_id, "profile_id": None}
@@ -69,6 +78,16 @@ def resolve_principal(request: Request) -> Optional[dict[str, Any]]:
             return {"kind": "loopback_owner", "subject": host_owner_subject(),
                     "profile_id": None}
     return None
+
+
+def _is_hosted_admitted(request) -> bool:
+    """True when this request arrived through the hosted plugin-isolation channel.
+
+    ``plugin_host_http_auth.with_hosted_admission`` puts ``hosted_http_authenticated`` into the ASGI
+    scope state, so it surfaces as request state. Any truthy value means the request is hosted and
+    therefore principal-less; the marker is never an identity, only a reason to refuse.
+    """
+    return bool(getattr(request.state, "hosted_http_authenticated", False))
 
 
 # The one purpose a plugin route accepts, and the capability set it must carry exactly.
@@ -112,50 +131,40 @@ def _bridge():
 def _data_dir(principal: dict[str, Any]):
     """The data root for *this principal's* profile, or a refusal.
 
-    Binding the profile is not optional. Without it a request authenticated for a secondary profile
-    read the process's own Ledger — "someone authenticated" instead of "this profile's Ledger".
+    Binding happens here and only here: ``settings.hermes_home()`` stays override-blind on purpose,
+    so unrelated callers keep their process-level behaviour.
 
-    A ``native`` principal carries ``profile_id``; ``grant_home_scope`` (Hermes' own helper from
-    ``dashboard_auth.native_http``) applies it as the task-local home override, which
-    ``settings.data_dir`` now honours. Returning the path *inside* the scope would drop it, so the
-    string is resolved within the ``with`` block.
+    The order matters and is deliberate:
 
-    The standalone Ledger is primary-only: it serves the gateway's own home. A grant for any other
-    profile is refused explicitly rather than silently falling through to the ambient scope.
+    1. resolve the *verified* grant home and the process home, and compare them **before** creating
+       or touching any directory — a path we are going to reject is never mkdir'd or stat'd;
+    2. only then is ``data_dir(Path(profile_id))`` bound, and only for the primary profile;
+    3. a secondary profile is denied explicitly. There is no ambient fallback: every branch either
+       names the profile it serves or refuses.
+
+    Session and loopback-owner principals are the host's own primary surface, and are bound to the
+    process home explicitly rather than left to whatever is ambient.
     """
+    from pathlib import Path
+
+    from hermes_constants import get_process_hermes_home
     from hermcp.settings import data_dir
 
+    process_home = Path(str(get_process_hermes_home()))
     profile_id = principal.get("profile_id")
+
     if principal["kind"] != "native":
-        # Session and loopback-owner callers are the host's own primary surface.
-        return data_dir(), None
+        # Primary surface, named explicitly.
+        return data_dir(process_home), None
     if not profile_id:
         return None, _refusal(403, "profile binding required")
 
-    from hermes_cli.dashboard_auth.native_http import grant_home_scope
-
-    with grant_home_scope({"profile_id": profile_id}):
-        resolved = data_dir()
-    if resolved != _primary_data_dir():
-        # Explicit denial: this bridge publishes one Ledger, for the primary profile only.
+    grant_home = Path(str(profile_id))
+    # Comparison first: no directory is created or inspected for a home we are about to reject.
+    if os.path.realpath(grant_home) != os.path.realpath(process_home):
         log.info("dashboard ledger refused: profile %s is not the primary Ledger", profile_id)
         return None, _refusal(403, "ledger is primary-profile only")
-    return resolved, None
-
-
-def _primary_data_dir():
-    """The data root the standalone process itself serves.
-
-    Read from the process environment on purpose: inside a request the override *is* the bound
-    profile, so consulting it here would make the comparison circular and always true.
-    """
-    import os
-    from pathlib import Path
-
-    from hermcp.settings import data_dir
-
-    base = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
-    return data_dir(Path(base).expanduser())
+    return data_dir(grant_home), None
 
 
 def _refusal(status: int, detail: str) -> JSONResponse:

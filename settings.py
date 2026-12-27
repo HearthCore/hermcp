@@ -24,18 +24,14 @@ SCOPES = ("system", "user")
 
 
 def hermes_home() -> Path:
-    """The Hermes home for this process *or this request's bound profile*.
+    """The Hermes home of this *process* — deliberately override-blind.
 
-    The native HTTP grant binds the authenticated profile as a context-local home override
-    (``hermes_constants.set_hermes_home_override``, driven by ``grant_home_scope``). Reading only
-    ``os.environ["HERMES_HOME"]`` silently ignored that, so a request authenticated for a secondary
-    profile resolved the *process's* data root instead of its own. ``get_hermes_home`` consults the
-    override first and falls back to the environment, which is the behaviour every other Hermes
-    subsystem already has.
+    Kept exactly as it was: it is a process-level default used by unrelated callers (doctor runs, an
+    embedded server, tests), and making it follow the request-scoped native override changed their
+    behaviour process-wide. Profile binding for the dashboard route happens in that route, against
+    ``get_process_hermes_home()``, and nowhere else.
     """
-    from hermes_constants import get_hermes_home
-
-    return Path(get_hermes_home())
+    return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()
 
 
 def data_dir(home: Path | str | None = None) -> Path:
