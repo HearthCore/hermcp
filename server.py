@@ -29,6 +29,7 @@ from .client_ip import ClientInfo
 from . import ledger_page as LB
 from . import ledger_sso
 from .keys import KeyStore
+from . import ledger_card
 from .ledger_approvals import ApprovalPage
 from .client_id import derive_client
 from .client_profiles import native_from_headers
@@ -166,7 +167,7 @@ class HermcpApp:
         if settings.debug_capture:
             log.warning("HERMCP_DEBUG_CAPTURE is on: recording request metadata to %s for %.0f h",
                         self.capture.path, settings.debug_capture_hours)
-        self.approvals, approval_routes = None, []
+        self.approvals, self.approval_page, approval_routes = None, None, []
         if approvals_enabled(settings):
             self.approvals = ApprovalStore(settings.data / "approvals.json", settings.public_origin)
             self.approval_page = ApprovalPage(self)
@@ -768,7 +769,8 @@ class HermcpApp:
             if method == "initialize":
                 want = params.get("protocolVersion")
                 ver = want if want in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
-                result = {"protocolVersion": ver, "capabilities": {"tools": {"listChanged": False}},
+                result = {"protocolVersion": ver,
+                          "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False}},
                           "serverInfo": {"name": "hermcp", "version": __version__},
                           "instructions": INSTRUCTIONS}
                 if self.events_service is not None and self.delivery_worker is not None and self.events_service.list(principal) is not None:
@@ -792,7 +794,12 @@ class HermcpApp:
                 else:
                     result = await asyncio.to_thread(self.events_service.unsubscribe, principal, params)
             elif method in ("resources/list", "resources/templates/list"):
-                result = {"resources": []} if method == "resources/list" else {"resourceTemplates": []}
+                result = ({"resources": [ledger_card.RESOURCE]} if method == "resources/list"
+                          else {"resourceTemplates": []})
+            elif method == "resources/read":
+                result = ledger_card.read(params.get("uri"))
+                if result is None:
+                    return rpc_error(id_, -32002, "resource not found")
             elif method == "prompts/list":
                 result = {"prompts": []}
             else:
@@ -828,4 +835,10 @@ class HermcpApp:
         except asyncio.TimeoutError:
             res = {"ok": False, "error": {"code": "timeout", "message": f"{name} exceeded "
                                           f"{timeout:.0f}s"}}
-        return {"content": [{"type": "text", "text": render(res)}], "isError": not res["ok"]}
+        out = {"content": [{"type": "text", "text": render(res)}], "isError": not res["ok"]}
+        if name == ledger_card.TOOL and res["ok"]:
+            try:      # for the view only; the digest above is complete without it
+                out["_meta"] = await asyncio.to_thread(ledger_card.result_meta, self, principal)
+            except Exception:  # noqa: BLE001 - a broken card never breaks the digest
+                log.exception("ledger card data")
+        return out

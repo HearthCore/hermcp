@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>H.E.R.MCP Ledger</title>
+<style>
+/* GDev terminal look, as ledger_assets/app.css. No external requests: the host's sandbox denies them, so the
+ * two families are only used where installed. */
+:root {
+  --bg: #070a08; --panel: #101711; --panel-dark: #0c110d; --ink: #d6e4d8; --dim: #7e9384;
+  --green: #00ff41; --amber: #ffb347; --red: #ff5c5c; --cyan: #39c8e0;
+  --line: rgba(0, 255, 65, .16); --line2: rgba(0, 255, 65, .32);
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: "Sora", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); font: 400 12.5px/1.45 var(--mono); }
+body { padding: 12px; }
+header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+h1 { font: 700 15px/1.2 var(--sans); margin: 0; flex: 1 1 auto; }
+h1 b { color: var(--green); }
+h2 { font: 600 11px/1.2 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: var(--dim);
+     margin: 14px 0 6px; }
+.badge { border: 1px solid var(--line2); border-radius: 3px; padding: 2px 8px; font-weight: 700; }
+.ok { color: var(--green); } .degraded { color: var(--amber); } .down, .error { color: var(--red); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 8px; margin-top: 10px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 8px 10px; }
+.tile strong { display: block; font: 700 20px/1.2 var(--sans); }
+.tile span { color: var(--dim); font-size: 11px; }
+.tile.hot { border-color: var(--amber); } .tile.hot strong { color: var(--amber); }
+ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+li { background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 8px 10px;
+     min-width: 0; overflow-wrap: anywhere; }
+li .meta { color: var(--dim); font-size: 11px; }
+code { display: block; margin-top: 4px; background: var(--panel-dark); padding: 5px 7px; border-radius: 3px;
+       white-space: pre-wrap; max-height: 8.5em; overflow: auto; color: var(--cyan); font: inherit; }
+button { font: 600 12px/1 var(--mono); color: var(--ink); background: var(--panel); border: 1px solid var(--line2);
+         border-radius: 3px; padding: 8px 12px; cursor: pointer; }
+button:hover, button:focus-visible { border-color: var(--green); }
+button.primary { color: var(--bg); background: var(--green); border-color: var(--green); }
+button[hidden], section[hidden] { display: none; }
+p { margin: 8px 0 0; }
+.dim { color: var(--dim); }
+.url { user-select: all; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header>
+  <h1><b>H.E.R.MCP</b> Ledger</h1>
+  <span class="badge" id="verdict" hidden></span>
+  <button type="button" id="refresh" hidden></button>
+</header>
+<div class="tiles" id="tiles"></div>
+<p class="dim" id="note"></p>
+<section id="requests-box" hidden><h2 id="requests-title"></h2><ul id="requests"></ul></section>
+<p><button type="button" class="primary" id="open" hidden></button></p>
+<p class="dim url" id="url" hidden></p>
+<section id="approvals-box" hidden><h2 id="approvals-title"></h2><ul id="approvals"></ul>
+  <p class="dim" id="approvals-hint"></p></section>
+<section id="runs-box" hidden><h2 id="runs-title"></h2><ul id="runs"></ul></section>
+<script>
+"use strict";
+(() => {
+  // MCP Apps (specification 2026-01-26): JSON-RPC over postMessage with the host. Nothing here is specific to
+  // one host. All data is untrusted text and reaches the page through textContent only.
+  const TEXT = {
+    en: { loading: "Waiting for the ledger…", refresh: "Refresh", open: "Open approvals page",
+      reachable: "profiles reachable", running: "runs running", agents: "agents running",
+      approvals: "approvals waiting", failed_runs_24h: "failed runs (24 h)", failed_cron: "failed cron jobs",
+      requests: "Refused calls waiting for the owner", appr: "Agent commands waiting",
+      apprHint: "Answer them in the chat: ask the agent to approve or deny.", runs: "Running",
+      expires: "expires in", min: "min", profile: "profile", by: "by", unreadable: "The result could not be read.",
+      denied: "The client did not open the link. Copy it:", more: "more", cancelled: "The call was cancelled." },
+    de: { loading: "Warte auf das Ledger…", refresh: "Aktualisieren", open: "Freigabeseite öffnen",
+      reachable: "Profile erreichbar", running: "Runs laufen", agents: "Agenten laufen",
+      approvals: "Freigaben offen", failed_runs_24h: "Runs gescheitert (24 h)", failed_cron: "Cron-Jobs gescheitert",
+      requests: "Abgelehnte Aufrufe, die auf dich warten", appr: "Wartende Befehle der Agenten",
+      apprHint: "Antworte im Chat: Lass den Agenten freigeben oder ablehnen.", runs: "Läuft gerade",
+      expires: "läuft ab in", min: "min", profile: "Profil", by: "von", unreadable: "Das Ergebnis ist nicht lesbar.",
+      denied: "Der Client hat den Link nicht geöffnet. Zum Kopieren:", more: "weitere",
+      cancelled: "Der Aufruf wurde abgebrochen." },
+  };
+  let t = TEXT.en, card = null, digest = null, generation = 0, nextId = 1;
+  const waiting = new Map();
+  const $ = (id) => document.getElementById(id);
+
+  const send = (msg) => window.parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+  const notify = (method, params) => send({ method, params });
+  const request = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => { waiting.delete(id); reject(new Error("timeout")); }, 60000);
+    waiting.set(id, { resolve, reject, timer });
+    send({ id, method, params });
+  });
+
+  function el(tag, text, cls) {
+    const node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (cls) node.className = cls;
+    return node;
+  }
+
+  /** The `result` of a hermcp tool call, or null: every tool answers one JSON text block {ok, result|error}. */
+  function payload(res) {
+    try {
+      const body = JSON.parse(res.content.find((c) => c.type === "text").text);
+      return body.ok ? body.result : null;
+    } catch (e) { return null; }
+  }
+
+  const call = async (name, args) => payload(await request("tools/call", { name, arguments: args || {} }));
+
+  function item(head, meta, code) {
+    const li = el("li");
+    li.append(el("div", head));
+    if (meta) li.append(el("div", meta, "meta"));
+    if (code) li.append(el("code", code));
+    return li;
+  }
+
+  function list(name, title, items, total) {
+    $(name + "-box").hidden = !items.length;
+    $(name + "-title").textContent = title;
+    $(name).replaceChildren(...items);
+    if (total > items.length) $(name).append(el("li", "+" + (total - items.length) + " " + t.more, "meta"));
+  }
+
+  function tile(value, label, hot) {
+    const box = el("div", null, hot ? "tile hot" : "tile");
+    box.append(el("strong", value), el("span", label));
+    return box;
+  }
+
+  function renderDigest() {
+    const d = digest;
+    $("verdict").hidden = false;
+    $("verdict").textContent = d.verdict;
+    $("verdict").className = "badge " + (["ok", "degraded", "down"].includes(d.verdict) ? d.verdict : "");
+    const tiles = [];
+    if (d.profiles) tiles.push(tile(d.profiles.reachable + "/" + d.profiles.total, t.reachable,
+      d.profiles.reachable < d.profiles.total));
+    if ("running" in d) tiles.push(tile(d.running, t.running));
+    if ("agents_running" in d) tiles.push(tile(d.agents_running === null ? "?" : d.agents_running, t.agents));
+    for (const a of d.attention || []) {
+      if (a.kind in t) tiles.push(tile(a.count, t[a.kind], true));
+    }
+    $("tiles").replaceChildren(...tiles);
+    $("note").textContent = d.error || "";
+  }
+
+  function renderRequests() {
+    const rows = (card && card.requests) || [];
+    list("requests", t.requests, rows.map((r) => item(
+      r.tool + " · " + r.reasons,
+      t.profile + " " + r.profile + " · " + t.by + " " + r.key_name + " · " + t.expires + " "
+        + Math.ceil(r.expires_in_s / 60) + " " + t.min)), (card && card.requests_total) || rows.length);
+    $("open").hidden = !(card && card.approvals_url);
+    $("url").hidden = true;
+  }
+
+  /** The lists the digest only counts, read with the tools the digest names in `next`. */
+  async function renderLists(mine) {
+    const d = digest;
+    const named = (name) => (d.next || []).some((n) => n === name);
+    const runs = [], prompts = [];
+    if (named("runs_active")) {
+      const r = await call("runs_active").catch(() => null);
+      for (const run of (r && r.runs) || []) {
+        runs.push(item(run.session_title || run.run_id,
+          [run.profile, run.started_by && run.started_by.key_name, run.status, run.activity]
+            .filter((v) => typeof v === "string" && v).join(" · ")));
+      }
+    }
+    if (named("approvals_pending")) {
+      for (const profile of (card && card.profiles) || [undefined]) {
+        const r = await call("approvals_pending", profile ? { profile } : {}).catch(() => null);
+        for (const p of [...((r && r.pending) || []), ...((r && r.run_pending) || [])]) {
+          prompts.push(item(p.description || p.command || p.request_id, t.profile + " " + r.profile,
+            p.command));
+        }
+      }
+    }
+    if (mine !== generation) return;                 // a newer result arrived while we were reading
+    list("runs", t.runs, runs.slice(0, 8), runs.length);
+    list("approvals", t.appr, prompts.slice(0, 8), prompts.length);
+    $("approvals-hint").textContent = t.apprHint;
+  }
+
+  function show(res) {
+    const d = payload(res);
+    const extra = res && res._meta && res._meta["hermcp/card"];
+    if (extra) card = extra;
+    if (!d || !d.verdict) {
+      $("note").textContent = t.unreadable;
+      return;
+    }
+    digest = d;
+    generation += 1;
+    renderDigest();
+    renderRequests();
+    renderLists(generation);
+  }
+
+  function setLocale(locale) {
+    if (typeof locale !== "string") return;
+    t = TEXT[locale.slice(0, 2).toLowerCase()] || TEXT.en;
+    document.documentElement.lang = locale.slice(0, 2);
+    $("refresh").textContent = t.refresh;
+    $("open").textContent = t.open;
+    if (digest) { renderDigest(); renderRequests(); renderLists(++generation); }
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== "2.0") return;
+    if (msg.method === undefined) {                  // an answer to one of our requests
+      const open = waiting.get(msg.id);
+      if (!open) return;
+      waiting.delete(msg.id);
+      clearTimeout(open.timer);
+      if (msg.error) open.reject(new Error(msg.error.message));
+      else open.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-result") show(msg.params);
+    else if (msg.method === "ui/notifications/tool-cancelled") $("note").textContent = t.cancelled;
+    else if (msg.method === "ui/notifications/host-context-changed") setLocale(msg.params && msg.params.locale);
+    if (msg.id !== undefined) {                      // a request from the host
+      if (msg.method === "ping" || msg.method === "ui/resource-teardown") send({ id: msg.id, result: {} });
+      else send({ id: msg.id, error: { code: -32601, message: "method not found" } });
+    }
+  });
+
+  $("refresh").addEventListener("click", async () => {
+    $("refresh").disabled = true;
+    try { show(await request("tools/call", { name: "ledger", arguments: {} })); }
+    catch (e) { $("note").textContent = e.message; }
+    $("refresh").disabled = false;
+  });
+
+  $("open").addEventListener("click", async () => {
+    const url = card.approvals_url;
+    let opened = false;
+    try { opened = !(await request("ui/open-link", { url })).isError; } catch (e) { opened = false; }
+    $("url").hidden = opened;
+    $("url").textContent = opened ? "" : t.denied + " " + url;
+  });
+
+  new ResizeObserver(() => {
+    const box = document.documentElement.getBoundingClientRect();
+    notify("ui/notifications/size-changed", { width: Math.ceil(box.width), height: Math.ceil(box.height) });
+  }).observe(document.documentElement);
+
+  setLocale(navigator.language);
+  $("note").textContent = t.loading;
+  request("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "hermcp-ledger", version: "1" },
+    appCapabilities: { availableDisplayModes: ["inline"] } }).then((init) => {
+    setLocale(init && init.hostContext && init.hostContext.locale);
+    const can = (init && init.hostCapabilities) || {};
+    $("refresh").hidden = !can.serverTools;
+    notify("ui/notifications/initialized", {});
+  }).catch((e) => { $("note").textContent = e.message; });
+})();
+</script>
+</body>
+</html>
