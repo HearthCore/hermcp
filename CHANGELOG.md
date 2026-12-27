@@ -9,6 +9,7 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 ### Added
 
 - **Approval requests (opt-in, `HERMCP_APPROVAL_REQUESTS=1`):** a call that needs admin can wait for the owner, who approves it once or denies it on `/ledger/approvals` (Hermes webapp login, or a key with the new `decide_requests` scope). Off by default. See [keys and scopes](docs/keys-and-scopes.md#approval-requests).
+- With approval requests on, `/ledger/approvals` also shows Hermes' own approvals and clarify questions and takes the owner's answer.
 
 ### Changed
 

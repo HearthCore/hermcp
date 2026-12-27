@@ -139,3 +139,20 @@ Who can decide:
 A Bearer token, the Ledger read cookie and `?key=` never decide. The webapp login uses `dashboard.basic_auth` from `config.yaml`, or the `HERMES_DASHBOARD_BASIC_AUTH_*` variables visible to the hermcp service. A session lasts 30 minutes and ends when the password changes or the key is revoked or rotated. Use HTTPS when the page is reachable beyond the host.
 
 This does not stop an agent that has a terminal on the host: it can read the files these logins rest on.
+
+### Hermes' own approvals and questions
+
+The same page shows what Hermes itself waits for, whatever the scope of the agent's key: the owner decides.
+
+| Where it comes from | Approvals | Clarify questions |
+|---|---|---|
+| Runs hermcp knows (started with `chat_send`, or listed in the inbox) | yes | yes |
+| Other gateway sessions (Telegram, ...), through the hermcp bridge | yes | no, not reachable from outside the gateway |
+
+| Sign-in | Sees | Can answer |
+|---|---|---|
+| Hermes webapp login | everything | `once`, `session`, `deny`; clarify options, own text or skip |
+| hermcp key with `approvals` and `decide_requests` | the profiles of the key | `once`, `deny`; clarify |
+| hermcp key with `approvals` only | the profiles of the key | nothing |
+
+`always` is not offered on the page. Nothing is stored by hermcp: the prompts are read live, so a restart of hermcp loses none. Answers are audited without the text of a clarify answer. The page reloads itself every 20 seconds, except while a question with a text field is open.

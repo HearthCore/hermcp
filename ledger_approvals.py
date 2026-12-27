@@ -1,19 +1,25 @@
-"""The approvals card page of the Ledger: sign in, see open requests, decide them.
+"""The approvals card page of the Ledger: sign in, see what waits for a person, decide it.
+
+Two kinds of cards: calls hermcp refused (approval requests) and Hermes' own approvals and clarify questions.
 
 Server-rendered forms without script. Deciding needs a session made by the login form here: a Bearer token, the
 Ledger's read cookie and ``?key=`` never decide anything.
 
 Who decides: the Hermes webapp login everything; a hermcp key only with the `decide_requests` scope, and only what
 it could call itself (tool and profile). A key without that switch sees its own requests.
+Hermes' prompts: a key needs the `approvals` scope and the profile to see them, and `decide_requests` to answer.
+A key never gets `session`, only `once` and `deny`.
 """
 from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import secrets
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 from starlette.requests import Request
@@ -21,7 +27,8 @@ from starlette.responses import RedirectResponse, Response
 from starlette.routing import Route
 
 from . import webapp_auth
-from .adapters.approval_requests import PAGE_PATH
+from .adapters import approval_ledger, hermes_prompts
+from .adapters.approval_requests import PAGE_PATH, visible
 
 log = logging.getLogger("hermcp.ledger_approvals")
 
@@ -56,6 +63,7 @@ class ApprovalPage:
         return [Route(PAGE_PATH, self.page, methods=["GET"]),
                 Route(PAGE_PATH + "/login", self.login, methods=["POST"]),
                 Route(PAGE_PATH + "/decide", self.decide, methods=["POST"]),
+                Route(PAGE_PATH + "/answer", self.answer, methods=["POST"]),
                 Route(PAGE_PATH + "/logout", self.logout, methods=["POST"])]
 
     # -- who --------------------------------------------------------------------------
@@ -94,6 +102,16 @@ class ApprovalPage:
         if self._may_decide(session, rec, request) or request.key_id == rec.id:
             return True
         return rec.scopes.approvals and self._within_scope(rec, request)
+
+    def _may_see_prompt(self, session: Session, rec, prompt) -> bool:
+        if session.kind == "webapp":
+            return True
+        tool = self.app.registry.tools.get("approvals_answer")
+        return bool(tool and rec.scopes.approvals and rec.scopes.tool_allowed(tool)[0] and prompt.attributed
+                    and rec.scopes.profile_allowed(prompt.profile))
+
+    def _may_answer_prompt(self, session: Session, rec, prompt) -> bool:
+        return self._may_see_prompt(session, rec, prompt) and (session.kind == "webapp" or rec.scopes.decide_requests)
 
     # -- requests ---------------------------------------------------------------------
     def _guard(self, req: Request) -> Response | None:
@@ -192,6 +210,41 @@ class ApprovalPage:
                              duration_ms=0, detail=f"{request.tool} by {by}", meta={"via": "ledger"})
         return self._back()
 
+    async def answer(self, req: Request) -> Response:
+        checked = await self._checked(req)
+        if isinstance(checked, Response):
+            return checked
+        session, rec, form = checked
+        prompts, _ = await asyncio.to_thread(hermes_prompts.collect, self.app.settings)
+        prompt = next((p for p in prompts if p.ref == form.get("ref")), None)
+        if prompt is None:
+            return self._html("<p>Diese Frage ist nicht mehr offen.</p>" + _back_link(), 409)
+        if not self._may_answer_prompt(session, rec, prompt):
+            return self._html("<p>Diese Anmeldung darf darauf nicht antworten.</p>" + _back_link(), 403)
+        value = _answer_value(prompt, form, _choices(prompt, session))
+        if value is None:
+            return self._html("<p>Bitte eine angebotene Antwort wählen oder Text eingeben.</p>" + _back_link(), 400)
+        try:
+            taken = await asyncio.to_thread(hermes_prompts.answer, self.app.settings, prompt, value)
+        except (OSError, ValueError):
+            return self._html("<p>Das Gateway ist nicht erreichbar.</p>" + _back_link(), 502)
+        if not taken:
+            return self._html("<p>Diese Frage ist nicht mehr offen.</p>" + _back_link(), 409)
+        by = "webapp login" if session.kind == "webapp" else f"key {rec.id}"
+        decision = value if prompt.kind == "approval" else ""
+        log.info("hermes %s prompt answered by %s", prompt.kind, by)
+        if prompt.kind == "approval":
+            ctx = SimpleNamespace(settings=self.app.settings, profile=prompt.profile, surface="ledger",
+                                  principal=SimpleNamespace(client="", name=by))
+            await asyncio.to_thread(approval_ledger.settle, ctx, session_key=prompt.session_key or None,
+                                    run_id=prompt.run_id or None, approval_id=prompt.prompt_id, choice=value)
+        self.app.audit.write(key_id="" if session.kind == "webapp" else rec.id,
+                             key_name="webapp" if session.kind == "webapp" else rec.name,
+                             tool="hermes_prompt_answer", args={"prompt_id": prompt.prompt_id},
+                             profile=prompt.profile, status="ok", duration_ms=0,
+                             detail=f"{prompt.kind} by {by}", meta={"via": "ledger", "decision": decision})
+        return self._back()
+
     async def page(self, req: Request) -> Response:
         if (refused := self._guard(req)) is not None:
             return refused
@@ -201,10 +254,16 @@ class ApprovalPage:
         cards = [_card(r, session.csrf, self._may_decide(session, rec, r))
                  for r in self.app.approvals.pending() if self._may_see(session, rec, r)]
         who = "Webapp-Login" if session.kind == "webapp" else f"Schlüssel {html.escape(rec.name)}"
+        prompts, complete = await asyncio.to_thread(hermes_prompts.collect, self.app.settings)
+        prompts = [p for p in prompts if self._may_see_prompt(session, rec, p)]
+        hermes = "".join(_prompt_card(p, session.csrf, _choices(p, session), self._may_answer_prompt(session, rec, p))
+                         for p in prompts)
+        note = "" if complete else '<p class="warn">Das Gateway konnte nicht vollständig abgefragt werden.</p>'
         body = (f'<p>Angemeldet: {who} <form method="post" action="{PAGE_PATH}/logout">{_csrf(session.csrf)}'
-                '<button>Abmelden</button></form></p>'
-                + ("".join(cards) or "<p>Keine offenen Anfragen.</p>"))
-        return self._html(body, 200, refresh=True)
+                f'<button>Abmelden</button></form></p>{note}'
+                + ("".join(cards) + hermes or "<p>Keine offenen Anfragen.</p>"))
+        # reloading would wipe an answer being typed
+        return self._html(body, 200, refresh=not any(p.kind == "clarify" for p in prompts))
 
     def _html(self, body: str, status: int, refresh: bool = False) -> Response:
         meta = '<meta http-equiv="refresh" content="20">' if refresh else ""
@@ -217,6 +276,7 @@ class ApprovalPage:
             '.card{border:1px solid #3a3f4b;border-radius:8px;padding:12px;margin:12px 0}'
             '.ap pre{white-space:pre-wrap;word-break:break-all;margin:2px 0 8px}.warn{color:#ffb020}'
             '.ap input{display:block;margin:4px 0 8px;padding:8px;width:100%;max-width:360px}'
+            '.ap input[type=radio],.ap input[type=checkbox]{display:inline;width:auto;margin-right:8px}'
             '.ap button{padding:8px 16px;margin-right:8px;background:#232833;color:#e7e9ec;'
             'border:1px solid #6b7280;border-radius:6px;cursor:pointer}</style></head><body><main class="ap">'
             f'<h1>Freigaben</h1><p><a href="/ledger">Zum Ledger</a></p>{body}</main></body></html>',
@@ -255,3 +315,51 @@ def _card(r, csrf: str, may_decide: bool) -> str:
     left = max(0, int(r.expires - time.time()) // 60)
     return (f'<div class="card"><h2>{e(r.tool)}</h2><p>Schlüssel {e(r.key_name)}, Profil {e(r.profile)}, '
             f'noch {left} min</p><p>{e(r.reasons)}</p>{warn}{rows}{old}{buttons}</div>')
+
+
+LABELS = {"once": "Einmal erlauben", "session": "Für diese Sitzung", "deny": "Ablehnen"}
+
+
+def _choices(prompt, session: Session) -> list[str]:
+    """What this sign-in may answer: a clarify question's options, or the approval choices."""
+    if prompt.kind == "clarify":
+        return prompt.choices
+    return [c for c in prompt.choices if session.kind == "webapp" or c != "session"]
+
+
+def _answer_value(prompt, form: dict[str, str], choices: list[str]) -> str | None:
+    """The value to send, from the options offered now; None when the form holds no usable answer."""
+    if prompt.kind == "approval":
+        return form.get("choice") if form.get("choice") in choices else None
+    if form.get("skip"):
+        return ""
+    picked = [label for i, label in enumerate(choices)
+              if (form.get(f"pick{i}") if prompt.multi_select else form.get("pick") == str(i))]
+    own = (form.get("text") or "").strip()
+    if prompt.multi_select:
+        picked += [own] if own else []
+        return json.dumps(picked, ensure_ascii=False) if picked else None
+    return own or (picked[0] if picked else None)
+
+
+def _prompt_card(p, csrf: str, choices: list[str], may_answer: bool) -> str:
+    e = html.escape
+    shown = [visible(c) for c in p.choices]
+    where = f"Lauf {p.run_id}" if p.source == "run" else f"Sitzung {p.session_key}"
+    title = "Hermes fragt" if p.kind == "clarify" else "Hermes will freigeben lassen"
+    head = (f'<div class="card"><h2>{title}</h2><p>Profil {e(p.profile)}, {e(visible(where))}</p>'
+            f'<pre>{e(visible(p.text))}</pre>'
+            + (f"<p>{e(visible(p.description))}</p>" if p.description else ""))
+    if not may_answer:
+        return head + "<p>Diese Anmeldung darf darauf nicht antworten.</p></div>"
+    form = (f'<form method="post" action="{PAGE_PATH}/answer">{_csrf(csrf)}'
+            f'<input type="hidden" name="ref" value="{p.ref}">')
+    if p.kind == "approval":
+        buttons = "".join(f'<button name="choice" value="{c}">{LABELS[c]}</button>' for c in choices)
+        return f"{head}{form}{buttons}</form></div>"
+    kind = "checkbox" if p.multi_select else "radio"
+    options = "".join(
+        f'<label><input type="{kind}" name="{f"pick{i}" if p.multi_select else "pick"}" value="{i}">{e(c)}</label><br>'
+        for i, c in enumerate(shown))
+    return (f'{head}{form}{options}<input name="text" placeholder="Eigene Antwort" maxlength="4000">'
+            '<button>Antworten</button><button name="skip" value="1">Überspringen</button></form></div>')
