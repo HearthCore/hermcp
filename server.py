@@ -172,6 +172,7 @@ class HermcpApp:
             approval_routes = ApprovalPage(self).routes()
         elif settings.approval_requests:
             log.warning("HERMCP_APPROVAL_REQUESTS is ignored: it needs HERMCP_LEDGER=1 and HERMCP_LEDGER_AUTH=key")
+        _base = self.ledger_sso.surface.base        # the Ledger surface's own path prefix
         routes = [
             Route("/health", self.health, methods=["GET"]),
             Route("/mcp", self.mcp, methods=["POST", "GET", "DELETE"]),
@@ -179,21 +180,24 @@ class HermcpApp:
             *([Route(self.ledger_sso.surface.login_path, self.ledger_sso_start, methods=["POST"]),
                Route(self.ledger_sso.surface.callback_path, self.ledger_sso_callback, methods=["GET"]),
                Route(self.ledger_sso.surface.logout_path, self.ledger_sso_logout, methods=["POST"]),
-               # POST: the explicit API-key form on the login screen (#206)
-               Route("/ledger", self.ledger_page, methods=["GET", "POST"]),
-               Route("/ledger/sessions", self.ledger_page, methods=["GET"]),
-               Route("/ledger/runs", self.ledger_page, methods=["GET"]),
-               Route("/ledger/cron", self.ledger_page, methods=["GET"]),
-               Route("/ledger/gateway", self.ledger_page, methods=["GET"]),
-               Route("/ledger/session/{session_id}", self.ledger_page, methods=["GET"]),
-               Route("/ledger/assets/app.css", self.ledger_css, methods=["GET"]),
-               Route("/ledger/assets/fonts/{name}", self.ledger_font, methods=["GET"]),
-               Route("/ledger/overview", self.ledger_overview, methods=["GET"]),
-               Route("/ledger/api/peek", self.ledger_peek, methods=["GET"]),
-               Route("/ledger/api/list", self.ledger_list, methods=["GET"]),
-               Route("/ledger/api/session/{session_id}", self.ledger_session, methods=["GET"]),
-               Route("/ledger/api/gateway", self.ledger_gateway, methods=["GET"]),
-               Route("/ledger/jobs", self.ledger_jobs, methods=["GET"]),
+               # Every route below is expressed against the surface's own base rather than the
+               # literal "/ledger". A second surface supplies its Surface and gets its complete
+               # route set on its own base; the auth paths, the pages and the API all move with
+               # it, so no surface can answer on another's path.
+               Route(_base, self.ledger_page, methods=["GET", "POST"]),
+               Route(_base + "/sessions", self.ledger_page, methods=["GET"]),
+               Route(_base + "/runs", self.ledger_page, methods=["GET"]),
+               Route(_base + "/cron", self.ledger_page, methods=["GET"]),
+               Route(_base + "/gateway", self.ledger_page, methods=["GET"]),
+               Route(_base + "/session/{session_id}", self.ledger_page, methods=["GET"]),
+               Route(_base + "/assets/app.css", self.ledger_css, methods=["GET"]),
+               Route(_base + "/assets/fonts/{name}", self.ledger_font, methods=["GET"]),
+               Route(_base + "/overview", self.ledger_overview, methods=["GET"]),
+               Route(_base + "/api/peek", self.ledger_peek, methods=["GET"]),
+               Route(_base + "/api/list", self.ledger_list, methods=["GET"]),
+               Route(_base + "/api/session/{session_id}", self.ledger_session, methods=["GET"]),
+               Route(_base + "/api/gateway", self.ledger_gateway, methods=["GET"]),
+               Route(_base + "/jobs", self.ledger_jobs, methods=["GET"]),
                # deprecated: the page was called "Lagebild" for one day
                Route("/lagebild", self.ledger_legacy_redirect, methods=["GET"]),
                Route("/lagebild/{rest:path}", self.ledger_legacy_redirect, methods=["GET"])]

@@ -5,6 +5,7 @@ Each test names the defect it pins, so a reintroduction fails here rather than i
 
 from __future__ import annotations
 
+import json
 import time
 
 import pytest
@@ -114,25 +115,38 @@ def test_both_switches_on_is_available_only_when_the_rest_is_configured(home):
 
 
 def _settled(home, **env):
-    """An app built from a minimal, settled config, so tests exercise the real boundary."""
+    """An app built from a minimal, settled config, so tests exercise the real boundary.
+
+    `HERMCP_OIDC_ENABLED` is on because the identity map is only parsed then — the same gate the
+    login path sees in a real deployment.
+    """
     from hermcp.app import create_app
     from hermcp.settings import load_settings
 
     base = {"HERMES_HOME": str(home), "HERMCP_PUBLIC_URL": "https://hermcp.test/mcp",
             "HERMCP_ALLOWED_HOSTS": "hermcp.test", "HERMCP_LEDGER": "1",
-            "HERMCP_LEDGER_AUTH": "key"}
+            "HERMCP_LEDGER_AUTH": "key", "HERMCP_OIDC_ENABLED": "1"}
     base.update(env)
     return create_app(load_settings(base))
 
 
 # -- 2. the session store: independent, adoptable-free, bounded ------------------------------
 
-def _login(app, key_id="k1"):
-    """One complete login for `key_id`: returns the record that was actually issued."""
+ISSUER, SUBJECT = "https://idp.test", "sub-1"
+_MAP_JSON = json.dumps([{"issuer": ISSUER, "subject": SUBJECT, "key_id": "k1"}])
+
+
+def _login(app, key_id="k1", issuer=ISSUER, subject=SUBJECT):
+    """One complete login: a real key, a real identity mapping, and the record issued from them.
+
+    The mapping is seeded because `_resolve` re-checks it live — a session issued for a pair that
+    the map does not carry is exactly the "no authority" case the resolve path must reject.
+    """
     rec = _seed(app, key_id)
-    issued = app.ledger_sso._issue(rec.id, _fp(rec), rec.id,
-                                   issuer="https://idp.test", subject="sub-1", max_age=600)
-    return issued
+    app.settings.ledger_oidc_identities = dict(app.settings.ledger_oidc_identities)
+    app.settings.ledger_oidc_identities[(issuer, subject)] = key_id
+    return app.ledger_sso._issue(rec.id, _fp(rec), rec.id,
+                                 issuer=issuer, subject=subject, max_age=600)
 
 
 def _fp(rec):
@@ -188,6 +202,8 @@ def test_a_short_idp_expiry_binds_harder_than_the_configured_ttl(home):
     """
     app = _settled(home)
     rec = _seed(app, "k1")
+    app.settings.ledger_oidc_identities = dict(app.settings.ledger_oidc_identities)
+    app.settings.ledger_oidc_identities[(ISSUER, SUBJECT)] = "k1"
     idp_expiry = time.time() + 2                     # IdP token: 2s
     identity = type("I", (), {"expires_at": idp_expiry})()
     assert app.ledger_sso.session_ttl > 60, "the TTL must be longer for this to prove anything"
@@ -196,7 +212,7 @@ def test_a_short_idp_expiry_binds_harder_than_the_configured_ttl(home):
     assert deadline <= idp_expiry - time.time() + 0.5, (
         "the IdP expiry must bind; a TTL-only deadline would be ~session_ttl seconds")
 
-    issued = app.ledger_sso._issue(rec.id, _fp(rec), rec.id, issuer="i", subject="s",
+    issued = app.ledger_sso._issue(rec.id, _fp(rec), rec.id, issuer=ISSUER, subject=SUBJECT,
                                    max_age=deadline)
     assert issued.expires < time.time() + 10
     assert app.ledger_sso._resolve(*_cookie(issued))[1] == ""
@@ -208,19 +224,44 @@ def test_a_short_idp_expiry_binds_harder_than_the_configured_ttl(home):
     assert app.ledger_sso._resolve(*_cookie(issued))[1] == "expired"
 
 
-def test_removing_the_mapped_key_invalidates_live_sessions(home):
-    """Deleting the mapping ends every session issued for it, without a restart."""
-    app = _settled(home)
-    issued_rec = _seed(app, "k1")
-    issued = app.ledger_sso._issue(issued_rec.id, _fp(issued_rec), issued_rec.id,
-                                   issuer="i", subject="s", max_age=600)
+def test_removing_the_identity_mapping_invalidates_live_sessions(home):
+    """Removing the identity PAIR ends live sessions, with every key left active.
+
+    The key stays valid, enabled and unrotated — only the authority record that granted access is
+    gone. That is the revocation an admin actually performs, and the key checks cannot see it.
+    """
+    app = _settled(home, HERMCP_LEDGER_OIDC_IDENTITIES=_MAP_JSON)
+    issued = _login(app, "k1")
     assert app.ledger_sso._resolve(*_cookie(issued))[1] == ""
-    # remove the mapping exactly as a real store edit would: the loader stops re-inserting it
-    issued_rec.gone()
+
+    app.settings.ledger_oidc_identities.pop((ISSUER, SUBJECT))
+    # the key is untouched: still present, enabled, same token material
     app.keystore._load()
-    assert "k1" not in app.keystore._keys
-    assert app.keystore._keys.get("k1") is None
+    assert app.keystore._keys.get("k1") is not None
+    assert app.keystore._keys["k1"].disabled is False
+    assert app.keystore._keys["k1"].hash == "h" * 64
+
     assert app.ledger_sso._resolve(*_cookie(issued))[1] == "revoked"
+
+
+def test_remapping_the_identity_to_another_key_invalidates_live_sessions(home):
+    """Repointing the pair at a different key ends the old session, though both keys are healthy."""
+    app = _settled(home, HERMCP_LEDGER_OIDC_IDENTITIES=_MAP_JSON)
+    rec2 = _seed(app, "k2")
+    issued = _login(app, "k1")
+    assert app.ledger_sso._resolve(*_cookie(issued))[1] == ""
+
+    app.settings.ledger_oidc_identities = dict(app.settings.ledger_oidc_identities)
+    app.settings.ledger_oidc_identities[(ISSUER, SUBJECT)] = "k2"
+    # both keys are still active
+    app.keystore._load()
+    for kid in ("k1", "k2"):
+        assert app.keystore._keys.get(kid) is not None, kid
+        assert app.keystore._keys[kid].disabled is False, kid
+
+    assert app.ledger_sso._resolve(*_cookie(issued))[1] == "revoked", (
+        "the session kept following the old key after the identity was repointed")
+    del rec2
 
 
 def test_rotation_under_a_live_session_invalidates_it(home):
@@ -270,9 +311,8 @@ def test_surface_a_cookie_does_not_authorize_surface_b(home):
     surface reparameterised over the same boundary would) and only differs in surface identity.
     """
     app = _settled(home)
-    rec = _seed(app, "k1")
     a = app.ledger_sso
-    issued = a._issue(rec.id, _fp(rec), rec.id, issuer="i", subject="s", max_age=600)
+    issued = _login(app, "k1")
     assert a._sessions[issued.sid].surface == "Ledger", "provenance must be recorded"
     assert a._resolve(issued.sid, issued.secret)[1] == ""
 
@@ -333,3 +373,44 @@ def test_start_counter_is_released_when_begin_login_raises(home, monkeypatch):
 
     anyio.run(go)
     assert b._starting == before, "counter leaked on the failure path"
+
+
+# -- 6. route ownership: every route follows the surface's base ---------------------------------
+
+def test_all_ledger_routes_are_expressed_against_the_surface_base(home):
+    """No Ledger route may be hardcoded: the whole set must sit under the surface's own base.
+
+    Reading the live router is the only way to prove this. A test that filtered for paths already
+    starting with "/ledger" would be blind to exactly the defect it names — a route that drifted
+    off the base stops matching the filter and simply disappears from the assertion. So the full
+    page/API set is enumerated by name and every one of them must be present under the base.
+    """
+    app = _settled(home)
+    paths = {getattr(r, "path", "") for r in app.app.routes}
+    base = app.ledger_sso.surface.base
+    assert base == "/ledger"
+
+    # the complete set the Ledger surface must answer on, expressed relative to its base
+    expected = {
+        base, base + "/sessions", base + "/runs", base + "/cron", base + "/gateway",
+        base + "/session/{session_id}", base + "/assets/app.css", base + "/assets/fonts/{name}",
+        base + "/overview", base + "/api/peek", base + "/api/list",
+        base + "/api/session/{session_id}", base + "/api/gateway", base + "/jobs",
+    }
+    missing = expected - paths
+    assert not missing, f"routes not expressed against the surface base: {sorted(missing)}"
+
+    # and the auth routes come from the surface attributes, not from module constants
+    surf = app.ledger_sso.surface
+    for attr in (surf.login_path, surf.callback_path, surf.logout_path):
+        assert attr in paths, attr
+
+
+def test_a_second_surface_owns_a_disjoint_path_set():
+    """The path predicates are what a second surface relies on: no overlap, no prefix bleed."""
+    approvals = _approvals_surface()
+    assert LEDGER.owns("/ledger/api/list") is True
+    assert approvals.owns("/ledger/api/list") is False
+    assert approvals.owns("/ledger/approvals") is True
+    # the tempting bug: a prefix compare without a boundary would let /ledgerX slip through
+    assert LEDGER.owns("/ledgerX") is False

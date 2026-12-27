@@ -331,10 +331,22 @@ class LedgerSessions:
         return min(max(ttl, 60.0), 86400.0)
 
     # -- identity mapping -----------------------------------------------------------------
+    def _mapping_for(self, issuer: str, subject: str):
+        """The key id an ``(issuer, subject)`` pair maps to RIGHT NOW, or ``None``.
+
+        The single accessor for ``ledger_oidc_identities``: the login path and every later
+        request resolve the pair through this one method, so there is one source of truth and one
+        place where an unreadable settings object fails closed.
+        """
+        try:
+            return self.p.settings.ledger_oidc_identities.get((issuer, subject)) or None
+        except Exception as exc:  # noqa: BLE001 - unreadable settings is "no mapping"
+            log.warning("ledger sso: identity map unreadable: %s", type(exc).__name__)
+            return None
+
     def _mapped(self, identity: oidc_adapter.VerifiedIdentity):
         """The active key an identity maps to, re-read from the store (no cache, no widening)."""
-        s = self.p.settings
-        key_id = s.ledger_oidc_identities.get((identity.issuer, identity.subject))
+        key_id = self._mapping_for(identity.issuer, identity.subject)
         if not key_id or identity.expires_at <= time.time():
             return None
         try:
@@ -381,6 +393,12 @@ class LedgerSessions:
             return None, "revoked"
         if _fp(key) != rec.key_fp:
             # Rotation changed the token material under this session.
+            return None, "revoked"
+        # The mapping is the authority record, and it must still say what it said at login. An
+        # admin revoking access removes the identity pair, or repoints it at a different key; both
+        # leave the *keys* perfectly healthy, so the key checks above cannot catch them. Compared
+        # against the live map on every request, through the same accessor the login path uses.
+        if self._mapping_for(rec.issuer, rec.subject) != rec.key_id:
             return None, "revoked"
         return Session(key.id, _fp(key), Principal(key.id, key.name, key.scopes), rec.expires), ""
 
@@ -613,7 +631,8 @@ class LedgerSessions:
         deadline = self._deadline(identity, rec)
         if deadline <= 0:
             return self._html(request, 403, message=reason_text("expired"))
-        response = RedirectResponse(_safe_return(pending.return_to), status_code=303, headers=HEADERS)
+        response = RedirectResponse(_safe_return(pending.return_to, self.surface.base),
+                                    status_code=303, headers=HEADERS)
         response.delete_cookie(_bind_name(state, self.surface.bind_prefix),
                                    path=self.surface.cookie_path,
                                    secure=True, httponly=True,
