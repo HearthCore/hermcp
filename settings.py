@@ -140,6 +140,8 @@ class Settings:
     ledger_web_url: str = ""         # template with {session_id}/{profile} for the "In Web-App" button
     # -- Ledger browser SSO (#206): opt-in, off by default, on top of the MCP OIDC adapter (#120) --
     ledger_sso_enabled: bool = False  # HERMCP_LEDGER_SSO: offer browser sign-in on the Ledger page
+    ledger_native_handoff: bool = False  # HERMCP_LEDGER_NATIVE_HANDOFF: a verified native app request opens
+                                         # the Ledger read-only, all profiles, without a second sign-in
     ledger_oidc_identities: dict[tuple[str, str], str] = field(default_factory=dict, repr=False)
     ledger_oidc_identities_error: str = ""
     ledger_oidc_label: str = "Sign in with SSO"   # bounded, escaped display text only
@@ -590,6 +592,7 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
         ledger_cache_max=_ledger_cache_max(g("HERMCP_LEDGER_CACHE_MAX")),
         ledger_view_key=g("HERMCP_LEDGER_VIEW_KEY", "").strip(),
         ledger_sso_enabled=g("HERMCP_LEDGER_SSO", "").lower() in ("1", "true", "yes", "on"),
+        ledger_native_handoff=g("HERMCP_LEDGER_NATIVE_HANDOFF", "").lower() in ("1", "true", "yes", "on"),
         ledger_oidc_label=(g("HERMCP_OIDC_LABEL", "").strip() or "Sign in with SSO"),
         ledger_session_ttl=_ledger_session_ttl(g("HERMCP_LEDGER_SESSION_TTL")),
         ledger_list_limit=default_limit,
