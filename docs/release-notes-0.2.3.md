@@ -18,8 +18,8 @@ page on that same boundary with scoped decisions.
   sessions and key sessions alike. (The earlier attempt at this page, #224, was never shipped.)
 - **Two different revocations:** signing out ends exactly one browser session — the one in that
   browser — and leaves the key's other sessions signed in. Revoking, rotating or deleting the mapped
-  key, or changing its scopes, ends every session tied to that key, because each session is re-checked
-  against the key store on every request.
+  key ends every session tied to that key, because each session is re-checked against the key store on
+  every request. Scope changes take effect on the next request.
 - **Opt-in approval requests:** with `HERMCP_APPROVAL_REQUESTS=1`, a call that needs admin can wait
   for the owner, who approves it once or denies it. Off by default. With it on, `/approvals` also
   shows Hermes' own approvals and clarify questions and takes the owner's answer.
