@@ -9,7 +9,8 @@ from pathlib import Path
 
 from . import _yaml
 from .keys import KeyStore
-from .settings import hermes_home, ledger_warnings, load_settings, oidc_error, scope_errors
+from .settings import (hermes_home, ledger_sso_error, ledger_warnings, load_settings, oidc_error,
+                       scope_errors)
 
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
@@ -108,6 +109,12 @@ def run() -> int:
             warn("Ledger exposure", msg)
         if not exposure:
             print(f"[info] Ledger: /ledger served, auth={s.ledger_auth}")
+        if not s.ledger_sso_enabled:
+            print("[info] Ledger SSO off (opt-in: HERMCP_LEDGER_SSO)")
+        elif why := ledger_sso_error(s):
+            warn("Ledger SSO unusable", why)
+        else:
+            print("[info] Ledger SSO configured (provider compatibility checked on login)")
     try:
         with socket.create_connection((s.host if s.host != "0.0.0.0" else "127.0.0.1", s.port), timeout=1):
             print(f"[info] something is listening on {s.host}:{s.port}")

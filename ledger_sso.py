@@ -340,6 +340,16 @@ class LedgerSessions:
         return self.configured
 
     @property
+    def state(self) -> str:
+        """``""`` usable, ``"off"`` not switched on, ``"setup"`` switched on but incomplete.
+
+        The only part of :attr:`error` an unauthenticated browser gets to see.
+        """
+        if not self.opt_in:
+            return "off"
+        return "setup" if self.error else ""
+
+    @property
     def label(self) -> str:
         return self.p.settings.ledger_oidc_label or "Sign in with SSO"
 
@@ -565,7 +575,7 @@ class LedgerSessions:
         lang = self._lang(request)
         sso = self.available
         body = P.login_html(lang=lang, label=self.label, sso_available=sso,
-                            sso_reason="" if sso else (self.error or "SSO off"),
+                            sso_state=self.state,
                             csrf=self.csrf_token(request), next_path=self._next_path(request),
                             message=message)
         headers = csrf_headers()
@@ -585,7 +595,7 @@ class LedgerSessions:
     async def start(self, request: Request) -> Response:
         """POST /ledger/auth/login: verify the CSRF token, then hand the browser to the IdP."""
         if not self.available:
-            return self._html(request, 404, unavailable=True)
+            return self._not_available(request)
         form = await request.form()
         if not self._csrf_ok(request, str(form.get("csrf", ""))):
             return self._html(request, 400, message=reason_text("csrf"))
@@ -605,8 +615,10 @@ class LedgerSessions:
                 transaction = await run_in_threadpool(
                     oidc_adapter.begin_login,
                     self.p.settings.public_origin + self.surface.callback_path)
-            except oidc_adapter.OIDCError:
-                # Adapter refusal (configuration, discovery, issuer mismatch): "unavailable", never why.
+            except oidc_adapter.OIDCError as exc:
+                # Adapter refusal (configuration, discovery, issuer mismatch): the page never says why,
+                # the log does (the adapter's message is already sanitized).
+                log.warning("ledger sso: login could not start: %s", exc)
                 return self._html(request, 503, unavailable=True)
             except Exception as exc:  # noqa: BLE001 - IdP outage is a readable state, not a 500
                 log.warning("ledger sso: login could not start: %s", type(exc).__name__)
@@ -631,7 +643,7 @@ class LedgerSessions:
     async def callback(self, request: Request) -> Response:
         """GET /ledger/auth/callback: single-use, browser-bound completion of the transaction."""
         if not self.available:
-            return self._html(request, 404, unavailable=True)
+            return self._not_available(request)
         state = request.query_params.get("state", "")
         code = request.query_params.get("code", "")
         # The state value comes from the adapter's provider (it round-trips it through the IdP);
@@ -758,6 +770,12 @@ class LedgerSessions:
         return response
 
     # -- HTML answers ---------------------------------------------------------------------
+    def _not_available(self, request: Request) -> Response:
+        """404 for an auth route while SSO is off or incomplete, saying which of the two."""
+        from . import ledger_sso_page as P
+        strings = P.STRINGS[self._lang(request)]
+        return self._html(request, 404, message=strings["sso_" + (self.state or "setup")])
+
     def _html(self, request: Request, status: int, unavailable: bool = False,
               message: str = "") -> Response:
         """A minimal answer for the auth routes, in the same card as the page's login screen."""

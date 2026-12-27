@@ -8,6 +8,9 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ### Fixed
 
+- **Ledger sign-in page no longer calls an unconfigured SSO "temporarily unavailable":** it now says
+  whether single sign-on is not switched on, not fully set up, or could not be started at the identity
+  provider. The missing setting is named in the server log and in `hermes hermcp doctor`, not on the page.
 - **Health reports crashing plugin hosts
   ([#242](https://github.com/HearthCore/hermcp/issues/242)):** when a profile's plugin host exits
   three times or more within 10 minutes (read from Hermes' `errors.log`), `gateway.health` and the

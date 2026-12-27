@@ -156,6 +156,8 @@ class HermcpApp:
         from . import ledger_sso
         self.ledger_sso = ledger_sso.LedgerSessions(self)
         ledger_sso.register(self)
+        if settings.ledger and settings.ledger_sso_enabled and self.ledger_sso.error:
+            log.warning("Ledger SSO is switched on but unusable: %s", self.ledger_sso.error)
         self.limiter = FailLimiter(settings.auth_fail_limit, settings.auth_fail_window)
         # Per-key call budget (#108): 120 calls/min overall, read 60 / write 20 / admin 5 when the
         # settings are left at their defaults. Counted inside `registry.invoke`, so `tools/call`,
