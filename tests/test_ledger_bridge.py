@@ -201,11 +201,16 @@ def test_an_oversized_line_is_dropped(server):
     sock.settimeout(3.0)
     try:
         sock.connect(str(server))
-        sock.sendall(b"x" * (B.MAX_LINE + 10))
-        sock.sendall(b"\n")
+        # The server refuses an oversized line by returning without reading it, so the write
+        # itself can fail once the peer has closed. Either outcome means "nothing came back".
+        try:
+            sock.sendall(b"x" * (B.MAX_LINE + 10))
+            sock.sendall(b"\n")
+        except BrokenPipeError:
+            pass
         try:
             answer = sock.recv(4096)
-        except ConnectionResetError:
+        except (ConnectionResetError, BrokenPipeError):
             answer = b""
         assert answer == b""
     finally:
