@@ -1,7 +1,6 @@
 {
-  "name": "hermcp-ledger",
+  "name": "hermcp",
   "title": "Ledger",
   "description": "Read-only Ledger status in the Hermes dashboard. Asks the standalone hermcp over a peer-uid-verified socket and refuses when it cannot.",
-  "api": "plugin_api.py",
-  "api_routes": ["/api/plugins/hermcp/ledger", "/api/plugins/hermcp/ledger/projections"]
+  "api": "plugin_api.py"
 }

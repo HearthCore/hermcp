@@ -227,6 +227,8 @@ class HermcpApp:
         # means the projection exists exactly while this server serves, and never before it.
         from . import ledger_bridge
         if self.settings.ledger:
+            # Publish what this process actually holds, then open the read-only socket.
+            ledger_bridge.publish(self.settings, self.registry)
             path = ledger_bridge.start(self.settings.data)
             if path is None:
                 log.warning("ledger: read-only bridge unavailable; the dashboard route will "

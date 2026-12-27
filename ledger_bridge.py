@@ -37,6 +37,8 @@ log = logging.getLogger("hermcp.ledger_bridge")
 
 MAX_LINE = 64 * 1024
 SOCK_NAME = "ledger.sock"
+IO_TIMEOUT = 5.0          # a peer may not hold a connection open indefinitely
+MAX_CONNECTIONS = 8       # concurrent handlers; more is refused, not queued
 
 # The complete surface. Anything not in this tuple is refused, so a caller cannot talk this
 # channel into a shape it was not designed for.
@@ -52,23 +54,36 @@ def socket_path(data_dir: Path) -> Path:
     return Path(data_dir) / SOCK_NAME
 
 
+# The serving process publishes what it actually holds here: run_server calls ``publish`` with its
+# own ``Settings`` and ``Registry``. No module of its own is needed, and nothing is invented when it
+# has not published -- an unpublished bridge is a refusal, never a zero.
+_published_settings = None
+_published_registry = None
+
+
+def publish(settings, registry) -> None:
+    """Bind this process's live objects for the bridge. Called by the server once it serves."""
+    global _published_settings, _published_registry
+    _published_settings, _published_registry = settings, registry
+
+
+def unpublish() -> None:
+    global _published_settings, _published_registry
+    _published_settings, _published_registry = None, None
+
+
 def _published():
-    """The standalone process's own projections. Absent until ``publish`` ran."""
-    try:
-        from . import ledger_native
-    except Exception:  # noqa: BLE001 - no module, no projection
-        return None, None
-    return ledger_native.published()
+    return _published_settings, _published_registry
 
 
 def _serve_status() -> dict:
     """Projection 1: is there a Ledger to talk to, and on which surface it is authoritative."""
-    settings, sessions = _published()
+    settings, registry = _published()
     return {
         "ok": True,
         "authoritative": "standalone",
         "published": settings is not None,
-        "sessions_bound": sessions is not None,
+        "sessions_bound": registry is not None,
     }
 
 
@@ -80,17 +95,25 @@ def _serve_projections() -> dict:
     *who* is in it. Anything richer would move Ledger data into a second trust domain for no
     functional gain, since the browser still authenticates against hermcp's own surface.
     """
-    settings, sessions = _published()
+    settings, registry = _published()
     if settings is None:
         raise BridgeRefused("ledger not published in the standalone process")
     try:
-        window = int(getattr(settings, "window_hours", 0) or 0)
+        # The real attribute is ``ledger_window_hours``; ``window_hours`` does not exist.
+        window = int(getattr(settings, "ledger_window_hours", 0) or 0)
     except (TypeError, ValueError):
         window = 0
+    tools = 0
+    if registry is not None:
+        try:
+            tools = len(getattr(registry, "tools", {}) or {})
+        except TypeError:
+            tools = 0
     return {
         "ok": True,
         "window_hours": window,
-        "sessions_bound": sessions is not None,
+        "sessions_bound": registry is not None,
+        "tools_known": tools,
     }
 
 
@@ -114,8 +137,21 @@ def handle_request(req: Any) -> dict:
     return _HANDLERS[op]()
 
 
+_slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+
 class _Handler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
+        if not _slots.acquire(blocking=False):
+            # At capacity: refuse without reading, rather than queueing unbounded work.
+            log.warning("ledger bridge: refused a connection, %d already in flight", MAX_CONNECTIONS)
+            return
+        try:
+            self._serve_one()
+        finally:
+            _slots.release()
+
+    def _serve_one(self) -> None:
         try:
             cred = self.request.getsockopt(
                 socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
@@ -127,6 +163,8 @@ class _Handler(socketserver.StreamRequestHandler):
         if uid != os.geteuid():
             log.warning("ledger bridge: rejected peer uid %s", uid)
             return
+        # Bound the time a peer may hold the connection open.
+        self.request.settimeout(IO_TIMEOUT)
         line = self.rfile.readline(MAX_LINE + 1)
         if not line or len(line) > MAX_LINE:
             return
@@ -146,6 +184,9 @@ class _Handler(socketserver.StreamRequestHandler):
 
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    # A local reader needs one connection at a time; a small bound keeps a misbehaving client
+    # from turning the publisher into a thread factory.
+    request_queue_size = 8
 
 
 _started: Optional[_Server] = None
@@ -153,7 +194,11 @@ _start_lock = threading.Lock()
 
 
 def start(data_dir: Path) -> Optional[Path]:
-    """Publish the read-only listener once per process. Idempotent; None on failure."""
+    """Publish the read-only listener once per process. Idempotent; None on failure.
+
+    A path that already answers belongs to a live publisher, and is left alone: unlinking it would
+    steal the socket from a serving process rather than replace a dead one.
+    """
     global _started
     with _start_lock:
         path = socket_path(data_dir)
@@ -163,12 +208,11 @@ def start(data_dir: Path) -> Optional[Path]:
             path.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(path.parent, 0o700)
             if path.exists() or path.is_symlink():
+                if alive(path):
+                    log.warning("ledger bridge already served at %s; not replacing it", path)
+                    return None
                 path.unlink()
-            old = os.umask(0o177)
-            try:
-                srv = _Server(str(path), _Handler)
-            finally:
-                os.umask(old)
+            srv = _Server(str(path), _Handler)
             os.chmod(path, 0o600)
         except OSError as exc:
             log.warning("ledger bridge not started at %s: %s", path, exc)
@@ -218,8 +262,22 @@ def query(data_dir: Path, op: str, timeout: float = 2.0) -> dict:
             if not chunk:
                 break
             buf += chunk
+            if len(buf) > MAX_LINE:
+                # A response larger than a request line is not one of ours: stop reading.
+                return {"ok": False, "error": "response too large"}
         return json.loads(buf or b"{}")
     except (OSError, ValueError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     finally:
         sock.close()
+
+
+async def query_async(data_dir: Path, op: str, timeout: float = 2.0) -> dict:
+    """``query`` without blocking the event loop.
+
+    The socket round trip is short but synchronous; a dashboard route runs in the gateway's event
+    loop, so it is offloaded rather than called inline.
+    """
+    import asyncio
+
+    return await asyncio.to_thread(query, data_dir, op, timeout)
