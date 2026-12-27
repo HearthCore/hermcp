@@ -96,8 +96,15 @@ not part of the hash), and the server picks the change up at the next request.
 | `plugins.entries.<id>.settings.*` and a few harmless settings (model, compression, memory limits, display) | yes | yes |
 | every other config key, known or not | refused | yes |
 | `plugins_enable` / `plugins_disable`, auxiliary `base_url` / `api_key`, `${VAR}` in an MCP server's URL or headers | refused | yes |
+| `tools_enable` for `web`, `vision`, `video`, `image_gen`, `video_gen`, `x_search`, `tts`, `stt`, `todo`, `clarify`, `memory`, `session_search` | yes | yes |
+| `tools_enable` for every other toolset (`terminal`, `file`, `code_execution`, `browser`, `cronjob`, `delegation`, `skills`, plugin toolsets, ...) and for MCP tools (`server:tool`) | refused | yes |
+| `tools_disable` | yes | yes |
 
 A refusal that an owner approval could lift returns `approval_unavailable` with a `guidance` field. No approval channel exists yet.
+
+## Which systemd units the `ops` tools reach
+
+`ops_gateway_logs` and `gateway_restart` work on the Hermes gateway units (`hermes-gateway`, `hermes-gateway-<profile>`). Further units need the owner's list, for every key including `admin`: `HERMCP_OPS_UNITS=nginx.service,my-worker`. Any other unit answers `unit_not_allowed` with guidance.
 
 MCP servers: `mcp_add` adds HTTP servers only. Set up stdio servers with `hermes mcp add` on the host.
 

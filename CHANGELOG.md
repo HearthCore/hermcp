@@ -6,6 +6,25 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-27
+
+Hardening release. Three things can need action: list extra systemd units in `HERMCP_OPS_UNITS`; open a Ledger without login by a local address or add its name to `HERMCP_ALLOWED_HOSTS`; give `tools_enable` of powerful toolsets to an admin key.
+
+### Changed
+
+- **Breaking:** `ops_gateway_logs` and `gateway_restart` work on the Hermes gateway units and on units listed in `HERMCP_OPS_UNITS`; others answer `unit_not_allowed` ([#208](https://github.com/HearthCore/hermcp/issues/208)).
+- **Breaking:** `tools_enable` with a `write` key is limited to toolsets that cannot run code or change the system; others need admin ([#215](https://github.com/HearthCore/hermcp/issues/215)).
+- **Breaking:** with `HERMCP_LEDGER_AUTH=none` the Ledger checks the `Host` header ([#211](https://github.com/HearthCore/hermcp/issues/211)).
+- JSON-RPC batches are capped at `HERMCP_MAX_BATCH` (default 20) and every call in a batch counts against the key's budget ([#209](https://github.com/HearthCore/hermcp/issues/209)).
+- OAuth endpoints cap body sizes, request rates and pending authorizations; unused client registrations expire ([#212](https://github.com/HearthCore/hermcp/issues/212)).
+
+### Fixed
+
+- A valid key is served while its address is throttled for failed attempts ([#210](https://github.com/HearthCore/hermcp/issues/210)).
+- The Ledger session view lists runs only with the `inbox` toolset ([#213](https://github.com/HearthCore/hermcp/issues/213)).
+- OAuth token and client stores are locked across processes, and a refresh token used again after a retry window revokes that login ([#214](https://github.com/HearthCore/hermcp/issues/214)).
+- Wrongly typed `events/subscribe` parameters answer with invalid-params ([#216](https://github.com/HearthCore/hermcp/issues/216)).
+
 ## [0.2.1] - 2026-12-26
 
 Security release. Update and restart hermcp, then check `mcp_list`, `hooks`, `quick_commands` and your cron jobs for entries you did not add.

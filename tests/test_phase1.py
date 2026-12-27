@@ -275,7 +275,8 @@ def test_failed_auth_rate_limit(happ):
     codes = [rpc(c, "hmcp_bad_" + "x" * 30, "ping").status_code for _ in range(12)]
     assert codes[0] == 401 and codes[-1] == 429
     good = mk(happ, "g")
-    assert rpc(c, good, "ping").status_code == 429   # blocked IP stays blocked for the window
+    assert rpc(c, good, "ping").status_code == 200   # a valid key is never throttled for others' failures
+    assert rpc(c, "hmcp_bad_" + "x" * 30, "ping").status_code == 429
 
 
 def test_host_header_allowlist(happ):

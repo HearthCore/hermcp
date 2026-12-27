@@ -20,10 +20,12 @@ Design (docs/oauth.md):
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 import secrets
 import tempfile
@@ -63,6 +65,15 @@ TOKEN_FILE = "oauth-tokens.json"
 DEFAULT_CLIENT_ID = "hermcp-claude"
 MAX_DCR_CLIENTS = 100          # unauthenticated registration: bounded store, never unbounded growth
 MAX_REGISTER_BODY = 16 * 1024
+MAX_FORM_BODY = 64 * 1024      # /token, /revoke and the consent forms
+MAX_PENDING = 100              # authorization requests waiting for consent; the oldest goes first
+REGISTER_PER_MIN = 10          # per client address
+AUTHORIZE_PER_MIN = 30         # per client address
+DCR_UNUSED_TTL = 24 * 3600     # a registration nobody ever authorized is dropped after this
+REUSE_GRACE = 30               # a rotated refresh token seen again within this is a retry, not theft
+LOCK_FILE = "oauth.lock"
+TOKEN_KINDS = ("access", "refresh", "used")
+log = logging.getLogger("hermcp")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
@@ -90,6 +101,33 @@ def _atomic_write(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
+_thread_lock = threading.RLock()
+
+
+class _store_lock:
+    """Serialise changes to the token and client stores across processes (server vs. `hermes hermcp oauth`).
+
+    A class, not `contextlib.contextmanager`: the SDK's TokenError is a frozen dataclass, which the
+    generator form cannot pass through."""
+
+    def __init__(self, data_dir: Path):
+        self.dir = Path(data_dir)
+
+    def __enter__(self) -> None:
+        _thread_lock.acquire()
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self.fd = os.open(str(self.dir / LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except BaseException:
+            _thread_lock.release()
+            raise
+
+    def __exit__(self, *exc) -> None:
+        os.close(self.fd)                      # closing the descriptor releases the flock
+        _thread_lock.release()
+
+
 # -- static client ------------------------------------------------------------------------
 def init_client(data_dir: Path, client_id: str = DEFAULT_CLIENT_ID, rotate: bool = False) -> tuple[str, str] | None:
     """Create (or rotate) the static client. Returns (client_id, secret) ONCE; None if one exists."""
@@ -101,7 +139,8 @@ def init_client(data_dir: Path, client_id: str = DEFAULT_CLIENT_ID, rotate: bool
     digest = hmac.new(bytes.fromhex(salt), secret.encode(), hashlib.sha256).hexdigest()
     _atomic_write(path, {"client_id": client_id, "salt": salt, "secret_hash": digest, "created": time.time()})
     if rotate:      # a new secret invalidates everything minted for the old one
-        (Path(data_dir) / TOKEN_FILE).unlink(missing_ok=True)
+        with _store_lock(data_dir):
+            (Path(data_dir) / TOKEN_FILE).unlink(missing_ok=True)
     return client_id, secret
 
 
@@ -276,13 +315,13 @@ class HermcpOAuthProvider:
         name = body.get("client_name")
         name = name.strip()[:100] if isinstance(name, str) and name.strip() else "MCP client"
 
-        with self._lock:
-            clients = _load_dcr(self.dir)
+        with self._lock, _store_lock(self.dir):
+            clients = self._expire_clients(_load_dcr(self.dir))
             if len(clients) >= MAX_DCR_CLIENTS:
                 return err("temporarily_unavailable", "client registration limit reached", 503)
             cid, now = secrets.token_urlsafe(24), time.time()
             rec: dict[str, Any] = {"client_id": cid, "client_name": name, "redirect_uris": uris,
-                                   "auth_method": method, "created": now}
+                                   "auth_method": method, "created": now, "used": None}
             out: dict[str, Any] = {"client_id": cid, "client_id_issued_at": int(now), "client_name": name,
                                    "redirect_uris": uris, "token_endpoint_auth_method": method,
                                    "grant_types": ["authorization_code", "refresh_token"],
@@ -295,6 +334,30 @@ class HermcpOAuthProvider:
             _save_dcr(self.dir, clients)
         return 201, out
 
+    def _expire_clients(self, clients: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """Drop registrations nobody used. `used` is None until a key holder approves the client; records
+        from before this field existed are only dropped when the store is full and they hold no token."""
+        now = time.time()
+        clients = {c: r for c, r in clients.items()
+                   if not ("used" in r and r["used"] is None and now - r["created"] > DCR_UNUSED_TTL)}
+        if len(clients) < MAX_DCR_CLIENTS:
+            return clients
+        db = self._load()
+        holding = {r["client_id"] for kind in ("access", "refresh") for r in db[kind].values()}
+        idle = sorted((r.get("created", 0), c) for c, r in clients.items()
+                      if not r.get("used") and c not in holding and now - r.get("created", 0) > PENDING_TTL)
+        for _, cid in idle[:len(clients) - MAX_DCR_CLIENTS + 1]:
+            clients.pop(cid)
+        return clients
+
+    def _mark_client_used(self, client_id: str) -> None:
+        with _store_lock(self.dir):
+            clients = _load_dcr(self.dir)
+            rec = clients.get(client_id)
+            if rec is not None and not rec.get("used"):
+                rec["used"] = time.time()
+                _save_dcr(self.dir, clients)
+
     async def register_client(self, client_info) -> None:   # the SDK handler is not mounted
         raise NotImplementedError("use register_dcr")
 
@@ -306,16 +369,18 @@ class HermcpOAuthProvider:
             raw = {}
         now = time.time()
         return {kind: {h: r for h, r in raw.get(kind, {}).items() if r["expires_at"] > now}
-                for kind in ("access", "refresh")}
+                for kind in TOKEN_KINDS}
 
     def _save(self, db: dict[str, dict[str, Any]]) -> None:
         _atomic_write(self.dir / TOKEN_FILE, db)
 
-    def _mint(self, db: dict, client_id: str, key_id: str, key_fp: str, resource: str | None) -> OAuthToken:
+    def _mint(self, db: dict, client_id: str, key_id: str, key_fp: str, resource: str | None,
+              family: str | None = None) -> OAuthToken:
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         now = time.time()
         base = {"client_id": client_id, "key_id": key_id, "key_fp": key_fp,
-                "resource": resource or self.resource, "scope": SCOPE}
+                "resource": resource or self.resource, "scope": SCOPE,
+                "family": family or secrets.token_urlsafe(12)}
         db["access"][_h(access)] = {**base, "expires_at": now + ACCESS_TTL, "refresh": _h(refresh)}
         db["refresh"][_h(refresh)] = {**base, "expires_at": now + REFRESH_TTL}
         return OAuthToken(access_token=access, token_type="Bearer", expires_in=ACCESS_TTL,
@@ -340,6 +405,8 @@ class HermcpOAuthProvider:
         with self._lock:
             now = time.time()
             self._pending = {k: v for k, v in self._pending.items() if v["exp"] > now}
+            while len(self._pending) >= MAX_PENDING:
+                self._pending.pop(next(iter(self._pending)))
             self._pending[rid] = {"params": params, "client_id": client.client_id, "exp": now + PENDING_TTL,
                                   "tries": 0}
         return f"{self.s.public_origin}/authorize/consent?rid={rid}"
@@ -349,7 +416,7 @@ class HermcpOAuthProvider:
             return self._codes.get(authorization_code)
 
     async def exchange_authorization_code(self, client, authorization_code: _Code) -> OAuthToken:
-        with self._lock:
+        with self._lock, _store_lock(self.dir):
             if self._codes.pop(authorization_code.code, None) is None:   # single use
                 raise TokenError("invalid_grant", "authorization code already used")
             if self._key_ok(authorization_code.key_id, authorization_code.key_fp) is None:
@@ -361,8 +428,12 @@ class HermcpOAuthProvider:
             return tok
 
     async def load_refresh_token(self, client, refresh_token: str) -> _Refresh | None:
-        with self._lock:
-            r = self._load()["refresh"].get(_h(refresh_token))
+        h = _h(refresh_token)
+        with self._lock, _store_lock(self.dir):
+            db = self._load()
+            r = db["refresh"].get(h)
+            if r is None:
+                self._end_family_on_reuse(db, h, client)
         if r is None:
             return None
         return _Refresh(token=refresh_token, client_id=r["client_id"], scopes=[SCOPE],
@@ -370,7 +441,7 @@ class HermcpOAuthProvider:
                         resource=r.get("resource"))
 
     async def exchange_refresh_token(self, client, refresh_token: _Refresh, scopes: list[str]) -> OAuthToken:
-        with self._lock:
+        with self._lock, _store_lock(self.dir):
             db = self._load()
             old = db["refresh"].pop(_h(refresh_token.token), None)   # rotation: one use only
             if old is None:
@@ -380,9 +451,27 @@ class HermcpOAuthProvider:
             if self._key_ok(old["key_id"], old["key_fp"]) is None:
                 self._save(db)
                 raise TokenError("invalid_grant", "the key behind this authorization is no longer valid")
-            tok = self._mint(db, client.client_id, old["key_id"], old["key_fp"], old.get("resource"))
+            h = _h(refresh_token.token)
+            family = old.get("family") or h      # tokens issued before families: their own hash
+            db["used"][h] = {"client_id": old["client_id"], "family": family, "used_at": time.time(),
+                             "expires_at": old["expires_at"]}
+            tok = self._mint(db, client.client_id, old["key_id"], old["key_fp"], old.get("resource"), family)
             self._save(db)
             return tok
+
+    def _end_family_on_reuse(self, db: dict, h: str, client) -> None:
+        """A refresh token that was already rotated away comes back. Right after the rotation that is a
+        client retrying; later, two parties hold the token, so everything issued from that login ends."""
+        used = db["used"].get(h)
+        if used is None or used["client_id"] != getattr(client, "client_id", None):
+            return
+        if time.time() - used["used_at"] <= REUSE_GRACE:
+            return
+        for kind in TOKEN_KINDS:
+            db[kind] = {k: v for k, v in db[kind].items() if v.get("family") != used["family"]}
+        self._save(db)
+        log.warning("oauth: refresh token of client %s used again; all tokens of that login are revoked",
+                    used["client_id"])
 
     async def load_access_token(self, token: str) -> AccessToken | None:   # /revoke only; /mcp uses verify()
         with self._lock:
@@ -394,7 +483,7 @@ class HermcpOAuthProvider:
 
     async def revoke_token(self, token) -> None:
         """RFC 7009. Revoking a refresh token also drops the access tokens minted from it."""
-        with self._lock:
+        with self._lock, _store_lock(self.dir):
             db = self._load()
             if isinstance(token, RefreshToken):
                 h = _h(token.token)
@@ -418,10 +507,10 @@ class HermcpOAuthProvider:
         return Principal(rec.id, f"{rec.name} (oauth)", rec.scopes, key_fingerprint=owner_fingerprint(rec.hash))
 
     def revoke_all(self) -> int:
-        with self._lock:
+        with self._lock, _store_lock(self.dir):
             db = self._load()
             n = len(db["access"]) + len(db["refresh"])
-            self._save({"access": {}, "refresh": {}})
+            self._save({kind: {} for kind in TOKEN_KINDS})
             return n
 
     def stats(self) -> dict[str, int]:
@@ -475,10 +564,10 @@ button{{padding:.6rem 1.2rem}}.err{{color:#b00020}}</style></head><body>
         if not pend:
             return HTMLResponse("This authorization request expired. Start again from the client.",
                                 status_code=400, headers={"Cache-Control": "no-store"})
-        if limiter.blocked(ip):
-            return self._page(rid, "Too many failed attempts. Wait a minute.", 429)
         rec = self.keys.authenticate(token)
         if rec is None:
+            if limiter.blocked(ip):
+                return self._page(rid, "Too many failed attempts. Wait a minute.", 429)
             limiter.fail(ip)
             with self._lock:
                 pend["tries"] += 1
@@ -506,6 +595,7 @@ button{{padding:.6rem 1.2rem}}.err{{color:#b00020}}</style></head><body>
                 redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
                 resource=params.resource or self.resource, key_id=key_id, key_fp=key_fp)
             self._pending.pop(rid)
+            self._mark_client_used(pend["client_id"])
         url = construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state,
                                      iss=self.s.public_origin)
         return RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
@@ -556,7 +646,39 @@ def build_oauth(s: Settings, keystore: KeyStore, limiter=None):
     if limiter is None:
         from .server import FailLimiter
         limiter = FailLimiter(s.auth_fail_limit, s.auth_fail_window)
+    from .server import FailLimiter as Window, _read_capped
     p = HermcpOAuthProvider(s, keystore)
+    register_window, authorize_window = Window(REGISTER_PER_MIN, 60), Window(AUTHORIZE_PER_MIN, 60)
+
+    def address(req: Request) -> str:
+        # Same resolution as the /mcp routes: forwarding headers are believed only from a
+        # configured trusted proxy, read right to left. Never the leftmost (client-set) entry.
+        return client_ip.resolve(req.client.host if req.client else None, req.headers,
+                                 client_ip.parse_networks(s.trusted_proxies), req.url.scheme).ip or "?"
+
+    def too_many(window, req: Request) -> Response | None:
+        ip = address(req)
+        if window.blocked(ip):
+            return JSONResponse({"error": "temporarily_unavailable", "error_description": "too many requests, "
+                                 "retry in a minute"}, status_code=429,
+                                headers={"Retry-After": "60", "Cache-Control": "no-store"})
+        window.fail(ip)      # here every request counts, not only failed ones
+        return None
+
+    def bounded(handler, limit: int = MAX_FORM_BODY):
+        """Read at most `limit` bytes of the body; the handler then works on that copy."""
+        async def wrapped(req: Request) -> Response:
+            body = await _read_capped(req, limit)
+            if body is None:
+                return JSONResponse({"error": "invalid_request", "error_description": "request body too large"},
+                                    status_code=413, headers={"Cache-Control": "no-store"})
+            req._body = body          # Starlette serves body(), form() and stream() from it
+            return await handler(req)
+        return wrapped
+
+    async def authorize(req: Request) -> Response:
+        return too_many(authorize_window, req) or await AuthorizationHandler(p).handle(req)
+
     as_doc, pr_doc = authorization_server_metadata(s), protected_resource_metadata(s)
 
     async def as_meta(_req: Request) -> Response:
@@ -566,18 +688,17 @@ def build_oauth(s: Settings, keystore: KeyStore, limiter=None):
         return _json(pr_doc)
 
     async def consent_post(req: Request) -> Response:
-        # Same resolution as the /mcp routes: forwarding headers are believed only from a
-        # configured trusted proxy, read right to left. Never the leftmost (client-set) entry.
-        info = client_ip.resolve(req.client.host if req.client else None, req.headers,
-                                 client_ip.parse_networks(s.trusted_proxies), req.url.scheme)
-        return await p.consent_post(req, limiter, info.ip or "?")
+        return await p.consent_post(req, limiter, address(req))
 
     async def register(req: Request) -> Response:
         if not s.oauth_dcr:
             return JSONResponse({"error": "unsupported", "error_description": "dynamic client registration is "
                                  "disabled; use the pre-shared client_id/client_secret"}, status_code=400)
-        raw = await req.body()
-        if len(raw) > MAX_REGISTER_BODY:
+        refused = too_many(register_window, req)
+        if refused is not None:
+            return refused
+        raw = await _read_capped(req, MAX_REGISTER_BODY)
+        if raw is None:
             return JSONResponse({"error": "invalid_client_metadata",
                                  "error_description": "registration document too large"}, status_code=413)
         try:
@@ -613,15 +734,15 @@ def build_oauth(s: Settings, keystore: KeyStore, limiter=None):
         Route("/.well-known/oauth-authorization-server", as_meta, methods=["GET"]),
         Route("/.well-known/oauth-protected-resource", pr_meta, methods=["GET"]),
         Route("/.well-known/oauth-protected-resource/mcp", pr_meta, methods=["GET"]),
-        Route("/authorize", AuthorizationHandler(p).handle, methods=["GET"]),
+        Route("/authorize", authorize, methods=["GET"]),
         Route("/authorize/consent", p.consent_get, methods=["GET"]),
-        Route("/authorize/consent", consent_post, methods=["POST"]),
-        Route("/authorize/oidc/start", p.oidc.start, methods=["POST"]),
+        Route("/authorize/consent", bounded(consent_post), methods=["POST"]),
+        Route("/authorize/oidc/start", bounded(p.oidc.start), methods=["POST"]),
         Route("/authorize/oidc/auth/callback", p.oidc.callback, methods=["GET"]),
-        Route("/authorize/oidc/consent", p.oidc.consent, methods=["POST"]),
-        Route("/token", TokenHandler(p, _Authenticator(p)).handle, methods=["POST"]),
+        Route("/authorize/oidc/consent", bounded(p.oidc.consent), methods=["POST"]),
+        Route("/token", bounded(TokenHandler(p, _Authenticator(p)).handle), methods=["POST"]),
         Route("/register", register, methods=["POST"]),
-        Route("/revoke", revoke, methods=["POST"]),
+        Route("/revoke", bounded(revoke), methods=["POST"]),
     ]
     p.routes = routes   # type: ignore[attr-defined]
     return p.verify, routes

@@ -89,6 +89,8 @@ class Settings:
     call_timeout: float = 60.0
     auth_fail_limit: int = 10          # failures per window per IP
     auth_fail_window: float = 60.0
+    max_batch: int = 20                # JSON-RPC messages in one batch
+    ops_units: list[str] = field(default_factory=list)  # systemd units besides the gateway for ops tools
     oauth_redirect_uris: list[str] = field(default_factory=list)
     oauth_dcr: bool = False
     oidc_enabled: bool = False
@@ -436,6 +438,8 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
         trust_proxy=g("HERMCP_TRUST_PROXY", "").lower() in ("1", "true", "yes"),
         trusted_proxies=_csv(g("HERMCP_TRUSTED_PROXIES", "")),
         call_timeout=float(g("HERMCP_CALL_TIMEOUT", "60")),
+        max_batch=_positive(g("HERMCP_MAX_BATCH"), 20, "HERMCP_MAX_BATCH", int),
+        ops_units=_csv(g("HERMCP_OPS_UNITS", "")),
         oauth_dcr=g("HERMCP_OAUTH_DCR", "").lower() in ("1", "true", "yes"),
         oidc_enabled=g("HERMCP_OIDC_ENABLED", "").lower() in ("1", "true", "yes", "on"),
         inbox_max_events=int(g("HERMCP_INBOX_MAX_EVENTS", "2000")),

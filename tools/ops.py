@@ -10,6 +10,7 @@ it and could never report the restart.
 """
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 
@@ -18,6 +19,24 @@ from ._cli import run_write  # noqa: F401
 from . import reg
 
 UNIT = {"type": "string", "pattern": "^[A-Za-z0-9@._-]{1,80}$", "description": "systemd unit"}
+
+
+#: The Hermes gateway units (`hermes gateway install` names them hermes-gateway[-<profile>]) need no configuration.
+GATEWAY_UNIT = re.compile(r"hermes-gateway(-[A-Za-z0-9_-]+)?(\.service)?")
+
+
+def _full_name(unit: str) -> str:
+    return unit if unit.endswith((".service", ".timer", ".socket", ".target", ".mount", ".path")) else f"{unit}.service"
+
+
+def _require_listed_unit(settings, unit: str) -> None:
+    """Journal reads and restarts stay on the gateway and on the units the owner named."""
+    if GATEWAY_UNIT.fullmatch(unit) or _full_name(unit) in {_full_name(u) for u in settings.ops_units}:
+        return
+    raise ToolError("unit_not_allowed", f"{unit!r} is not an allowed unit: only the Hermes gateway units and the "
+                                        "units listed in HERMCP_OPS_UNITS are",
+                    guidance="Do not retry with another name. Ask the owner to add the unit to HERMCP_OPS_UNITS "
+                             "(comma separated) and restart hermcp, or to run the command on the host.")
 
 
 def _norm(v) -> str:
@@ -76,7 +95,7 @@ def _restricted_profiles(ctx) -> set[str] | None:
 
 
 @reg.tool("gateway_restart", toolset="ops", access="admin", core=True,
-          description=(("Restart the Hermes gateway unit. DESTRUCTIVE: running agent sessions are drained for a while and then "
+          description=(("Restart the Hermes gateway unit (or a unit listed in HERMCP_OPS_UNITS). DESTRUCTIVE: running agent sessions are drained for a while and then "
                         "interrupted mid-turn (approval prompts included), and runs started with chat_send end as "
                         "interrupted. Needs confirm=true; without it, or with dry_run, only the plan is returned (applied "
                         "false), and the plan lists the agents that are running (`running_agents`, same data as "
@@ -87,6 +106,7 @@ def _restricted_profiles(ctx) -> set[str] | None:
 def gateway_restart(ctx, unit="hermes-gateway.service", confirm=False):
     if ".." in unit or unit.startswith("-"):
         raise ToolError("invalid_arguments", "bad unit name")
+    _require_listed_unit(ctx.settings, unit)
     from ..adapters import active_work as AW
     scope = _scope(ctx.settings)
     cmd = " ".join(["systemctl", *_manager_flags(scope), "restart", unit])
@@ -112,7 +132,7 @@ def gateway_restart(ctx, unit="hermes-gateway.service", confirm=False):
             "note": "in-flight runs of the agent were terminated" if ok else "restart failed"}
 
 
-@reg.tool("ops_gateway_logs", toolset="ops", description=("Last N lines of the gateway's systemd journal (read-only, max 2000 lines; output is cut to the "
+@reg.tool("ops_gateway_logs", toolset="ops", description=("Last N lines of the systemd journal of the gateway or of a unit listed in HERMCP_OPS_UNITS (read-only, max 2000 lines; output is cut to the "
                                                           "last 20000 characters). Log lines can contain personal data; do not repeat them unnecessarily."),
           properties={"lines": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 120},
                       "unit": {**UNIT, "default": "hermes-gateway.service"},
@@ -121,6 +141,7 @@ def ops_gateway_logs(ctx, lines=120, unit="hermes-gateway.service", since=None):
     # The gateway journal carries every profile's lines: a profile-restricted key gets none of it (F4, #159).
     if ctx.principal.scopes.restricted:
         raise ToolError("forbidden", "the gateway journal is shared by every profile; not available to profile-restricted keys")
+    _require_listed_unit(ctx.settings, unit)
     scope = _scope(ctx.settings)          # a user-unit gateway logs to the user journal: journalctl --user
     argv = ["journalctl", *_manager_flags(scope), "-u", unit, "-n", str(lines), "--no-pager", "--output=short-iso"]
     if since:
