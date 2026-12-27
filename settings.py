@@ -24,6 +24,13 @@ SCOPES = ("system", "user")
 
 
 def hermes_home() -> Path:
+    """The Hermes home of this *process* — deliberately override-blind.
+
+    Kept exactly as it was: it is a process-level default used by unrelated callers (doctor runs, an
+    embedded server, tests), and making it follow the request-scoped native override changed their
+    behaviour process-wide. Profile binding for the dashboard route happens in that route, against
+    ``get_process_hermes_home()``, and nowhere else.
+    """
     return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()
 
 

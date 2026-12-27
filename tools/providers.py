@@ -97,6 +97,11 @@ def _close(auth_id: str) -> None:
             pass
 
 
+# How long the PTY must stay silent before a drain is considered settled. A CLI that prints its
+# URL and its prompt in separate writes is the normal case, not an edge case.
+_SETTLE_SECONDS = 0.4
+
+
 def _read_available(s: dict, wait: float = 1.0) -> str:
     """Drain the PTY for up to `wait` seconds, returning newly read text.
 
@@ -107,8 +112,14 @@ def _read_available(s: dict, wait: float = 1.0) -> str:
     out, deadline = [], time.time() + wait
     poller = select.poll()
     poller.register(s["fd"], select.POLLIN)
+    idle = 0.0
     while time.time() < deadline:
         if not poller.poll(200):
+            # Nothing pending. Give a CLI that prints in two writes a brief chance to follow up
+            # before calling the stream settled; a single-write CLI pays ~0.4 s, not `wait`.
+            idle += 0.2
+            if out and idle >= _SETTLE_SECONDS:
+                break
             continue
         try:
             chunk = os.read(s["fd"], 65536)
@@ -116,12 +127,12 @@ def _read_available(s: dict, wait: float = 1.0) -> str:
             break
         if not chunk:
             break
+        idle = 0.0
         text = chunk.decode("utf-8", "replace")
         out.append(text)
         s["transcript"] = (s["transcript"] + text)[-_MAX_TRANSCRIPT:]
-        if len(text) < 4096:
-            break
     return "".join(out)
+
 
 
 def _spawn(argv: list[str]) -> dict:
@@ -258,12 +269,15 @@ def provider_auth_continue(ctx, auth_id, input, wait_seconds=8):
     running = sess["proc"].poll() is None
     rc = sess["proc"].returncode
     done = (not running) and rc == 0
-    info = _interesting(text)
+    # Derive url/code from the accumulated transcript, not from this call's slice: a chunk that
+    # arrives late is still in the transcript, and the code and the tail then cannot disagree.
+    seen = sess["transcript"] or text
+    info = _interesting(seen)
     if not running:
         _close(auth_id)
     return {"auth_id": auth_id, "running": running, "exit_code": rc, "success": bool(done),
             "url": info["url"], "user_code": info["user_code"],
-            "output_excerpt": text.strip()[-1500:] or sess["transcript"].strip()[-1500:]}
+            "output_excerpt": text.strip()[-1500:] or seen.strip()[-1500:]}
 
 
 @reg.tool("provider_auth_status", toolset="providers",
