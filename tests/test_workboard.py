@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from hermcp import workboard_card
 from hermcp.adapters.inbox_store import get_inbox
@@ -118,27 +119,30 @@ def test_every_section_answers_for_a_full_key(make, monkeypatch):  # noqa: F811
 
 
 def test_hidden_cards_is_per_workstream_not_carried_over(make, monkeypatch):  # noqa: F811
-    """A count belongs to the workstream it came from (#235 QA F1).
+    """A count is reported on the workstream it came from, and nowhere else (#235 QA F1).
 
-    The counter is per workstream in the code. This pins the invariant for both orders, so a future edit that
-    moves it back outside the loop fails here regardless of how `ws_overview` happens to sort the two rows.
+    This is a behaviour pin, not a reproducer: the hoisted-counter variant that F1 described does not actually
+    leak (every incrementing path hits the same-iteration reset), so no version of this test fails on it. What it
+    does guarantee is the observable contract — the leftover workstream is created last so it sorts first, and the
+    following workstream that has a resolvable card must not inherit a count.
     """
     monkeypatch.setenv("FAKE_HERMES_REPLY", json.dumps([MINE]))
     app = make()
     _, token = app.key(access="read")
     key = app.ks.authenticate(token)
     box = get_inbox(app.settings)
-    for ws in ("ws-leftover", "ws-clean"):
-        box.ws_open(ws, key.id, key.name)
-    box.ws_bind("ws-leftover", key.id, "card", "t_unlistable", scope="default", board="default")
+    box.ws_open("ws-clean", key.id, key.name)
+    time.sleep(0.01)                                      # strict last_seen ordering, not a timestamp tie
+    box.ws_open("ws-leftover", key.id, key.name)          # newer -> listed first
     box.ws_bind("ws-clean", key.id, "card", "t_mine", scope="default", board="default")
+    box.ws_bind("ws-leftover", key.id, "card", "t_unlistable", scope="default", board="default")
     out = board(app, token)
+    # the shape that would expose a carry-over: leftover first, then a workstream with a resolvable card
+    assert [w["id"] for w in out["workstreams"]] == ["ws-leftover", "ws-clean"], out["workstreams"]
     by_id = {w["id"]: w for w in out["workstreams"]}
     assert by_id["ws-leftover"]["hidden_cards"] == 1 and by_id["ws-leftover"]["cards"] == []
     assert "hidden_cards" not in by_id["ws-clean"], by_id["ws-clean"]      # the count must not carry over
     assert [c["card_id"] for c in by_id["ws-clean"]["cards"]] == ["t_mine"]
-    # exactly one workstream reports a count, whichever one `ws_overview` lists first
-    assert [w["id"] for w in out["workstreams"] if w.get("hidden_cards")] == ["ws-leftover"]
     assert "t_unlistable" not in json.dumps(out)
 
 
