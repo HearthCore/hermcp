@@ -1,5 +1,7 @@
 # Dashboard control
 
+Both tools are deprecated and not listed directly: current Hermes serves the dashboard from the gateway.
+
 How `dashboard_status` and `dashboard_restart` find out which manager runs the Hermes dashboard and restart exactly that.
 
 [← README](../README.md) · [docs index](../README.md#documentation)
@@ -16,6 +18,7 @@ that, nothing else. Detection order, the first stage that identifies a manager w
 | 2 | `known_unit` | `hermes-dashboard.service`, user scope first, then system scope. This is the unit name Hermes itself restarts after `hermes update`; Hermes ships no installer for it |
 | 3 | `custom_unit` | any other service unit that owns a dashboard PID (cgroup and `MainPID` must match) |
 | 4 | `process` | free-standing process: argv, cwd and environment **names** from `/proc` give the start recipe |
+| 5 | `gateway` | no standalone dashboard is running, `webapp.enabled: true` in the gateway's `config.yaml` and the port accepts connections: the gateway serves the dashboard (`mode: gateway`, restart with `gateway_restart`) |
 
 Mode in the answer: `systemd`, `process`, `none` (nothing found) or `ambiguous` (several managers or processes; H.E.R.MCP never
 picks one). `dashboard_restart` for a free-standing process only runs when the recipe is complete (absolute executable,

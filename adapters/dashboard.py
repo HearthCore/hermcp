@@ -8,6 +8,8 @@ Detection order (native ways first, custom afterwards; the first stage that iden
                 first, then system scope: the order of Hermes' `_restart_managed_dashboard_service`
   3. custom_unit any other systemd service that provably owns a live dashboard PID (cgroup + MainPID)
   4. process    free-standing process: argv, cwd and environment NAMES are read from /proc -> start recipe
+  5. gateway    no standalone dashboard runs: the gateway serves it on its own listener when `webapp.enabled`
+                is set in config.yaml (read-only; restarting it means restarting the gateway)
 
 Everything that touches the host goes through an `Env` object, so tests drive every stage with canned
 systemctl / `hermes dashboard --status` / /proc data. Secrets: environment VALUES are never returned (only names),
@@ -35,7 +37,8 @@ from ..settings import data_dir
 
 KNOWN_UNIT = "hermes-dashboard.service"      # Hermes: hermes_cli/main_dashboard.py::_DASHBOARD_SYSTEMD_UNIT
 DEFAULT_PORT = 9119                           # Hermes: `hermes dashboard --port` default
-STAGES = ("config", "hermes", "known_unit", "custom_unit", "process")
+STAGES = ("config", "hermes", "known_unit", "custom_unit", "process", "gateway")
+WEBAPP_DEFAULT_PORT = 9120                    # Hermes: config_defaults.py webapp.port
 MODES = ("auto", "systemd", "process")
 SCOPES = ("system", "user")
 UNIT_RE = re.compile(r"^[A-Za-z0-9@._-]{1,80}\.service$")
@@ -129,6 +132,26 @@ class Env:
             return code
         except (OSError, http.client.HTTPException):
             return None
+
+    def gateway_webapp(self) -> dict[str, Any] | None:
+        """host, port and pid of the Webapp the running gateway is configured to serve, else None."""
+        from .. import _yaml as yaml
+        from ..settings import hermes_home
+        pid = meta.gateway_head().get("gateway_pid")
+        if not isinstance(pid, int) or not meta.gateway_head().get("gateway_alive"):
+            return None
+        try:
+            doc = yaml.safe_load((hermes_home() / "config.yaml").read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - an unreadable config means "not known", never an error of the status call
+            return None
+        block = doc.get("webapp") if isinstance(doc, dict) else None
+        if not isinstance(block, dict) or block.get("enabled") is not True:
+            return None
+        try:
+            port = int(block.get("port", WEBAPP_DEFAULT_PORT))
+        except (TypeError, ValueError):
+            return None
+        return {"pid": pid, "host": str(block.get("host") or "127.0.0.1"), "port": port}
 
     def euid(self) -> int:
         return os.geteuid()
@@ -707,6 +730,27 @@ def detect(env: Env, cfg: DashboardConfig | None = None, profile: str = "default
         cands.append({"kind": "process", "stage": "config" if cfg.mode == "process" else "process", "proc": p})
     det["candidates"] = len(cands)
 
+    # stage 5: the gateway's own listener. Only when no standalone dashboard runs and nothing was configured:
+    # a stopped unit left over from before the gateway took over must not hide the dashboard that is running.
+    s5: dict[str, Any] = {"stage": "gateway", "name": "dashboard served by the gateway (webapp.enabled)", "hit": False}
+    stages.append(s5)
+    web = None if cfg.explicit() else env.gateway_webapp()
+    idle = not free and all(u.get("state") != "active" for u in units)
+    if cfg.explicit():
+        s5["reason"] = f"skipped (mode={cfg.mode} override)"
+    elif web is None:
+        s5["reason"] = "no running gateway with webapp.enabled: true"
+    elif not env.listening(probe_host(web["host"]), web["port"]):
+        s5["reason"] = f"webapp.enabled, but nothing accepts connections on {web['host']}:{web['port']}"
+    elif not idle:
+        s5["reason"] = "the gateway serves a Webapp too; the standalone dashboard above is reported"
+    else:
+        s5["hit"] = True
+        det.update(mode="gateway", stage="gateway", detected=True, pid=web["pid"], port=web["port"], host=web["host"],
+                   note="the gateway serves the dashboard; there is no separate dashboard process. "
+                        "To restart it, restart the gateway (gateway_restart).")
+        return det
+
     if not cands:
         det["mode"] = "none"
         det["note"] = ("no dashboard found: nothing running and no dashboard unit installed"
@@ -846,7 +890,7 @@ def public(det: dict[str, Any]) -> dict[str, Any]:
 def status(env: Env, profile: str = "default", cfg: DashboardConfig | None = None, cfg_error: str = "") -> dict[str, Any]:
     det = detect(env, cfg, profile, cfg_error)
     out = public(det)
-    if det["mode"] in ("systemd", "process"):
+    if det["mode"] in ("systemd", "process", "gateway"):
         out["http"] = http_checks(env, det)
         out["resources"] = resources(env, det)
         pid = det.get("pid")
@@ -871,6 +915,9 @@ def plan(env: Env, det: dict[str, Any]) -> dict[str, Any]:
     p: dict[str, Any] = {"mode": mode, "stage": det.get("stage"), "executable": False, "commands": [], "side_effects": []}
     if mode == "none":
         p["blocked"] = "no dashboard found: nothing to restart. Start it manually or set the override in the hermcp config."
+        return p
+    if mode == "gateway":
+        p["blocked"] = "the gateway serves the dashboard: use gateway_restart, which also restarts the Webapp."
         return p
     if mode == "ambiguous":
         p["blocked"] = "ambiguous: several dashboards/managers found; manual action or an explicit override (mode=systemd|process) needed"

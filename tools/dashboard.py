@@ -19,12 +19,13 @@ def get_env() -> D.Env:          # replaced in tests
     return D.Env()
 
 
-@reg.tool("dashboard_status", toolset="ops", core=True,
-          description=("How the Hermes web dashboard runs and whether it is healthy (read-only). Detection order, first manager "
+@reg.tool("dashboard_status", toolset="ops",
+          description=("Deprecated: current Hermes serves the dashboard from the gateway, see `gateway`. How the Hermes web dashboard runs and whether it is healthy (read-only). Detection order, first manager "
                        "found wins: config override, `hermes dashboard --status`, the unit name Hermes itself restarts "
                        "(hermes-dashboard.service, user then system scope), any other systemd unit that owns a dashboard PID, "
-                       "a free-standing process (argv, cwd, environment names from /proc). Returns `stages` (which stage hit "
-                       "and why the others did not), mode (systemd, process, none, ambiguous), unit or PID, port, start command "
+                       "a free-standing process (argv, cwd, environment names from /proc), then the gateway's own listener "
+                       "(webapp.enabled, mode gateway). Returns `stages` (which stage hit "
+                       "and why the others did not), mode (systemd, process, gateway, none, ambiguous), unit or PID, port, start command "
                        "without secrets, HTTP status codes of / and /api/status (no credentials), memory and CPU. "
                        "`hermes dashboard --status` can take a few seconds."),
           properties={"profile": PROFILE})
@@ -33,8 +34,8 @@ def dashboard_status(ctx, profile="default"):
     return D.status(get_env(), profile, cfg, err)
 
 
-@reg.tool("dashboard_restart", toolset="ops", access="admin", core=True,
-          description=("Restart the Hermes web dashboard only (not the gateway, not hermcp). Mode comes from dashboard_status: "
+@reg.tool("dashboard_restart", toolset="ops", access="admin",
+          description=("Deprecated: only for a standalone `hermes dashboard`; otherwise use gateway_restart. Restart the Hermes web dashboard only (not the gateway, not hermcp). Mode comes from dashboard_status: "
                        "systemd restarts exactly the detected unit; a free-standing process is restarted only when its start "
                        "recipe (command, cwd, environment) is complete, otherwise the answer is a plan with 'manual / config "
                        "needed'. Needs confirm=true; without it, or with dry_run, only the plan is returned (applied false) with "

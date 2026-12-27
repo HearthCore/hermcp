@@ -6,6 +6,20 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+### Changed
+
+- **`dashboard_status` and `dashboard_restart` are deprecated and no longer listed directly** (still callable through
+  `hermes_call`, [#239](https://github.com/HearthCore/hermcp/issues/239)): current Hermes serves the dashboard from the
+  gateway. Restart it with `gateway_restart`.
+
+### Fixed
+
+- `dashboard_status` reports a dashboard that the gateway serves (`mode: gateway`) instead of `none`
+  ([#239](https://github.com/HearthCore/hermcp/issues/239)).
+- `tools_list` no longer starts the Hermes CLI for every call: a listing is reused until the profile's config or plugins
+  change, for at most 10 minutes (`refresh: true` asks again). The first call is as slow as before
+  ([#239](https://github.com/HearthCore/hermcp/issues/239)).
+
 ## [0.2.4] - 2026-12-27
 
 Feature release for MCP Apps clients, plus a read-only Ledger route foundation and one auth-output

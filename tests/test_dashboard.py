@@ -42,7 +42,8 @@ class FakeEnv(D.Env):
     """Scripted host. `units` maps (scope, name) -> `systemctl show` text; `procs` maps pid -> /proc facts."""
 
     def __init__(self, *, units=None, procs=None, status_rc=0, status_out=None, http=None, listen=True, euid=0,
-                 selfp=(1, 2), journal="", restart_pid=None):
+                 selfp=(1, 2), journal="", restart_pid=None, webapp=None):
+        self.webapp = webapp
         self.units = dict(units or {})
         self.procs = dict(procs or {})
         self.status_rc, self.status_out = status_rc, status_out
@@ -129,6 +130,9 @@ class FakeEnv(D.Env):
         self.procs[pid] = {"argv": argv, "cwd": cwd, "environ": env, "listed": True}
         return pid
 
+    def gateway_webapp(self):
+        return self.webapp
+
     def listening(self, host, port):
         return self.listen
 
@@ -203,7 +207,7 @@ def test_known_unit_system_scope():
     assert det["unit"]["unit"] == "hermes-dashboard.service" and det["unit"]["scope"] == "system"
     assert det["pid"] == 4242 and det["port"] == 9119
     assert det["start_command"] == UNIT_ARGV
-    assert [s["stage"] for s in det["stages"]] == ["config", "hermes", "known_unit", "custom_unit", "process"]
+    assert [s["stage"] for s in det["stages"]] == ["config", "hermes", "known_unit", "custom_unit", "process", "gateway"]
     assert stage(det, "hermes")["hit"] and stage(det, "known_unit")["hit"]
     assert not stage(det, "custom_unit")["hit"] and "known unit" in stage(det, "custom_unit")["reason"]
     assert not stage(det, "process")["hit"]
@@ -571,8 +575,9 @@ def test_restart_process_failed_start_is_retried_once(happ, monkeypatch):
 def test_registration_matches_gateway_restart(happ):
     t = happ.registry.tools
     g, d, s = t["gateway_restart"], t["dashboard_restart"], t["dashboard_status"]
-    assert (d.toolset, d.access, d.core) == (g.toolset, g.access, g.core) == ("ops", "admin", True)
+    assert (d.toolset, d.access) == (g.toolset, g.access) == ("ops", "admin")
     assert (s.toolset, s.access) == ("ops", "read")
+    assert not d.core and not s.core and "Deprecated" in d.description and "Deprecated" in s.description
     assert "dry_run" in d.input_schema()["properties"] and "confirm" in d.input_schema()["properties"]
 
 
@@ -587,3 +592,44 @@ def test_audit_entry_is_written(tmp_path, happ, monkeypatch):
     rows = audit.tail(10)
     assert [r["tool"] for r in rows] == ["dashboard_restart", "dashboard_restart", "dashboard_status"]
     assert all(r["status"] == "ok" and r["key_name"] == "claude" for r in rows)
+
+
+# ---- dashboard served by the gateway -------------------------------------------------------------------------
+WEB = {"pid": 48464, "host": "127.0.0.1", "port": 9120}
+
+
+def test_gateway_served_dashboard_is_found():
+    env = FakeEnv(webapp=WEB)
+    st = D.status(env)
+    assert st["mode"] == "gateway" and st["detected"] and st["stage"] == "gateway"
+    assert st["pid"] == 48464 and st["port"] == 9120 and st["http"]["/api/status"] == 200
+    pl = D.plan(env, D.detect(env))
+    assert not pl["executable"] and "gateway_restart" in pl["blocked"]
+    assert D.restart(env, D.detect(env))["applied"] is False and not env.kills and not env.spawned
+
+
+def test_gateway_webapp_beats_a_stopped_unit_left_behind():
+    env = FakeEnv(units={("system", "hermes-dashboard.service"): show(active="inactive", pid=0)}, webapp=WEB)
+    assert D.detect(env)["mode"] == "gateway"
+
+
+def test_standalone_dashboard_wins_over_gateway_webapp():
+    assert D.detect(native_unit_env(webapp=WEB))["mode"] == "systemd"
+
+
+def test_configured_webapp_that_does_not_listen_is_not_reported():
+    det = D.detect(FakeEnv(webapp=WEB, listen=False))
+    assert det["mode"] == "none" and "nothing accepts" in det["stages"][-1]["reason"]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("webapp:\n  enabled: true\n", {"host": "127.0.0.1", "port": 9120}),
+    ("webapp:\n  enabled: true\n  port: 9300\n", {"host": "127.0.0.1", "port": 9300}),
+    ("webapp:\n  enabled: false\n", None),
+    ("model: {}\n", None),
+])
+def test_gateway_webapp_reads_config(tmp_path, monkeypatch, text, expected):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(text)
+    monkeypatch.setattr(D.meta, "gateway_head", lambda: {"gateway_pid": 7, "gateway_alive": True})
+    assert D.Env().gateway_webapp() == (None if expected is None else {"pid": 7, **expected})
