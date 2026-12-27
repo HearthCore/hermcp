@@ -129,6 +129,28 @@ class _Pending:
 
 
 @dataclass(frozen=True)
+class _SessionRec:
+    """One browser session, owned entirely by the server.
+
+    The cookie is only an opaque handle: a random id and a random secret with no key, profile or
+    credential in it. Everything that makes the handle meaningful — which mapped key it was issued
+    for, which identity the IdP verified, which surface issued it, when, and the deadline it was
+    granted — lives here, server-side, and nowhere else.
+    """
+    sid: str
+    secret: str = field(repr=False)         # compared with compare_digest, never logged
+    key_id: str
+    key_fp: str = field(repr=False)         # key token fingerprint: changes on rotation
+    issuer: str = field(repr=False)         # verified IdP issuer
+    subject: str = field(repr=False)        # verified IdP subject
+    surface: str                            # which surface issued it
+    native: bool = False                    # #228 handoff: no key, a trusted native principal
+    issued: float = 0.0
+    expires: float = 0.0
+    revoked: bool = False
+
+
+@dataclass(frozen=True)
 class Session:
     """What the browser presented, already matched against the store."""
     key_id: str
@@ -241,11 +263,12 @@ class LedgerSessions:
         self._lock = threading.Lock()
         self._pending: dict[str, _Pending] = {}
         self._starting = 0
-        # Issues (`iat`) and revocations per session id. The cookie proves *who*; this table is the
-        # server's own clock and revocation list, so a session ends on a deadline it never wrote,
-        # and logout/rotation end it at once instead of relying on the browser dropping a cookie.
-        self._issued: dict[str, float] = {}
-        self._revoked: set[str] = set()
+        # The session store. A cookie is one random handle into this table and proves nothing by
+        # itself; the record here is the only authority for who the session is, what it may do and
+        # when it dies. Logout marks one record revoked — never the key's other sessions.
+        self._sessions: dict[str, _SessionRec] = {}
+        # #207: native session id -> principal id. A lookup aid only; the record carries the truth.
+        self._native_ids: dict[str, str] = {}
 
     # -- availability ---------------------------------------------------------------------
     @property
@@ -327,67 +350,116 @@ class LedgerSessions:
     def _resolve(self, sid: str, secret: str) -> tuple[Optional[Session], str]:
         """``(session, reason)`` for presented cookie material.
 
-        The cookie itself is the authority for *who* the session was; the store is the authority
-        for whether that is still allowed. The secret is bound to the id with HMAC so a forged id
-        with any secret fails without a store lookup.
+        The cookie is only a handle; this record is the authority. A session is valid while its
+        record exists, is not revoked, has not passed its deadline, and the mapping it was issued
+        for still exists with the same token material. Every one of those can end it early.
         """
+        if not sid or not secret or len(sid) > 128 or len(secret) > 128:
+            return None, "revoked"
+        with self._lock:
+            rec = self._sessions.get(sid)
+        if rec is None or rec.revoked:
+            return None, "revoked"
+        if not hmac.compare_digest(rec.secret.encode(), secret.encode()):
+            # A handle with the wrong secret is not this session: refuse without a store lookup.
+            return None, "revoked"
+        if rec.surface != self.surface.name:
+            # Issued by a different surface. Never resolve another surface's session here.
+            return None, "revoked"
+        if time.time() >= rec.expires:
+            return None, "expired"
+        if rec.native:
+            return self._resolve_native(rec)
         try:
             self.p.keystore._load()
-            rec = self.p.keystore._keys.get(sid)
-        except Exception as exc:  # noqa: BLE001
+            key = self.p.keystore._keys.get(rec.key_id)
+        except Exception as exc:  # noqa: BLE001 - an unreadable store is "no mapping", not a crash
             log.warning("ledger sso: keystore unreadable: %s", type(exc).__name__)
             return None, "revoked"
-        if rec is None or rec.disabled or rec.expired() or rec.id != sid:
+        if key is None or key.disabled or key.expired():
+            # The mapping was removed or the key died while the session was live.
             return None, "revoked"
-        if not hmac.compare_digest(self._cookie_secret(sid, rec), secret):
-            # Rotating a key keeps its id but changes the token material, so the secret derived
-            # from it changes too: an old browser session cannot outlive the token it was issued
-            # for. A forged or truncated cookie fails here without any further work.
+        if _fp(key) != rec.key_fp:
+            # Rotation changed the token material under this session.
             return None, "revoked"
-        with self._lock:
-            issued = self._issued.get(sid)
-            revoked = sid in self._revoked
-        if revoked:
-            return None, "revoked"
-        # A session that is not in the table was never issued by this process (or the process
-        # restarted, or the cookie was lifted from another origin): it has no server-side start
-        # time, so it has no deadline that can be honoured, and it is refused rather than granted
-        # an unbounded one. An expired session is refused on the server's clock, never the
-        # browser's.
-        if issued is None:
-            return None, "revoked"
-        expires = issued + self.session_ttl
-        if time.time() >= expires:
-            return None, "expired"
-        return Session(rec.id, _fp(rec), Principal(rec.id, rec.name, rec.scopes), expires), ""
+        return Session(key.id, _fp(key), Principal(key.id, key.name, key.scopes), rec.expires), ""
 
-    # -- cookie helpers (the session cookie is bound to the key's *token material*) --------
+    def _resolve_native(self, rec: "_SessionRec") -> tuple[Optional[Session], str]:
+        """A #228 native session: same record, same deadline, no key behind it."""
+        from . import ledger_native          # #207 only: absent on the #206 branch
+        if ledger_native.policy_error(self.p.settings):
+            return None, "revoked"
+        profile_id = self._native_ids.get(rec.sid)
+        if profile_id is None:
+            return None, "revoked"
+        principal = ledger_native.read_only_principal(self.p, profile_id.split(":", 1)[-1])
+        if principal is None:
+            return None, "revoked"
+        return Session(rec.sid, rec.key_fp, principal, rec.expires), ""
+
+    # -- cookie helpers (an opaque handle into the session store, nothing more) -------------
     @staticmethod
-    def _cookie_secret(sid: str, rec) -> str:
-        """The cookie half of a session: HMAC over the key id *and* the key's token fingerprint.
+    def _session_cookie_value(rec: "_SessionRec") -> str:
+        """The cookie: the random id and the random secret, dot-separated. Nothing else.
 
-        Deriving it from the store's hash (never storing it) means the cookie needs no server-side
-        table, a rotation invalidates every existing session for that key, and nothing about the
-        key's token can be reconstructed from the value.
+        Deliberately carries no key id, no profile, no fingerprint and no credential. Two logins
+        for the same key therefore produce unrelated values, and a value says nothing about who
+        the holder is to anyone who reads it.
         """
-        message = (sid + "|" + _fp(rec)).encode()
-        return hmac.new(message, b"hermcp-ledger-session-v1", hashlib.sha256).hexdigest()[:32]
+        return f"{rec.sid}.{rec.secret}"
 
-    def _session_cookie_value(self, sid: str, rec) -> str:
-        return f"{sid}.{self._cookie_secret(sid, rec)}"
+    def _issue(self, key_id: str, key_fp: str, principal_key: str, *, issuer: str = "",
+               subject: str = "", native: bool = False, max_age: float) -> "_SessionRec":
+        """Mint a session record and bound the store.
 
-    def _set_session(self, response: Response, sid: str, rec, max_age: int) -> None:
-        """Issue a session: record the server-side start time, then hand out the opaque cookie."""
+        `max_age` is already the minimum of everything that can end the session early; it is
+        stored as an absolute deadline so the server's clock — not the browser's `max_age` — is
+        the thing that ends it.
+        """
+        now = time.time()
+        rec = _SessionRec(
+            sid=secrets.token_urlsafe(24), secret=secrets.token_urlsafe(32),
+            key_id=key_id, key_fp=key_fp or "", issuer=issuer or "", subject=subject or "",
+            surface=self.surface.name, native=native,
+            issued=now, expires=now + max(0.0, float(max_age)))
         with self._lock:
-            now = time.time()
-            cut = now - max(self.session_ttl, float(max_age)) - 60.0
-            if len(self._issued) > MAX_SESSIONS:      # bounded recovery, oldest first
-                for old in [k for k, t in self._issued.items() if t < cut]:
-                    self._issued.pop(old, None)
-                    self._revoked.discard(old)
-            self._issued[sid] = now
-            self._revoked.discard(sid)
-        response.set_cookie(self.surface.session_cookie, self._session_cookie_value(sid, rec),
+            self._prune_sessions(now)
+            if len(self._sessions) >= MAX_SESSIONS:
+                # Bounded: the oldest still-live session makes room. Revoked entries are purged
+                # by _prune_sessions first, so the table cannot be filled with tombstones.
+                for old in sorted(self._sessions, key=lambda k: self._sessions[k].issued)[:1]:
+                    self._sessions.pop(old, None)
+            self._sessions[rec.sid] = rec
+        return rec
+
+    def _prune_sessions(self, now: float) -> None:
+        """Drop expired and revoked records: the store never grows without bound."""
+        for sid in [s for s, r in self._sessions.items() if r.revoked or r.expires <= now]:
+            self._sessions.pop(sid, None)
+
+    def _deadline(self, identity, rec) -> float:
+        """How long this session may live: the MINIMUM of every bound that applies.
+
+        Configured TTL is a ceiling, not the answer. The IdP's own token expiry and the key's
+        remaining lifetime both bind harder when they are shorter, and a session may never outlive
+        either. Computed per login, never assumed — this is the only place the deadline is set.
+        """
+        idp = getattr(identity, "expires_at", None)
+        idp_left = (float(idp) - time.time()) if isinstance(idp, (int, float)) else float("inf")
+        return min(float(self.session_ttl), idp_left, self._key_lifetime(rec))
+
+    @staticmethod
+    def _key_lifetime(rec) -> float:
+        """Seconds until the key itself expires: a session may not outlive its key."""
+        expires = getattr(rec, "expires_at", None) or getattr(rec, "expires", None)
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool):
+            return float(expires) - time.time()
+        return float("inf")             # no expiry recorded: the key does not bind
+
+    def _set_session(self, response: Response, rec) -> None:
+        """Hand the browser the opaque handle for an already-recorded session."""
+        max_age = max(1, int(rec.expires - time.time())) if isinstance(rec, _SessionRec) else 0
+        response.set_cookie(self.surface.session_cookie, self._session_cookie_value(rec),
                             path=self.surface.cookie_path,
                             max_age=max_age, secure=True, httponly=True, samesite="lax")
 
@@ -398,14 +470,16 @@ class LedgerSessions:
                                samesite="lax")
 
     def revoke(self, sid: str) -> None:
-        """End one session for good: logout, rotation, or an operator decision.
+        """End exactly ONE browser session: logout, or an operator decision.
 
-        A revoked id stays revoked, so the same cookie cannot be replayed even while the key it
-        maps to is still valid.
+        The record is marked and dropped. Other sessions for the same key are untouched — and a
+        later sign-in mints a new random id, so it cannot resurrect this one.
         """
         with self._lock:
-            self._revoked.add(sid)
-            self._issued.pop(sid, None)
+            rec = self._sessions.get(sid)
+            if rec is not None:
+                self._sessions[sid] = _SessionRec(**{**rec.__dict__, "revoked": True})
+                self._sessions.pop(sid, None)
 
     def session_principal(self, request: Request) -> tuple[Optional[Principal], str]:
         """``(principal, reason)`` from the browser cookie. ``reason`` is set when a cookie was
@@ -533,13 +607,22 @@ class LedgerSessions:
         rec = self._mapped(identity)
         if rec is None:
             return self._html(request, 403, message=reason_text("denied"))
-        max_age = int(min(self.session_ttl, max(1.0, identity.expires_at - time.time())))
+        # The deadline is the MINIMUM of everything that can end this session, computed here —
+        # never assumed. The configured TTL is only a ceiling; the IdP's own token expiry and the
+        # key's remaining lifetime both bind harder when they are shorter.
+        deadline = self._deadline(identity, rec)
+        if deadline <= 0:
+            return self._html(request, 403, message=reason_text("expired"))
         response = RedirectResponse(_safe_return(pending.return_to), status_code=303, headers=HEADERS)
         response.delete_cookie(_bind_name(state, self.surface.bind_prefix),
                                    path=self.surface.cookie_path,
                                    secure=True, httponly=True,
                                samesite="lax")
-        self._set_session(response, rec.id, rec, max_age)
+        issued = self._issue(rec.id, _fp(rec), str(rec.id),
+                             issuer=getattr(identity, "issuer", "") or "",
+                             subject=getattr(identity, "subject", "") or "",
+                             max_age=deadline)
+        self._set_session(response, issued)
         return response
 
     async def logout(self, request: Request) -> Response:

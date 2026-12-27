@@ -10,6 +10,8 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 - Optional browser sign-in for the Ledger (`HERMCP_LEDGER_SSO`): a separate, short-lived, opaque read-only session cookie, issued after the shared Hermes OIDC adapter verifies the identity and a configured `HERMCP_LEDGER_OIDC_IDENTITIES` entry maps it to an active key by ID. The API-key path, `HERMCP_LEDGER_AUTH=none` and every existing deployment behave exactly as before; nothing new is on unless the setting is. The session is revalidated against the key store on every request (revoke, expiry and rotation end it; a scope change is picked up), carries only the mapped key's scopes, never contains the key's token, and shares no cookie, state space or mapping with the MCP OAuth flow. The login screen follows the shared GDev login pattern (explicit API-key form, `or` separator, optional SSO button), with a bounded `HERMCP_OIDC_LABEL` and English/German text ([#206](https://github.com/HearthCore/hermcp/issues/206)).
 
+- Browser sessions are independent and server-owned: each sign-in mints a random opaque handle and a server-side record (mapped key, verified issuer/subject, surface, issue time). The deadline is the minimum of the configured TTL, the IdP token expiry and the key's own lifetime; logout or key rotation ends exactly the one session, and removing the mapping ends every session issued for it.
+
 ### Fixed
 
 - The Ledger login screen replaces the previous 401 paragraph: an unauthenticated page now shows the key form (and the SSO button when configured) instead of a one-line hint. The exchange it produces is unchanged — the key still becomes the same HttpOnly `hermcp_ledger` cookie, and unauthenticated responses stay `401`.

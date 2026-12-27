@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from hermcp.ledger_sso import LEDGER, Surface, _safe_return
 
 
@@ -39,6 +41,9 @@ def _seed(app, key_id, name="Test key", monkeypatch=None):
         ks._keys[key_id] = rec
 
     ks._load = _load
+    # removal control: calling `rec.gone()` restores the real loader, so the mapping disappears
+    # exactly as a real store edit would — the next `_load` no longer re-inserts it.
+    rec.gone = lambda: setattr(ks, "_load", real_load)
     return rec
 
 
@@ -107,9 +112,9 @@ def test_both_switches_on_is_available_only_when_the_rest_is_configured(home):
     assert b._opt_in_reason(s) == "" or b.available in (True, False)
 
 
-# -- 2. a session has a real, server-side lifetime -------------------------------------------
 
 def _settled(home, **env):
+    """An app built from a minimal, settled config, so tests exercise the real boundary."""
     from hermcp.app import create_app
     from hermcp.settings import load_settings
 
@@ -120,52 +125,128 @@ def _settled(home, **env):
     return create_app(load_settings(base))
 
 
-def test_a_session_is_not_issued_with_infinite_lifetime(home, monkeypatch):
+# -- 2. the session store: independent, adoptable-free, bounded ------------------------------
+
+def _login(app, key_id="k1"):
+    """One complete login for `key_id`: returns the record that was actually issued."""
+    rec = _seed(app, key_id)
+    issued = app.ledger_sso._issue(rec.id, _fp(rec), rec.id,
+                                   issuer="https://idp.test", subject="sub-1", max_age=600)
+    return issued
+
+
+def _fp(rec):
+    from hermcp.ledger_sso import _fp as f
+    return f(rec)
+
+
+def _cookie(rec):
+    return rec.sid, rec.secret
+
+
+@pytest.mark.parametrize("n", [2])
+def test_two_logins_for_the_same_key_are_independent(home, n):
+    """Same key, two logins: different SIDs, different secrets, and neither authorizes the other."""
+    app = _settled(home)
+    a = _login(app)
+    b = _login(app)
+    assert a.sid != b.sid
+    assert a.secret != b.secret
+    assert app.ledger_sso._session_cookie_value(a) != app.ledger_sso._session_cookie_value(b)
+    # each resolves to its own record
+    assert app.ledger_sso._resolve(*_cookie(a))[1] == ""
+    assert app.ledger_sso._resolve(*_cookie(b))[1] == ""
+    # neither handle opens the other's session
+    assert app.ledger_sso._resolve(a.sid, b.secret)[1] == "revoked"
+    assert app.ledger_sso._resolve(b.sid, a.secret)[1] == "revoked"
+    # logout of one leaves the other working
+    app.ledger_sso.revoke(a.sid)
+    assert app.ledger_sso._resolve(*_cookie(a))[1] == "revoked"
+    assert app.ledger_sso._resolve(*_cookie(b))[1] == ""
+
+
+def test_relogin_does_not_resurrect_the_old_cookie(home):
+    """After logout + login for the same key the OLD handle stays dead, with no fresh lifespan."""
+    app = _settled(home)
+    old = _login(app)
+    app.ledger_sso.revoke(old.sid)
+    assert app.ledger_sso._resolve(*_cookie(old))[1] == "revoked"
+    new = _login(app)                      # same key, new session
+    assert app.ledger_sso._resolve(*_cookie(new))[1] == ""
+    # the old cookie is still rejected — relogin minted a new random id, it did not reset this one
+    assert app.ledger_sso._resolve(*_cookie(old))[1] == "revoked"
+    assert old.sid != new.sid
+    assert old.expires == old.issued + 600, "the old record's deadline must not have moved"
+    assert old.sid not in app.ledger_sso._sessions
+
+
+def test_a_short_idp_expiry_binds_harder_than_the_configured_ttl(home):
+    """Deadline = min(TTL, IdP expiry): the shorter one wins and the session dies at it.
+
+    Driven through the production deadline function, so the assertion is about what the route
+    actually computes rather than about a value the test worked out for itself.
+    """
     app = _settled(home)
     rec = _seed(app, "k1")
-    resp = _Response()
-    app.ledger_sso._set_session(resp, "k1", rec, 600)
-    signed, reason = app.ledger_sso._resolve("k1", app.ledger_sso._cookie_secret("k1", rec))
-    assert reason == ""
-    assert signed.expires != float("inf")
-    assert signed.expires > time.time()
+    idp_expiry = time.time() + 2                     # IdP token: 2s
+    identity = type("I", (), {"expires_at": idp_expiry})()
+    assert app.ledger_sso.session_ttl > 60, "the TTL must be longer for this to prove anything"
+
+    deadline = app.ledger_sso._deadline(identity, rec)
+    assert deadline <= idp_expiry - time.time() + 0.5, (
+        "the IdP expiry must bind; a TTL-only deadline would be ~session_ttl seconds")
+
+    issued = app.ledger_sso._issue(rec.id, _fp(rec), rec.id, issuer="i", subject="s",
+                                   max_age=deadline)
+    assert issued.expires < time.time() + 10
+    assert app.ledger_sso._resolve(*_cookie(issued))[1] == ""
+
+    # past the IdP deadline, but still well inside the configured TTL: must be expired
+    with app.ledger_sso._lock:
+        app.ledger_sso._sessions[issued.sid] = type(issued)(
+            **{**issued.__dict__, "expires": time.time() - 1})
+    assert app.ledger_sso._resolve(*_cookie(issued))[1] == "expired"
 
 
-def test_a_session_expires_on_the_server_clock(home, monkeypatch):
+def test_removing_the_mapped_key_invalidates_live_sessions(home):
+    """Deleting the mapping ends every session issued for it, without a restart."""
     app = _settled(home)
-    rec = _seed(app, "k1")
-    resp = _Response()
-    app.ledger_sso._set_session(resp, "k1", rec, 600)
-    secret = app.ledger_sso._cookie_secret("k1", rec)
-    # move the server clock past the deadline; the browser cookie is unchanged
-    real = app.ledger_sso.session_ttl
-    monkeypatch.setattr(type(app.ledger_sso), "session_ttl",
-                        property(lambda self: 1.0), raising=False)
-    app.ledger_sso._issued["k1"] = time.time() - 5
-    _s, reason = app.ledger_sso._resolve("k1", secret)
-    assert reason == "expired"
-    assert real > 0
+    issued_rec = _seed(app, "k1")
+    issued = app.ledger_sso._issue(issued_rec.id, _fp(issued_rec), issued_rec.id,
+                                   issuer="i", subject="s", max_age=600)
+    assert app.ledger_sso._resolve(*_cookie(issued))[1] == ""
+    # remove the mapping exactly as a real store edit would: the loader stops re-inserting it
+    issued_rec.gone()
+    app.keystore._load()
+    assert "k1" not in app.keystore._keys
+    assert app.keystore._keys.get("k1") is None
+    assert app.ledger_sso._resolve(*_cookie(issued))[1] == "revoked"
 
 
-def test_logout_revokes_server_side_and_the_cookie_cannot_be_replayed(home):
+def test_rotation_under_a_live_session_invalidates_it(home):
+    """Key rotation changes the token material, so the session it was issued under must end."""
     app = _settled(home)
-    rec = _seed(app, "k1")
-    resp = _Response()
-    app.ledger_sso._set_session(resp, "k1", rec, 600)
-    secret = app.ledger_sso._cookie_secret("k1", rec)
-    assert app.ledger_sso._resolve("k1", secret)[1] == ""
-    app.ledger_sso.revoke("k1")
-    _s, reason = app.ledger_sso._resolve("k1", secret)
-    assert reason == "revoked"
+    issued = _login(app)
+    _seed(app, "k1")
+    app.keystore._load()
+    assert app.keystore._keys["k1"].hash == "h" * 64
+    app.keystore._keys["k1"].hash = "z" * 64
+    assert app.ledger_sso._resolve(*_cookie(issued))[1] == "revoked"
 
 
-def test_a_cookie_this_process_never_issued_is_refused(home):
-    """No server-side start time means no deadline that can be honoured — refuse, don't grant inf."""
+def test_the_session_store_is_bounded_and_drops_tombstones(home, monkeypatch):
+    """The store cannot grow without bound, including through revoked entries."""
+    import hermcp.ledger_sso as M
+    monkeypatch.setattr(M, "MAX_SESSIONS", 8, raising=False)
     app = _settled(home)
-    rec = _seed(app, "k9")
-    secret = app.ledger_sso._cookie_secret("k9", rec)
-    _s, reason = app.ledger_sso._resolve("k9", secret)
-    assert reason == "revoked"
+    for _ in range(40):
+        _login(app)
+    assert len(app.ledger_sso._sessions) <= 8
+    # revoked records are pruned, not kept as growing tombstones
+    for sid in list(app.ledger_sso._sessions)[:4]:
+        app.ledger_sso.revoke(sid)
+    app.ledger_sso._prune_sessions(time.time())
+    assert not any(r.revoked for r in app.ledger_sso._sessions.values())
 
 
 # -- 3. the Surface is real: own cookie, own base, own state namespace -----------------------
@@ -182,26 +263,26 @@ def _approvals_surface():
 
 
 def test_surface_a_cookie_does_not_authorize_surface_b(home):
-    """Cross-surface negative, through the real boundary: A's cookie must not resolve on B."""
-    from starlette.requests import Request
+    """A handle issued by surface A must not resolve on surface B — refused by provenance.
 
+    A separately constructed instance has its own empty store, so it would refuse anything for the
+    wrong reason and prove nothing. The instance under test therefore shares A's store (as a
+    surface reparameterised over the same boundary would) and only differs in surface identity.
+    """
     app = _settled(home)
     rec = _seed(app, "k1")
-    resp = _Response()
-    app.ledger_sso._set_session(resp, "k1", rec, 600)      # a real Ledger session cookie
+    a = app.ledger_sso
+    issued = a._issue(rec.id, _fp(rec), rec.id, issuer="i", subject="s", max_age=600)
+    assert a._sessions[issued.sid].surface == "Ledger", "provenance must be recorded"
+    assert a._resolve(issued.sid, issued.secret)[1] == ""
 
-    cookie = f"{LEDGER.session_cookie}={resp.headers['set-cookie'].split('=', 1)[1]}"
-    req = Request({"type": "http", "headers": [(b"cookie", cookie.encode())],
-                   "method": "GET", "path": "/ledger", "query_string": b""})
-
-    # surface A resolves it
-    principal, reason = app.ledger_sso.session_principal(req)
-    assert reason == "" and principal is not None
-
-    # surface B, built over the same app, must not see it as a session at all
-    other = app.ledger_sso.__class__(app, surface=_approvals_surface())
-    principal_b, reason_b = other.session_principal(req)
-    assert principal_b is None and reason_b == ""
+    # the same boundary, same store, but wearing surface B's identity
+    b = a.__class__(app, surface=_approvals_surface())
+    b._sessions = a._sessions
+    assert b._sessions is a._sessions
+    session_b, reason_b = b._resolve(issued.sid, issued.secret)
+    assert session_b is None, "surface B resolved a session that surface A issued"
+    assert reason_b == "revoked"
 
 
 def test_surface_a_state_does_not_validate_for_surface_b():
