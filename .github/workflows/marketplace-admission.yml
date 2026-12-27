@@ -1,0 +1,154 @@
+name: Marketplace admission
+
+on:
+  workflow_call:
+    inputs:
+      hermes_ref:
+        type: string
+        default: pinned
+  workflow_dispatch:
+    inputs:
+      hermes_ref:
+        description: "Compatibility probe (main is advisory; the required CI uses the pin)"
+        type: choice
+        options:
+          - pinned
+          - main
+        default: pinned
+
+permissions:
+  contents: read
+
+jobs:
+  admission:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HERMES_API_URL: http://127.0.0.1:1
+      HERMCP_PORT: "1"
+      GIT_TERMINAL_PROMPT: "0"
+      HERMES_REF_MODE: ${{ inputs.hermes_ref || 'pinned' }}
+      # A PR merge-test SHA is not a cloneable source pin. Check the actual PR
+      # head for admission; the ordinary CI jobs still check the merge result.
+      CANDIDATE_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      HERMES_PIN: 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: hermcp
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ inputs.hermes_ref == 'main' && 'main' || '4f19896848cf7d09d934ec99c12f1c2e6c7de6ec' }}
+          fetch-depth: 0
+          filter: blob:none
+          path: hermes-agent
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+      - name: Prepare isolated pinned Hermes
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HERMES_HOME="$RUNNER_TEMP/hermcp-admission-home"
+          export HERMCP_ENV_FILE="$RUNNER_TEMP/no-hermcp-config/.env"
+          printf 'HERMES_HOME=%s\nHERMCP_ENV_FILE=%s\n' "$HERMES_HOME" "$HERMCP_ENV_FILE" >> "$GITHUB_ENV"
+          mkdir -p "$HERMES_HOME" "$RUNNER_TEMP/admission-results"
+          printf '{}\n' > "$HERMES_HOME/config.yaml"
+          test -z "$(git -C hermcp status --porcelain)"
+          git -C hermcp rev-parse HEAD | tee "$RUNNER_TEMP/admission-results/candidate-sha.txt"
+          test "$(cat "$RUNNER_TEMP/admission-results/candidate-sha.txt")" = "$CANDIDATE_SHA"
+          printf '%s\n' "$CANDIDATE_REPOSITORY" > "$RUNNER_TEMP/admission-results/candidate-repository.txt"
+          git -C hermes-agent rev-parse HEAD | tee "$RUNNER_TEMP/admission-results/hermes-sha.txt"
+          if [ "$HERMES_REF_MODE" != "main" ]; then
+            test "$(cat "$RUNNER_TEMP/admission-results/hermes-sha.txt")" = "$HERMES_PIN"
+          fi
+          cd hermes-agent
+          uv sync --locked --extra mcp --python 3.14
+          uv pip install pytest
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Render exact catalog entry and validate structural schema
+        id: structural
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          REPORTS="$RUNNER_TEMP/admission-results"
+          python hermcp/scripts/render_marketplace_entry.py --sha "$(cat "$REPORTS/candidate-sha.txt")" --candidate-repository "$CANDIDATE_REPOSITORY" --output "$REPORTS/hermcp.yaml"
+          python hermes-agent/scripts/validate_plugin_catalog.py "$REPORTS/hermcp.yaml" | tee "$REPORTS/catalog-structural.log"
+      - name: Verify that the admission gate rejects a deliberately invalid fixture
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPORTS="$RUNNER_TEMP/admission-results"
+          VALID="$RUNNER_TEMP/admission-valid"
+          INVALID="$RUNNER_TEMP/admission-invalid"
+          mkdir -p "$VALID" "$INVALID"
+          printf 'from hermes_sdk import Plugin\nplugin = Plugin()\n' > "$VALID/__init__.py"
+          cp "$VALID/__init__.py" "$INVALID/__init__.py"
+          printf 'name: admission-fixture\nversion: "1.0.0"\ndescription: Valid admission fixture\n' > "$VALID/plugin.yaml"
+          printf 'name: admission-fixture\nversion: "1.0.0"\n' > "$INVALID/plugin.yaml"
+          hermes plugins validate "$VALID" --require-sdk --json > "$REPORTS/fixture-valid.json"
+          if hermes plugins validate "$INVALID" --require-sdk --json > "$REPORTS/fixture-invalid.json"; then
+            echo "Invalid fixture passed admission" >&2
+            exit 1
+          fi
+          python - "$REPORTS/fixture-invalid.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert report["ok"] is False
+          assert any(check["name"] == "manifest fields" and not check["ok"] for check in report["checks"])
+          PY
+      - name: Strict official Python SDK validator and isolation audit
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          hermes plugins validate "$GITHUB_WORKSPACE/hermcp" --install-deps --require-sdk --json > "$RUNNER_TEMP/admission-results/plugin-validation.json"
+          # The CLI's exit status is authoritative; the complete report is
+          # retained even on failure. Also reject an unexpectedly empty report.
+          python - "$RUNNER_TEMP/admission-results/plugin-validation.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert report["ok"] is True and report["checks"] and report["isolation"] is not None
+          PY
+      - name: Check generated SDK manifest capability drift
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          hermes plugins manifest "$GITHUB_WORKSPACE/hermcp" --check 2>&1 | tee "$RUNNER_TEMP/admission-results/manifest.log"
+      - name: Official catalog pinned-source validation
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.structural.outcome == 'success' }}
+        working-directory: hermes-agent
+        run: |
+          set -euo pipefail
+          # The official script uses GITHUB_WORKSPACE for its catalog base and scanner.
+          GITHUB_WORKSPACE="$PWD" CHANGED_FILES="$RUNNER_TEMP/admission-results/hermcp.yaml" python -I scripts/ci/catalog_validate_pinned_entries.py --require-sdk-for-added 2>&1 | tee "$RUNNER_TEMP/admission-results/catalog-pinned.log"
+      - name: Isolated standalone skill and real SDK loader tests
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python -m pytest hermcp/tests/test_marketplace_renderer.py hermcp/tests/test_marketplace_skill.py hermcp/tests/test_native_sdk_cli.py hermcp/tests/test_plugin_loader_events.py -q -p no:cacheprovider 2>&1 | tee "$RUNNER_TEMP/admission-results/runtime-tests.log"
+      - name: Clean native install and CLI discovery
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export HERMES_HOME="$RUNNER_TEMP/hermcp-native-install-home"
+          mkdir -p "$HERMES_HOME"
+          printf '{}\n' > "$HERMES_HOME/config.yaml"
+          {
+            hermes plugins install "https://github.com/$CANDIDATE_REPOSITORY" --ref "$CANDIDATE_SHA" --enable --yes-deps
+            hermes plugins list
+            hermes hermcp --help
+            hermes hermcp keys create --help
+          } 2>&1 | tee "$RUNNER_TEMP/admission-results/native-install.log"
+      - name: Preserve admission evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: marketplace-admission-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/admission-results/
+          if-no-files-found: error
