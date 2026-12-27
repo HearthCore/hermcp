@@ -27,6 +27,7 @@ from .capture import Capture, FILE_NAME as CAPTURE_FILE
 from . import client_ip
 from .client_ip import ClientInfo
 from . import ledger_page as LB
+from . import ledger_sso
 from .keys import KeyStore
 from .ledger_approvals import ApprovalPage
 from .client_id import derive_client
@@ -141,11 +142,19 @@ def rpc_error(id_: Any, code: int, message: str) -> dict[str, Any]:
 class HermcpApp:
     def __init__(self, settings: Settings, keystore: KeyStore, registry: Registry, audit: AuditLog,
                  extra_auth: Authenticator | None = None, extra_routes: list[Route] | None = None,
-                 events_service=None, delivery_worker=None):
+                 events_service=None, delivery_worker=None, oauth=None):
         self.settings, self.keystore, self.registry, self.audit = settings, keystore, registry, audit
         self.events_service = events_service
         self.delivery_worker = delivery_worker
         self.extra_auth = extra_auth
+        # The OAuth 2.1 provider, when the connector serves one. The Ledger's browser SSO asks it
+        # whether the shared Hermes OIDC adapter is usable; it is never a credential for the Ledger.
+        self.oauth = oauth
+        # Browser SSO for the Ledger page (#206): the standalone session boundary, opt-in. Its
+        # route handlers are attached here, before Starlette binds them by name in the route table.
+        from . import ledger_sso
+        self.ledger_sso = ledger_sso.LedgerSessions(self)
+        ledger_sso.register(self)
         self.limiter = FailLimiter(settings.auth_fail_limit, settings.auth_fail_window)
         # Per-key call budget (#108): 120 calls/min overall, read 60 / write 20 / admin 5 when the
         # settings are left at their defaults. Counted inside `registry.invoke`, so `tools/call`,
@@ -163,24 +172,32 @@ class HermcpApp:
             approval_routes = ApprovalPage(self).routes()
         elif settings.approval_requests:
             log.warning("HERMCP_APPROVAL_REQUESTS is ignored: it needs HERMCP_LEDGER=1 and HERMCP_LEDGER_AUTH=key")
+        _base = self.ledger_sso.surface.base        # the Ledger surface's own path prefix
         routes = [
             Route("/health", self.health, methods=["GET"]),
             Route("/mcp", self.mcp, methods=["POST", "GET", "DELETE"]),
             Route("/inbox", self.inbox_http, methods=["POST"]),
-            *([Route("/ledger", self.ledger_page, methods=["GET"]),
-               Route("/ledger/sessions", self.ledger_page, methods=["GET"]),
-               Route("/ledger/runs", self.ledger_page, methods=["GET"]),
-               Route("/ledger/cron", self.ledger_page, methods=["GET"]),
-               Route("/ledger/gateway", self.ledger_page, methods=["GET"]),
-               Route("/ledger/session/{session_id}", self.ledger_page, methods=["GET"]),
-               Route("/ledger/assets/app.css", self.ledger_css, methods=["GET"]),
-               Route("/ledger/assets/fonts/{name}", self.ledger_font, methods=["GET"]),
-               Route("/ledger/overview", self.ledger_overview, methods=["GET"]),
-               Route("/ledger/api/peek", self.ledger_peek, methods=["GET"]),
-               Route("/ledger/api/list", self.ledger_list, methods=["GET"]),
-               Route("/ledger/api/session/{session_id}", self.ledger_session, methods=["GET"]),
-               Route("/ledger/api/gateway", self.ledger_gateway, methods=["GET"]),
-               Route("/ledger/jobs", self.ledger_jobs, methods=["GET"]),
+            *([Route(self.ledger_sso.surface.login_path, self.ledger_sso_start, methods=["POST"]),
+               Route(self.ledger_sso.surface.callback_path, self.ledger_sso_callback, methods=["GET"]),
+               Route(self.ledger_sso.surface.logout_path, self.ledger_sso_logout, methods=["POST"]),
+               # Every route below is expressed against the surface's own base rather than the
+               # literal "/ledger". A second surface supplies its Surface and gets its complete
+               # route set on its own base; the auth paths, the pages and the API all move with
+               # it, so no surface can answer on another's path.
+               Route(_base, self.ledger_page, methods=["GET", "POST"]),
+               Route(_base + "/sessions", self.ledger_page, methods=["GET"]),
+               Route(_base + "/runs", self.ledger_page, methods=["GET"]),
+               Route(_base + "/cron", self.ledger_page, methods=["GET"]),
+               Route(_base + "/gateway", self.ledger_page, methods=["GET"]),
+               Route(_base + "/session/{session_id}", self.ledger_page, methods=["GET"]),
+               Route(_base + "/assets/app.css", self.ledger_css, methods=["GET"]),
+               Route(_base + "/assets/fonts/{name}", self.ledger_font, methods=["GET"]),
+               Route(_base + "/overview", self.ledger_overview, methods=["GET"]),
+               Route(_base + "/api/peek", self.ledger_peek, methods=["GET"]),
+               Route(_base + "/api/list", self.ledger_list, methods=["GET"]),
+               Route(_base + "/api/session/{session_id}", self.ledger_session, methods=["GET"]),
+               Route(_base + "/api/gateway", self.ledger_gateway, methods=["GET"]),
+               Route(_base + "/jobs", self.ledger_jobs, methods=["GET"]),
                # deprecated: the page was called "Lagebild" for one day
                Route("/lagebild", self.ledger_legacy_redirect, methods=["GET"]),
                Route("/lagebild/{rest:path}", self.ledger_legacy_redirect, methods=["GET"])]
@@ -272,29 +289,40 @@ class HermcpApp:
     LEDGER_COOKIE = "hermcp_ledger"
 
     def _ledger_principal(self, req: Request):
-        """(principal, token_from_query). Cookie or ?key= stand in for the bearer header.
+        """(principal, token_from_query, reason) — cookie, SSO session or ?key= stand in for the header.
 
         In ``HERMCP_LEDGER_AUTH=none`` the caller needs no credential at all: the page then
         always runs as the internal read-only principal, and only private/loopback clients are
         served (see ``ledger.request_allowed``).
+
+        Order: a normal ``Bearer`` header, then the SSO browser session cookie (#206, only when
+        enabled), then ``?key=`` / the key cookie. ``reason`` is set only when the browser presented
+        an SSO session cookie that no longer resolves (expired, revoked, rotated, forged): the page
+        then says so instead of silently forgetting the session.
 
         This principal decides *access* to the page. What the page then *shows* is decided by
         :meth:`_ledger_view` — with ``HERMCP_LEDGER_VIEW_KEY`` set, by that key's view.
         """
         if self.settings.ledger_auth == "none":
             return Principal(LB.PAGE_PRINCIPAL_ID, LB.PAGE_PRINCIPAL_NAME,
-                             Scopes(access="read", approvals=True, profiles=["*"])), ""
+                             Scopes(access="read", approvals=True, profiles=["*"])), "", ""
         principal = self.authenticate(req)
         if principal is not None:
-            return principal, ""
+            return principal, "", ""
+        if self.ledger_sso.available:
+            session, reason = self.ledger_sso.session_principal(req)
+            if session is not None:
+                return session, "", ""
+            if reason:
+                return None, "", reason
         token = req.query_params.get("key") or req.cookies.get(self.LEDGER_COOKIE) or ""
         if not token:
-            return None, ""
+            return None, "", ""
         rec = self.keystore.authenticate(token)
         if rec is None:
-            return None, ""
+            return None, "", ""
         from_query = req.query_params.get("key") or ""
-        return Principal(rec.id, rec.name, rec.scopes), from_query
+        return Principal(rec.id, rec.name, rec.scopes), from_query, ""
 
     def _ledger_view(self, principal: Principal) -> Principal:
         """The principal the page queries with: the configured view key, or the caller's own.
@@ -376,33 +404,68 @@ class HermcpApp:
         denied = self._ledger_denied(req)
         if denied is not None:
             return denied
-        principal, from_query = self._ledger_principal(req)
+        principal, from_query, reason = self._ledger_principal(req)
+        if principal is None and req.method == "POST":
+            return await self._ledger_key_post(req)
         if principal is None:
-            return Response(
-                "<!doctype html><meta charset=utf-8><title>Ledger</title>"
-                "<body style=\"font:14px system-ui;padding:40px;background:#0f1115;color:#e7e9ec\">"
-                "<h1 style=\"font-size:18px\">Ledger</h1>"
-                "<p>Diese Seite braucht einen hermcp-Schlüssel: <code>/ledger?key=hmcp_…</code> "
-                "(wird einmal eingelöst und dann als Cookie gehalten).</p>",
-                status_code=401, media_type="text/html")
+            # Not authenticated: the login screen. An expired/revoked SSO session says why; an
+            # unauthenticated visitor simply gets the form (style guide: error and loading states).
+            # An expired/revoked session says so; a plain logout is already reflected in the URL the
+            # login screen is rendered for (no sticky banner after signing out).
+            message = ledger_sso.reason_text(reason) if reason not in ("", "logout") else ""
+            return self.ledger_sso.login_screen(req, message=message, status=401)
         if from_query:      # trade the key in the URL for an HttpOnly cookie, then drop it from the address
             resp = RedirectResponse(req.url.path, status_code=303)
             resp.set_cookie(self.LEDGER_COOKIE, from_query, httponly=True, samesite="strict",
                             secure=self.client_info(req).proto == "https", path="/ledger")
             return resp
         page, session_id = LB.route_of(req.url.path)
+        # The signed-in bar only exists for an SSO session: the API-key path has no logout to offer
+        # (the key cookie is dropped by clearing site data), so it must not show a dead button.
+        bar = ""
+        if self.ledger_sso.available and ledger_sso.presented(req):
+            bar = self.ledger_sso.signed_in_bar(req, principal.name or principal.id)
         try:
             view = self._ledger_view(principal)
         except LB.LedgerViewKeyError as exc:
             log.warning("ledger: view key unusable: %s", exc)
-            return Response(LB.page_html(self.settings.ledger_poll_seconds, view_error=str(exc),
-                                         page=page, session_id=session_id, settings=self.settings),
-                            media_type="text/html", status_code=503)
-        return Response(LB.page_html(self.settings.ledger_poll_seconds,
-                                     view_key=view.id if self.settings.ledger_view_key else "",
-                                     view_name=view.name if self.settings.ledger_view_key else "",
-                                     page=page, session_id=session_id, settings=self.settings),
-                        media_type="text/html")
+            return self.ledger_sso.answer(req, Response(
+                LB.page_html(self.settings.ledger_poll_seconds, view_error=str(exc),
+                             page=page, session_id=session_id, settings=self.settings,
+                             session_bar=bar),
+                media_type="text/html", status_code=503))
+        return self.ledger_sso.answer(req, Response(
+            LB.page_html(self.settings.ledger_poll_seconds,
+                         view_key=view.id if self.settings.ledger_view_key else "",
+                         view_name=view.name if self.settings.ledger_view_key else "",
+                         page=page, session_id=session_id, settings=self.settings,
+                         session_bar=bar),
+            media_type="text/html"))
+
+    async def _ledger_key_post(self, req: Request) -> Response:
+        """The explicit API-key form (#206): the key is traded for the existing HttpOnly cookie.
+
+        Only meaningful in ``HERMCP_LEDGER_AUTH=key``; ``none`` mode never reaches here (it is
+        always authenticated as the page principal). The key is read from the form body, never
+        reflected, and the redirect carries no credential.
+        """
+        form = await req.form()
+        token = str(form.get("key", "") or "").strip()
+        if not token or len(token) > 512:
+            return self.ledger_sso.login_screen(req, status=401)
+        rec = self.keystore.authenticate(token)
+        if rec is None:
+            # Same wording as a failed SSO mapping on purpose: never say whether a key exists.
+            return self.ledger_sso.login_screen(req, message=self.ledger_sso_failed_text(req), status=401)
+        resp = RedirectResponse("/ledger", status_code=303)
+        resp.set_cookie(self.LEDGER_COOKIE, token, httponly=True, samesite="strict",
+                        secure=self.client_info(req).proto == "https", path="/ledger")
+        return resp
+
+    def ledger_sso_failed_text(self, req: Request) -> str:
+        from .ledger_sso_page import STRINGS
+        lang = self.ledger_sso._lang(req)
+        return (STRINGS.get(lang) or STRINGS["en"])["failed"]
 
     async def ledger_css(self, req: Request) -> Response:
         """The stylesheet. Same network guard as the page; it carries no data."""
@@ -434,7 +497,7 @@ class HermcpApp:
         denied = self._ledger_denied(req)
         if denied is not None:
             return None, None, denied
-        caller, _ = self._ledger_principal(req)
+        caller, _, _ = self._ledger_principal(req)
         if caller is None:
             return None, None, JSONResponse({"error": "unauthorized"}, status_code=401)
         try:

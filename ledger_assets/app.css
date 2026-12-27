@@ -619,3 +619,100 @@ dialog.peek::backdrop { background: rgba(3, 6, 4, 0.72); backdrop-filter: blur(2
 @media (prefers-reduced-motion: reduce) {
   .live .blink { animation: none; }
 }
+
+/* ---------------------------------------------------------------- login screen (#206)
+ * Presentation contract: the shared GDev login pattern (gdev-portfolio docs/login-styleguide.html,
+ * PR #2). Same `login__*` vocabulary and enabled-method matrix, rendered with this page's own
+ * tokens: near-black panel, green primary, hairline green rules, JetBrains Mono labels.
+ * No scanlines over input text and no background image behind the card.
+ */
+.login-body {
+  background: radial-gradient(ellipse at 50% 0%, rgba(0, 255, 65, 0.07), transparent 50%), var(--bg);
+  color: var(--ink);
+  font: 400 14px/1.6 "Sora", system-ui, sans-serif;
+  min-height: 100vh;
+}
+.login-main { display: grid; place-items: center; padding: 40px 16px 64px; }
+.login__card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--panel);
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  padding: 26px;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.24);
+}
+.login__brand { display: flex; align-items: center; gap: 12px; margin: 0 0 12px; }
+.login__brand-icon {
+  width: 38px; height: 38px; flex-shrink: 0;
+  display: grid; place-items: center;
+  background: var(--green); color: var(--bg);
+  font: 800 21px "JetBrains Mono", ui-monospace, monospace;
+  border-radius: 6px;
+}
+.login__title { margin: 0; font: 700 17px "JetBrains Mono", ui-monospace, monospace; color: var(--ink); }
+.login__subtitle { margin: 4px 0 22px; font-size: 12px; color: var(--dim); }
+.login__form { display: flex; flex-direction: column; gap: 13px; }
+.login__field { display: grid; gap: 5px; }
+.login__label { font: 600 11px "JetBrains Mono", ui-monospace, monospace; color: var(--ink); letter-spacing: 0.03em; }
+.login__input {
+  width: 100%; min-height: 44px;
+  background: var(--panel-dark); color: var(--ink);
+  border: 1px solid var(--line2); border-radius: 3px; padding: 10px 12px;
+  font: 400 14px "JetBrains Mono", ui-monospace, monospace;
+}
+.login__input::placeholder { color: var(--dim); }
+.login__input:focus { border-color: var(--green); outline: 1px solid var(--green); outline-offset: 1px; }
+.login__input[aria-invalid="true"] { border-color: var(--red); }
+.login__submit, .login__sso {
+  min-height: 44px; width: 100%;
+  border-radius: 3px; padding: 10px 12px; cursor: pointer;
+  font: 600 13px "Sora", system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  display: flex; justify-content: center; align-items: center; gap: 8px;
+}
+.login__submit { background: var(--green); color: var(--bg); border: 1px solid var(--green); text-decoration: none; }
+.login__submit:hover { background: #52ff7e; }
+.login__sso { background: transparent; color: var(--ink); border: 1px solid var(--line2); }
+.login__sso:hover:not(:disabled) { border-color: var(--green); color: var(--green); }
+.login__sso--primary { background: var(--green); color: var(--bg); border-color: var(--green); }
+.login__sso--primary:hover:not(:disabled) { background: #52ff7e; color: var(--bg); }
+.login__sso:disabled { opacity: 0.55; cursor: progress; }
+.login__submit:focus-visible, .login__sso:focus-visible, .login__lang:focus-visible {
+  outline: 2px solid var(--green); outline-offset: 2px;
+}
+.login__hint { font-size: 11px; color: var(--dim); line-height: 1.5; }
+.login__divider {
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 10px;
+  margin: 16px 0; color: var(--dim);
+  font: 600 11px "JetBrains Mono", ui-monospace, monospace; letter-spacing: 0.08em; text-transform: uppercase;
+}
+.login__divider::before, .login__divider::after { content: ""; height: 1px; background: var(--line2); }
+.login__error {
+  margin: 0 0 16px; padding: 10px 12px;
+  border: 1px solid rgba(255, 92, 92, 0.45); border-left: 3px solid var(--red);
+  border-radius: 3px; color: var(--red); font-size: 13px;
+}
+.login__footer {
+  display: flex; justify-content: space-between; gap: 12px; align-items: baseline;
+  margin-top: 20px; padding-top: 14px; border-top: 1px dashed var(--line);
+  font: 600 10px "JetBrains Mono", ui-monospace, monospace; color: var(--dim);
+  letter-spacing: 0.08em; text-transform: uppercase;
+}
+.login__lang { color: var(--dim); text-decoration: none; letter-spacing: normal; text-transform: none; font-size: 12px; }
+.login__lang:hover { color: var(--green); }
+
+/* The signed-in bar above the Ledger shell: which key the SSO session is bound to, and logout. */
+.ledger-session {
+  display: flex; justify-content: flex-end; align-items: center; gap: 12px;
+  padding: 6px 14px; border-bottom: 1px dashed var(--line);
+  font: 600 11px "JetBrains Mono", ui-monospace, monospace; color: var(--dim);
+}
+.ledger-session__who { overflow-wrap: anywhere; }
+.ledger-session__out { width: auto; min-height: 32px; padding: 4px 12px; font-size: 11px; }
+
+@media (max-width: 420px) {
+  .login-main { padding: 20px 10px 40px; }
+  .login__card { padding: 20px 16px; }
+  .ledger-session { justify-content: space-between; }
+}

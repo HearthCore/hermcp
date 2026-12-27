@@ -639,10 +639,14 @@ def _json(doc: dict[str, Any]) -> Response:
 
 
 def build_oauth(s: Settings, keystore: KeyStore, limiter=None):
-    """-> (extra_auth, extra_routes), or (None, None) when OAuth cannot be served (no public URL
-    or no client created yet: run `hermes hermcp oauth init`)."""
+    """-> (extra_auth, extra_routes, provider), or ``(None, None, None)`` when OAuth cannot be
+    served (no public URL or no client created yet: run `hermes hermcp oauth init`).
+
+    The provider is returned even though it carries the OIDC adapter the Ledger's browser SSO
+    reuses (#206): that adapter needs the settings, not the connector's registered client, so
+    :func:`build_oidc_provider` builds it without the OAuth surface."""
     if not s.public_origin or load_client(s.data) is None:
-        return None, None
+        return None, None, None
     if limiter is None:
         from .server import FailLimiter
         limiter = FailLimiter(s.auth_fail_limit, s.auth_fail_window)
@@ -745,4 +749,17 @@ def build_oauth(s: Settings, keystore: KeyStore, limiter=None):
         Route("/revoke", bounded(revoke), methods=["POST"]),
     ]
     p.routes = routes   # type: ignore[attr-defined]
-    return p.verify, routes
+    return p.verify, routes, p
+
+
+def build_oidc_provider(s: Settings, keystore: KeyStore):
+    """The OIDC adapter the Ledger's browser SSO shares, without the connector's OAuth routes (#206).
+
+    ``build_oauth`` already builds a provider whenever a public URL and a registered client exist.
+    The Ledger must not depend on the connector being registered as an MCP OAuth client, so when
+    that path returned nothing this builds the provider for the shared Hermes OIDC adapter alone:
+    same :class:`hermcp.oidc_adapter` calls, same issuer/client/subject checks, no OAuth codes.
+    """
+    if not s.public_origin:
+        return None
+    return HermcpOAuthProvider(s, keystore)

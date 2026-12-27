@@ -96,13 +96,20 @@ def create_app(settings: Settings | None = None) -> HermcpApp:
     audit = AuditLog(s.data / "audit.jsonl")
     keystore = KeyStore(s.data / "keys.json")
     reg = build_registry()
-    extra_auth, extra_routes = None, None
+    extra_auth, extra_routes, provider = None, None, None
     try:  # phase 3: OAuth 2.1 provider
         from .oauth import build_oauth
-        extra_auth, extra_routes = build_oauth(s, keystore)
+        extra_auth, extra_routes, provider = build_oauth(s, keystore)
     except ModuleNotFoundError as exc:
         if exc.name != f"{__package__}.oauth":
             raise
+    if provider is None and s.ledger and s.ledger_sso_enabled:
+        try:
+            from .oauth import build_oidc_provider
+            provider = build_oidc_provider(s, keystore)
+        except ModuleNotFoundError as exc:      # no MCP SDK: the Ledger SSO stays off, key path works
+            if exc.name != f"{__package__}.oauth":
+                raise
     events_service = delivery_worker = None
     if s.mcp_events and s.inbox_watcher:
         from .adapters.inbox_store import get_inbox
@@ -113,4 +120,4 @@ def create_app(settings: Settings | None = None) -> HermcpApp:
         events_service = EventsService(inbox, keystore, on_reject=on_reject)
         delivery_worker = DeliveryWorker(inbox, keystore, settings=settings)
     return HermcpApp(s, keystore, reg, audit, extra_auth=extra_auth, extra_routes=extra_routes,
-                     events_service=events_service, delivery_worker=delivery_worker)
+                     events_service=events_service, delivery_worker=delivery_worker, oauth=provider)

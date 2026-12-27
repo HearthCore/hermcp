@@ -1079,6 +1079,7 @@ PAGE = """<!doctype html>
 </head>
 <body>
 <div class="shell">
+__SESSION_BAR__
 <nav class="nav" aria-label="Ledger-Navigation"><div class="nav-in" id="nav"></div></nav>
 __APPROVALS__<main class="page" id="root"><div class="empty">lade …</div></main>
 <footer class="foot" id="foot"></footer>
@@ -1140,7 +1141,8 @@ def settings_summary(settings, view_key: str = "", view_name: str = "") -> List[
 
 
 def page_html(poll_seconds: int, view_error: str = "", view_key: str = "", view_name: str = "",
-              page: str = "attention", session_id: str = "", settings=None) -> str:
+              page: str = "attention", session_id: str = "", settings=None,
+              session_bar: str = "") -> str:
     """The shell with the poll interval, the view key and the route baked in.
 
     Nothing from a request is interpolated: ``page`` is one of a fixed set and ``session_id`` goes
@@ -1157,6 +1159,7 @@ def page_html(poll_seconds: int, view_error: str = "", view_key: str = "", view_
     link = ('<p class="page"><a href="/ledger/approvals">Freigaben</a></p>'
             if settings is not None and approvals_enabled(settings) else "")
     return (PAGE.replace("__APPROVALS__", link).replace("__APP_JS__", app_js())
+            .replace("__SESSION_BAR__", session_bar or "")
             .replace("__POLL__", poll)
             .replace("__META__", meta))
 
