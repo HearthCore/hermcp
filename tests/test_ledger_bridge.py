@@ -18,8 +18,6 @@ from __future__ import annotations
 import json
 import os
 import socket
-import struct
-import threading
 from pathlib import Path
 
 import pytest

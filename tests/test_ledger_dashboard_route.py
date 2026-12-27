@@ -7,7 +7,6 @@ garbage all end in 503 with no data. A route that returned 200 with an empty pag
 
 from __future__ import annotations
 
-import json
 
 import pytest
 from fastapi import FastAPI
