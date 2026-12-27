@@ -66,6 +66,53 @@ def authorize_tools_enable(ctx, names: list[str]) -> None:
                       f"a write key may only enable {', '.join(sorted(WRITE_TOOLSETS))}")
 
 
+# -- secret_set: which names may go into a profile's .env ---------------------------------------------------
+# Never written, for any key: these decide who may sign in, where hermcp and the Hermes API are reached, or what
+# a process executes. Hermes' own env writer refuses most of the last group too; it is asked as well when importable.
+ENV_RESERVED_PREFIXES = ("HERMES_DASHBOARD_", "HERMCP_", "HERMES_API_", "API_SERVER_", "LD_", "DYLD_",
+                         "GIT_CONFIG_", "PYTHON", "NODE_", "BASH_FUNC_")
+ENV_RESERVED = frozenset({
+    "PATH", "SHELL", "BROWSER", "EDITOR", "VISUAL", "PAGER", "MANPAGER", "ENV", "BASH_ENV", "ZDOTDIR",
+    "PROMPT_COMMAND", "VIMINIT", "EXINIT", "PERL5OPT", "PERL5LIB", "PERLLIB", "RUBYOPT", "RUBYLIB", "CLASSPATH",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "GOFLAGS", "RUSTFLAGS", "GIT_SSH", "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH", "GIT_SHELL", "GIT_ASKPASS", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER",
+    "GIT_EXTERNAL_DIFF", "GIT_PROXY_COMMAND", "GIT_TEMPLATE_DIR", "GIT_DIR", "SSH_ASKPASS", "SUDO_ASKPASS",
+    "HERMES_HOME", "HERMES_PROFILE", "HERMES_CONFIG", "HERMES_CONFIG_PATH", "HERMES_ENV", "HERMES_ENV_PATH",
+    "HERMES_OPTIONAL_MCPS", "HERMES_YOLO_MODE", "HERMES_ACCEPT_HOOKS", "HERMES_REDACT_SECRETS",
+    "HERMES_INTERACTIVE", "HERMES_EXEC_ASK", "HERMES_GATEWAY_SESSION", "HERMES_CRON_SESSION",
+    "HERMES_SINGLE_QUERY_SESSION", "HERMES_SESSION_KEY", "HERMES_SESSION_PLATFORM",
+})
+# Names a `write` key may set: credentials, not addresses, allow-lists or switches.
+ENV_SECRET_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PAT")
+
+
+def _hermes_refuses_env(name: str) -> bool:
+    try:
+        from hermes_cli.config import validate_env_var_name_for_write
+    except ImportError:
+        return False
+    try:
+        validate_env_var_name_for_write(name)
+    except ValueError:
+        return True
+    return False
+
+
+def authorize_secret(ctx, name: str, value: str) -> None:
+    """Raise unless this key may store `value` under `name` in a profile's .env."""
+    # One line in every reader: the file is rewritten with splitlines(), which also splits on form feed,
+    # U+2028 and friends.
+    if value.splitlines() != [value] or any(ord(c) < 32 and c != "\t" for c in value):
+        raise ToolError("invalid_arguments", "value must be a single line without control characters")
+    if name.startswith(ENV_RESERVED_PREFIXES) or name in ENV_RESERVED or _hermes_refuses_env(name):
+        raise ToolError("rejected", f"{name} is not editable here: it controls sign-in, connections or execution. "
+                                    "The owner sets it in the .env file on the host.")
+    if not name.endswith(ENV_SECRET_SUFFIXES):
+        require_admin(ctx, f"setting {name}", f"a write key may only set names ending in {', '.join(ENV_SECRET_SUFFIXES)}")
+    if "${" in value:
+        require_admin(ctx, f"setting {name}", "a ${VAR} reference copies another secret")
+
+
 def segments(key: str) -> list[str]:
     """Split like Hermes does: on `.`, except where it is written `\\.`."""
     return [p.replace("\0", ".") for p in key.replace("\\.", "\0").split(".")]

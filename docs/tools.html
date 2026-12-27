@@ -3999,10 +3999,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
   },
   &quot;additionalProperties&quot;: false
 }</pre></details></div>
-<div class='card' data-h='secret_set providers write store an api key / token in the profile&#x27;s .env (name=value, name in upper_snake). write-only: the value is never returned, never logged and is redacted in the audit log. use it to hand a provider key to hermes from chat; a restart of the gateway is needed before every process sees it. '>
+<div class='card' data-h='secret_set providers write store an api key / token in the profile&#x27;s .env (name=value, name in upper_snake). write-only: the value is never returned, never logged and is redacted in the audit log. names that control sign-in, connections or execution are refused; a write key may set credential names (…_key, _token, _secret, _password, _pat), other names need admin. use it to hand a provider key to hermes from chat; a restart of the gateway is needed before every process sees it. '>
 <div class='name'>secret_set</div>
 <div class='badges'><span class='b' style='color:#d29922;border-color:#d29922'>write</span><span class='b'>profile-aware</span><span class='b' style='color:#d29922;border-color:#d29922'>write-only secret</span></div>
-<p class='desc'>Store an API key / token in the profile&#x27;s .env (NAME=value, NAME in UPPER_SNAKE). WRITE-ONLY: the value is never returned, never logged and is redacted in the audit log. Use it to hand a provider key to Hermes from chat; a restart of the gateway is needed before every process sees it.</p>
+<p class='desc'>Store an API key / token in the profile&#x27;s .env (NAME=value, NAME in UPPER_SNAKE). WRITE-ONLY: the value is never returned, never logged and is redacted in the audit log. Names that control sign-in, connections or execution are refused; a write key may set credential names (…_KEY, _TOKEN, _SECRET, _PASSWORD, _PAT), other names need admin. Use it to hand a provider key to Hermes from chat; a restart of the gateway is needed before every process sees it.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,

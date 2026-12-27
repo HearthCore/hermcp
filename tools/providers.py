@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 from ..adapters.common import hermes_bin, profile_home
+from .. import config_policy
 from ..registry import AdapterError, ToolError
 from ..settings import AUTH_SESSION_HARD_CAP, AUTH_SESSION_MAX, AUTH_SESSION_MAX_AGE
 from ._cli import run_write
@@ -333,15 +334,16 @@ def _write_env(path: Path, lines: list[str]) -> None:
 
 @reg.tool("secret_set", toolset="providers", access="write", profile_aware=True, secrets=True,
           description=(("Store an API key / token in the profile's .env (NAME=value, NAME in UPPER_SNAKE). WRITE-ONLY: "
-                        "the value is never returned, never logged and is redacted in the audit log. Use it to hand a "
+                        "the value is never returned, never logged and is redacted in the audit log. Names that control sign-in, "
+                        "connections or execution are refused; a write key may set credential names (…_KEY, _TOKEN, "
+                        "_SECRET, _PASSWORD, _PAT), other names need admin. Use it to hand a "
                         "provider key to Hermes from chat; a restart of the gateway is needed before every process sees "
                         "it.")),
           properties={"name": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{2,64}$"},
                       "value": {"type": "string", "minLength": 1, "maxLength": 8000}},
           required=["name", "value"])
 def secret_set(ctx, name, value):
-    if any(c in value for c in "\n\r\0"):
-        raise ToolError("invalid_arguments", "value must be a single line: newline, carriage return and NUL are not allowed")
+    config_policy.authorize_secret(ctx, name, value)
     path = _env_path(ctx)
     if ctx.dry_run:
         return ctx.plan(f"would set {name} in {path}", path=str(path), bytes=len(value))
