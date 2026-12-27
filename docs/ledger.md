@@ -542,7 +542,78 @@ Why those shapes:
 | `HERMCP_LEDGER_WEB_URL` | empty | Template für den „In Web-App"-Button, z. B. `https://hermes.example.dev/chat?profile={profile}&resume={session_id}`. Leer = `dashboard.public_url` im Dashboard-Modus, sonst kein Button |
 | `HERMCP_LEDGER_ASK_CLAUDE_URL` | `https://claude.ai/new?q={prompt}` | Template für „✦ Ask Claude". Musst `{prompt}` enthalten; `{prompt}` wird URL-encoded eingesetzt. Nur `http(s)://` und `claude://`. Leer oder ohne `{prompt}` = Button ausgeblendet |
 | `HERMCP_LEDGER_ASK_CLAUDE_DESKTOP_URL` | empty | Zweites Template für den Desktop-Weg, z. B. `claude://claude.ai/new?q={prompt}`. **Kein Default** — das Schema unterscheidet sich je Installation, H.E.R.MCP rät es nicht. Nur gesetzt erscheint der Desktop-Button |
+| `HERMCP_LEDGER_SSO` | off | Browser-Anmeldung (siehe oben); verlangt `HERMCP_LEDGER_AUTH=key`, `HERMCP_OIDC_ENABLED=1`, HTTPS-`HERMCP_PUBLIC_URL` und ein Mapping |
+| `HERMCP_LEDGER_OIDC_IDENTITIES` | empty | JSON-Liste `{issuer, subject, key_id}` — der Ledger-eigene Bereich; getrennt von `HERMCP_OIDC_IDENTITIES` (MCP) |
+| `HERMCP_OIDC_LABEL` | `Sign in with SSO` | Anzeigetext am SSO-Knopf; max. 60 Zeichen, keine Markup- oder Steuerzeichen |
+| `HERMCP_LEDGER_SESSION_TTL` | 28800 | Lebensdauer der Browser-Sitzung in Sekunden, 60..86400; nach oben zusätzlich durch die Token-Ablaufzeit begrenzt |
 | `HERMCP_LEDGER_VIEW_KEY` | empty | key **ID** (never the token) whose view the page renders — scopes, profile/toolset filters, `deny_tools`, read state. Empty = the read-only page principal. An unknown/disabled/expired ID shows an error instead of widening the view; see the warning above |
+
+## Browser-Anmeldung (#206, opt-in)
+
+Neben dem Schlüssel-Weg gibt es auf derselben Seite eine **Browser-Anmeldung über denselben
+Hermes-OIDC-Adapter** (#120), auf den sich der MCP-OAuth-Flow stützt. Sie ist aus, bis drei Dinge
+zusammenkommen; fehlt eins, bleibt der Schlüssel-Weg unverändert und die Seite erklärt in einer
+Zeile, warum kein SSO-Knopf erscheint.
+
+```bash
+# Owner-Aufgabe auf dem Host (Unit-Datei oder ~/.hermes/.env der Instanz):
+HERMCP_LEDGER_SSO=1
+HERMCP_OIDC_ENABLED=1
+# derselbe Adapter wie für MCP: issuer + client_id
+HERMES_DASHBOARD_OIDC_ISSUER=https://id.example.dev/application/o/hermes/
+HERMES_DASHBOARD_OIDC_CLIENT_ID=hermcp-ledger
+# wer zu welchem Schlüssel darf — nach **ID**, wie HERMCP_LEDGER_VIEW_KEY:
+HERMCP_LEDGER_OIDC_IDENTITIES='[{"issuer":"https://id.example.dev/application/o/hermes/","subject":"<sub>","key_id":"<key-id>"}]'
+HERMCP_OIDC_LABEL='GDev Authentik'          # optional, Anzeigetext
+HERMCP_LEDGER_SESSION_TTL=28800             # optional, 60..86400 s
+```
+
+Die exakte Callback-URL ist `{HERMCP_PUBLIC_URL-Origin}/ledger/auth/callback` — bei
+`https://hermcp.example.dev/mcp` also `https://hermcp.example.dev/ledger/auth/callback`. Sie wird
+aus der Konfiguration gebildet, nie aus einem Request-Header; im IdP muss genau diese URL eingetragen
+sein. `HERMCP_PUBLIC_URL` muss `https` sein.
+
+**Was die Sitzung ist.** Ein kurzlebiger, serverseitig geprüfter, opaker Cookie
+(`hermcp_ledger_sid`, HttpOnly, Secure, SameSite=Lax, Pfad `/ledger`). Er enthält **kein** Token des
+Schlüssels: die zweite Hälfte des Cookie-Werts ist ein HMAC über Schlüssel-ID und den Hash des
+Schlüssels, die erste eine Zufalls-ID. Damit gilt:
+
+| Ereignis | Wirkung |
+|---|---|
+| Schlüssel deaktiviert/abgelaufen/gelöscht | Seite verweigert beim nächsten Request (401) |
+| Schlüssel rotiert (`hermes hermcp key rotate`) | Sitzung endet, weil der Fingerprint sich ändert |
+| Scopes geändert | nächster Request liest die neuen Scopes |
+| Abmelden (`POST /ledger/auth/logout`) | Cookie weg, zurück zum Anmeldebildschirm |
+| Neustart von `hermcp` | Sitzung bleibt gültig (der Cookie braucht keinen Serverzustand) |
+
+**Was sie nicht ist.** Kein MCP-Credential: ein Ledger-State ist keine OAuth-Autorisierung und
+umgekehrt; die beiden benutzen getrennte Cookies, getrennte Key-Mappings
+(`HERMCP_LEDGER_OIDC_IDENTITIES` vs. `HERMCP_OIDC_IDENTITIES`) und getrennte Key-Räume. Keine
+Rechteausweitung: die Sitzung trägt exakt die Scopes des gemappten Schlüssels, die Seite baut
+weiterhin read-only, und jeder Lesekostenpunkt geht auf das Budget dieses Schlüssels. `auth=none`
+ist kein SSO-Fallback — SSO verlangt `HERMCP_LEDGER_AUTH=key`.
+
+**Warum ein Key das nicht einschalten kann** (#219): `secret_set` verweigert jedes `HERMCP_*`- und
+`HERMES_DASHBOARD_*`-Name, auch für Admin-Keys. SSO, Mapping und Label setzt ausschließlich der
+Owner auf dem Host. Ein Schlüssel kann die Anmeldung weder einschalten noch auf einen anderen
+Issuer zeigen.
+
+**Login-Endpunkt und Last.** `/ledger/auth/login` ist ein POST mit CSRF-Token (Double-Submit-Cookie,
+`hmcp_ledger_csrf`), nicht mehr als `MAX_TRANSACTIONS` offene Transaktionen (5 min TTL, danach 503),
+und die Fehlversuche zählen gegen dieselbe `FailLimiter`-Sperre wie MCP-Bearer-Fehler
+(`_auth_failed`, 429 mit `Retry-After`) — eine fehlerhafte SSO-Konfiguration kann damit nicht zu
+einem unbegrenzten Passwort-Orakel werden. Der Body ist klein und wird von Starlette mitgelesen;
+es gibt keinen zusätzlichen Upload-Pfad.
+
+**Darstellung.** Kompakter Login-Bildschirm nach dem gemeinsamen GDev-Login-Muster
+(`gdev-portfolio/docs/login-styleguide.html`, PR #2): explizites Schlüssel-Formular, `or`-Trenner,
+Optional-SSO-Knopf; nur wenn SSO allein verfügbar ist, wird der SSO-Knopf primär. Die Texte sind
+`en`/`de` (Accept-Language, `?lang=de` überschreibt), das Label wird begrenzt (60 Zeichen, keine
+Markup-Zeichen), escaped und in „Sign in with {label}“/„Mit {label} anmelden“ gesetzt.
+Zustände: Anmeldung fehlgeschlagen, CSRF abgelaufen, SSO nicht verfügbar (mit Hinweis auf den
+Schlüssel-Weg), IdP-Fehler, Sitzung abgelaufen/widerrufen, Abgemeldet — jeweils als `role="alert"`.
+Keine Scanlines über Eingabetext, keine externen Requests, keine Skripte außer dem Inline-Fallback
+des Shells.
 
 ## Privacy
 

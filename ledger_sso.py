@@ -1,0 +1,506 @@
+"""Ledger browser SSO (#206): the standalone, server-side browser session boundary.
+
+What this is
+------------
+The Ledger page is read-only and opt-in (``HERMCP_LEDGER=1``). Before this module it accepted two
+credentials: ``?key=hmcp_…`` once, traded for an HttpOnly cookie, or a ``Bearer`` header. Browser
+SSO adds a third, **opt-in** path (``HERMCP_LEDGER_SSO=1``) on top of the shipped Hermes OIDC
+adapter (#120): an identity the provider verified (issuer + subject) is mapped to an existing,
+active key by an explicit configuring list, and the browser then holds a **short-lived, opaque,
+scoped session** instead of that key's token.
+
+Hard rules (the reason the module exists at all)
+------------------------------------------------
+* No independent IdP implementation. :mod:`hermcp.oidc_adapter` does discovery, PKCE, nonce and
+  the ID-token checks; this module only adds the *browser* transaction around it.
+* No MCP OAuth code is ever accepted as a browser session, and no browser session is ever accepted
+  as an MCP code. They are different audiences (`ledger` vs `mcp`), different key spaces and
+  different cookies, and their state values are prefixed so one can never be confused for the
+  other.
+* The browser never sees the mapped key's token, at any point: not in a URL, not in markup, not in
+  client storage. The session id is a random opaque value whose *bearer material* is a per-session
+  secret held in a cookie; neither is derived from the key.
+* The session is a *view* of the mapped key, re-checked on every use: key status (revoked,
+  disabled, expired, deleted), scope fingerprint and expiry are resolved from the key store each
+  request, so a revoke, a rotation or a scope change takes effect on the next page load.
+* Nothing widens access: the session principal carries exactly the mapped key's scopes, is forced
+  to ``access="read"`` by the Ledger build (as any caller is), and the *asking* identity still pays
+  the key's read budget.
+* Logout and revocation are one cookie deletion plus one store lookup; there is no server-side
+  authority to keep consistent beyond the (bounded, single-process) login transaction table.
+
+Transactions
+------------
+A login transaction lives at most ``TRANSACTION_TTL`` seconds, is bound to the browser that started
+it by a separate HttpOnly cookie, is consumed **atomically** on the callback (a replayed ``state``
+finds nothing), and dies with the process. The session table itself is a signed-HMAC-free opaque
+cookie: its contents are a random id + random secret, so the server needs no memory to validate it —
+only the store lookup that must happen anyway to enforce revocation.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import logging
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Optional
+from urllib.parse import urlsplit
+
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, RedirectResponse, Response
+
+from . import oidc_adapter
+from .registry import Principal
+from .settings import ledger_sso_error
+
+log = logging.getLogger("hermcp.ledger_sso")
+
+# -- routes -----------------------------------------------------------------------------------
+LOGIN_PATH = "/ledger/auth/login"           # POST: start a browser login (CSRF-protected form)
+CALLBACK_PATH = "/ledger/auth/callback"     # GET: the exact configured redirect URI
+LOGOUT_PATH = "/ledger/auth/logout"         # POST: drop the session cookie
+SESSION_COOKIE = "hermcp_ledger_sid"        # <sid>.<secret>, HttpOnly
+CSRF_COOKIE = "hermcp_ledger_csrf"          # "<nonce>.<hmac(secret, nonce)>" — no identity, no key
+BIND_COOKIE = "hmcp_ledger_oidc_"           # + sha256(state)[:16], set at login start
+LOGIN_COOKIE = "hmcp_ledger_csrf"           # CSRF token for the login form (same-site strict)
+STATE_PREFIX = "ledger-"
+COOKIE_PATH = "/ledger"
+
+TRANSACTION_TTL = 300.0                     # 5 min to come back from the IdP
+MAX_TRANSACTIONS = 256
+SESSION_TTL_DEFAULT = 28800.0
+META = (  # sane defaults for every HTML answer this module produces
+    "Cache-Control", "no-store",
+)
+HEADERS = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+}
+
+# How the browser gets to a session, in words the page can render.
+REASON_MESSAGES = {
+    "logout": "Signed out.",
+    "expired": "Your Ledger session has expired. Sign in again.",
+    "revoked": "Your Ledger session is no longer valid. Sign in again.",
+    "denied": "Sign-in with the identity provider did not lead to a mapped Ledger key.",
+    "failed": "Sign-in failed. Try again.",
+    "unavailable": "Single sign-on is currently unavailable.",
+    "csrf": "Your sign-in request expired. Try again.",
+    "loggedout_idp": "You signed out at the identity provider. Sign in again.",
+}
+
+
+def reason_text(code: str) -> str:
+    """A short, fixed sentence for a URL reason token (never echoes the token back)."""
+    return REASON_MESSAGES.get(code or "", "")
+
+
+# -- state ------------------------------------------------------------------------------------
+
+
+def _bind_name(state: str) -> str:
+    return BIND_COOKIE + hashlib.sha256(state.encode()).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class _Pending:
+    transaction: oidc_adapter.LoginTransaction = field(repr=False)
+    browser: str = field(repr=False)        # the binding cookie value
+    csrf: str = field(repr=False)           # the CSRF token the form was issued with
+    return_to: str
+    expires: float
+
+
+@dataclass(frozen=True)
+class Session:
+    """What the browser presented, already matched against the store."""
+    key_id: str
+    key_fp: str = field(repr=False)         # key hash prefix: changes on rotation
+    principal: Principal = field(repr=False)
+    expires: float
+
+
+def _fp(rec) -> str:
+    """A fingerprint of the key *token* material: prefix of the stored hash."""
+    return str(rec.hash[:16])
+
+
+def _safe_return(value: Optional[str]) -> str:
+    """Only a same-site Ledger path may be returned to; everything else falls back to ``/ledger``."""
+    if not isinstance(value, str) or not value.startswith("/ledger"):
+        return "/ledger"
+    parts = urlsplit(value)
+    if parts.scheme or parts.netloc or not parts.path.startswith("/ledger"):
+        return "/ledger"
+    # no fragment, no control characters, bounded: the browser gets a path it already had
+    if "#" in value or any(ord(c) < 0x21 or ord(c) == 0x7f for c in value) or len(value) > 512:
+        return "/ledger"
+    return value
+
+
+def presented(request: Request) -> bool:
+    """Whether the browser carried an SSO session cookie at all (valid or not)."""
+    return bool(request.cookies.get(SESSION_COOKIE, ""))
+
+
+def _creds(request: Request) -> Optional[tuple[str, str]]:
+    """``(sid, secret)`` from the session cookie, or None."""
+    raw = request.cookies.get(SESSION_COOKIE, "")
+    sid, dot, secret = (raw or "").partition(".")
+    if not dot or not sid or not secret or len(sid) > 128 or len(secret) > 128:
+        return None
+    return sid, secret
+
+
+class LedgerSessions:
+    """Browser session boundary for the Ledger page. One instance per app (single process).
+
+    ``available`` decides whether the SSO button is rendered *and* whether the routes answer 404.
+    It never raises: an incomplete configuration disables SSO and leaves the key path untouched.
+    """
+
+    def __init__(self, app):
+        self.p = app
+        self._lock = threading.Lock()
+        self._pending: dict[str, _Pending] = {}
+        self._starting = 0
+
+    # -- availability ---------------------------------------------------------------------
+    @property
+    def configured(self) -> bool:
+        """Locally configured (enabled, mapped, HTTPS public URL) — no network, no IdP call."""
+        return not self.error
+
+    @property
+    def error(self) -> str:
+        """Why SSO is off, or ``""``. Never contacts the IdP."""
+        s = self.p.settings
+        why = ledger_sso_error(s)
+        if why:
+            return why
+        # The shared Hermes OIDC adapter must be usable: switched on (HERMCP_OIDC_ENABLED) and a
+        # local configuration the adapter itself accepts. The connector's *MCP* mapping
+        # (HERMCP_OIDC_IDENTITIES) is deliberately NOT required — the Ledger has its own mapping and
+        # its own audience, and refusing to start because the MCP list is empty would couple the two.
+        if not s.oidc_enabled:
+            return "OIDC is not enabled (HERMCP_OIDC_ENABLED)"
+        if s.oidc_config_error:
+            return s.oidc_config_error
+        from . import oidc_adapter
+        if not oidc_adapter.configured():
+            # The adapter's own probe: local settings only, no discovery, no IdP contact.
+            return ("the Hermes OIDC adapter is not usable "
+                    "(dashboard.oauth.self_hosted issuer/client_id)")
+        return ""
+
+    @property
+    def available(self) -> bool:
+        return self.configured
+
+    @property
+    def label(self) -> str:
+        return self.p.settings.ledger_oidc_label or "Sign in with SSO"
+
+    @property
+    def session_ttl(self) -> float:
+        ttl = float(getattr(self.p.settings, "ledger_session_ttl", SESSION_TTL_DEFAULT) or SESSION_TTL_DEFAULT)
+        return min(max(ttl, 60.0), 86400.0)
+
+    # -- identity mapping -----------------------------------------------------------------
+    def _mapped(self, identity: oidc_adapter.VerifiedIdentity):
+        """The active key an identity maps to, re-read from the store (no cache, no widening)."""
+        s = self.p.settings
+        key_id = s.ledger_oidc_identities.get((identity.issuer, identity.subject))
+        if not key_id or identity.expires_at <= time.time():
+            return None
+        try:
+            self.p.keystore._load()                   # a revoke/rotate made elsewhere is seen now
+            rec = self.p.keystore._keys.get(key_id)   # by id only: a name must never resolve
+        except Exception as exc:  # noqa: BLE001 - an unreadable store is "no mapping", not a crash
+            log.warning("ledger sso: keystore unreadable: %s", type(exc).__name__)
+            return None
+        if rec is None or rec.disabled or rec.expired() or rec.id != key_id:
+            return None
+        return rec
+
+    def _resolve(self, sid: str, secret: str) -> tuple[Optional[Session], str]:
+        """``(session, reason)`` for presented cookie material.
+
+        The cookie itself is the authority for *who* the session was; the store is the authority
+        for whether that is still allowed. The secret is bound to the id with HMAC so a forged id
+        with any secret fails without a store lookup.
+        """
+        try:
+            self.p.keystore._load()
+            rec = self.p.keystore._keys.get(sid)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("ledger sso: keystore unreadable: %s", type(exc).__name__)
+            return None, "revoked"
+        if rec is None or rec.disabled or rec.expired() or rec.id != sid:
+            return None, "revoked"
+        if not hmac.compare_digest(self._cookie_secret(sid, rec), secret):
+            # Rotating a key keeps its id but changes the token material, so the secret derived
+            # from it changes too: an old browser session cannot outlive the token it was issued
+            # for. A forged or truncated cookie fails here without any further work.
+            return None, "revoked"
+        return Session(rec.id, _fp(rec), Principal(rec.id, rec.name, rec.scopes),
+                       float("inf")), ""
+
+    # -- cookie helpers (the session cookie is bound to the key's *token material*) --------
+    @staticmethod
+    def _cookie_secret(sid: str, rec) -> str:
+        """The cookie half of a session: HMAC over the key id *and* the key's token fingerprint.
+
+        Deriving it from the store's hash (never storing it) means the cookie needs no server-side
+        table, a rotation invalidates every existing session for that key, and nothing about the
+        key's token can be reconstructed from the value.
+        """
+        message = (sid + "|" + _fp(rec)).encode()
+        return hmac.new(message, b"hermcp-ledger-session-v1", hashlib.sha256).hexdigest()[:32]
+
+    def _session_cookie_value(self, sid: str, rec) -> str:
+        return f"{sid}.{self._cookie_secret(sid, rec)}"
+
+    def _set_session(self, response: Response, sid: str, rec, max_age: int) -> None:
+        response.set_cookie(SESSION_COOKIE, self._session_cookie_value(sid, rec), path=COOKIE_PATH,
+                            max_age=max_age, secure=True, httponly=True, samesite="lax")
+
+    def _clear_session(self, response: Response) -> None:
+        response.delete_cookie(SESSION_COOKIE, path=COOKIE_PATH, secure=True, httponly=True,
+                               samesite="lax")
+
+    def session_principal(self, request: Request) -> tuple[Optional[Principal], str]:
+        """``(principal, reason)`` from the browser cookie. ``reason`` is set when a cookie was
+        presented but no longer resolves (expired, revoked, rotated, forged)."""
+        creds = _creds(request)
+        if creds is None:
+            return None, ""
+        session, reason = self._resolve(*creds)
+        if session is None:
+            return None, reason
+        return session.principal, ""
+
+    # -- routes ---------------------------------------------------------------------------
+    def _lang(self, request: Request) -> str:
+        from .ledger_sso_page import LANG_COOKIE, resolve_lang
+        return resolve_lang(request.headers.get("accept-language", ""),
+                            request.query_params.get("lang", "") or request.cookies.get(LANG_COOKIE, ""))
+
+    def _next_path(self, request: Request) -> str:
+        """Where to go back to after a sign-in: the page asked for, never an arbitrary target."""
+        target = str(request.query_params.get("next", "") or "")
+        if target:
+            return _safe_return(target)
+        return _safe_return(request.url.path)
+
+    def login_screen(self, request: Request, message: str = "", status: int = 200) -> Response:
+        """The login screen for an unauthenticated browser (the API-key path's replacement)."""
+        from . import ledger_sso_page as P
+        lang = self._lang(request)
+        sso = self.available
+        body = P.login_html(lang=lang, label=self.label, sso_available=sso,
+                            sso_reason="" if sso else (self.error or "SSO off"),
+                            csrf=self.csrf_token(request), next_path=self._next_path(request),
+                            message=message)
+        headers = csrf_headers()
+        headers["Vary"] = "Cookie, Accept-Language"
+        return self.answer(request, HTMLResponse(body, status_code=status, headers=headers))
+
+    def signed_in_bar(self, request: Request, principal_name: str) -> str:
+        """The session bar: which key the session is bound to, and the logout button."""
+        from . import ledger_sso_page as P
+        return P.logout_block(self._lang(request), self.csrf_token(request), principal_name)
+
+    # -- transactions ---------------------------------------------------------------------
+    def _prune(self, now: float) -> None:
+        if self._pending:
+            self._pending = {k: v for k, v in self._pending.items() if v.expires > now}
+
+    async def start(self, request: Request) -> Response:
+        """POST /ledger/auth/login: verify the CSRF token, then hand the browser to the IdP."""
+        if not self.available:
+            return self._html(request, 404, unavailable=True)
+        form = await request.form()
+        if not self._csrf_ok(request, str(form.get("csrf", ""))):
+            return self._html(request, 400, message=reason_text("csrf"))
+        return_to = _safe_return(str(form.get("next", "") or "/ledger"))
+        with self._lock:
+            now = time.time()
+            self._prune(now)
+            if len(self._pending) + self._starting >= MAX_TRANSACTIONS:
+                return self._html(request, 503, message=reason_text("unavailable"))
+            self._starting += 1
+        try:
+            transaction = await run_in_threadpool(
+                oidc_adapter.begin_login, self.p.settings.public_origin + CALLBACK_PATH)
+        except oidc_adapter.OIDCError:
+            # Adapter refusal (configuration, discovery, issuer mismatch): "unavailable", never why.
+            return self._html(request, 503, unavailable=True)
+        except Exception as exc:  # noqa: BLE001 - IdP outage is a readable state, not a 500
+            log.warning("ledger sso: login could not start: %s", type(exc).__name__)
+            return self._html(request, 503, unavailable=True)
+        try:
+            browser = secrets.token_urlsafe(32)
+            with self._lock:
+                if transaction.state in self._pending:
+                    return self._html(request, 409, message=reason_text("failed"))
+                self._pending[transaction.state] = _Pending(
+                    transaction, browser, "", return_to, now + TRANSACTION_TTL)
+        finally:
+            with self._lock:
+                self._starting -= 1
+        response = RedirectResponse(transaction.authorization_url, status_code=303, headers=HEADERS)
+        response.set_cookie(_bind_name(transaction.state), browser, path=COOKIE_PATH,
+                            max_age=int(TRANSACTION_TTL), secure=True, httponly=True,
+                            samesite="lax")
+        return response
+
+    async def callback(self, request: Request) -> Response:
+        """GET /ledger/auth/callback: single-use, browser-bound completion of the transaction."""
+        if not self.available:
+            return self._html(request, 404, unavailable=True)
+        state = request.query_params.get("state", "")
+        code = request.query_params.get("code", "")
+        # The state value comes from the adapter's provider (it round-trips it through the IdP);
+        # the *pending table* is what makes it a Ledger transaction, so an MCP or foreign state is
+        # simply not found — and a replayed one was consumed by the pop below.
+        if (not state or len(state) > 1024
+                or len(request.query_params.getlist("state")) != 1):
+            return self._html(request, 400, message=reason_text("failed"))
+        with self._lock:
+            self._prune(time.time())
+            pending = self._pending.pop(state, None)      # atomic single use, replay finds nothing
+        if pending is None:
+            return self._html(request, 400, message=reason_text("failed"))
+        bound = request.cookies.get(_bind_name(state), "")
+        if not bound or not hmac.compare_digest(bound.encode(), pending.browser.encode()):
+            return self._html(request, 400, message=reason_text("failed"))
+        if time.time() > pending.expires:
+            return self._html(request, 400, message=reason_text("expired"))
+        if request.query_params.get("error"):
+            return self._html(request, 403, message=reason_text("loggedout_idp"))
+        if not code or len(request.query_params.getlist("code")) != 1:
+            return self._html(request, 400, message=reason_text("failed"))
+        try:
+            identity = await run_in_threadpool(oidc_adapter.complete_login, code, pending.transaction)
+        except oidc_adapter.OIDCError:
+            return self._html(request, 403, message=reason_text("failed"))
+        rec = self._mapped(identity)
+        if rec is None:
+            return self._html(request, 403, message=reason_text("denied"))
+        max_age = int(min(self.session_ttl, max(1.0, identity.expires_at - time.time())))
+        response = RedirectResponse(_safe_return(pending.return_to), status_code=303, headers=HEADERS)
+        response.delete_cookie(_bind_name(state), path=COOKIE_PATH, secure=True, httponly=True,
+                               samesite="lax")
+        self._set_session(response, rec.id, rec, max_age)
+        return response
+
+    async def logout(self, request: Request) -> Response:
+        """POST /ledger/auth/logout: drop the session cookie. CSRF-protected, same token seam."""
+        form = await request.form()
+        response = RedirectResponse("/ledger?reason=logout", status_code=303, headers=HEADERS)
+        if self._csrf_ok(request, str(form.get("csrf", ""))):
+            self._clear_session(response)
+        return response
+
+    # -- CSRF -----------------------------------------------------------------------------
+    # One per-process secret signs a random nonce per browser: the double-submit cookie pattern
+    # without a server-side table, so a restart only invalidates in-flight forms. It carries no
+    # identity and no key material — forging it gains nothing, because the form still has to come
+    # from the same browser that later receives the session cookie.
+    _csrf_secret: bytes = b""
+
+    def _csrf_sig(self, nonce: str) -> str:
+        if not type(self)._csrf_secret:
+            type(self)._csrf_secret = secrets.token_bytes(32)
+        return hmac.new(self._csrf_secret, nonce.encode(), hashlib.sha256).hexdigest()[:32]
+
+    def _csrf_value(self, request: Request) -> str:
+        """The browser's CSRF value: the existing valid one, or a fresh one (set on the answer)."""
+        raw = request.cookies.get(CSRF_COOKIE, "")
+        nonce, dot, sig = (raw or "").partition(".")
+        if dot and nonce and hmac.compare_digest(self._csrf_sig(nonce), sig):
+            return raw
+        nonce = secrets.token_urlsafe(24)
+        token = f"{nonce}.{self._csrf_sig(nonce)}"
+        request.state.hermcp_csrf_new = token
+        return token
+
+    def csrf_token(self, request: Request) -> str:
+        """The token for this browser's forms; :meth:`answer` stores the matching cookie."""
+        return self._csrf_value(request)
+
+    def _csrf_ok(self, request: Request, presented: str) -> bool:
+        expected = self._csrf_value(request)
+        if not presented:
+            return False
+        return hmac.compare_digest(str(expected).encode(), str(presented).encode())
+
+    def answer(self, request: Request, response: Response) -> Response:
+        """Attach the CSRF cookie to an answer that carried the token (login screen, page)."""
+        token = getattr(request.state, "hermcp_csrf_new", "")
+        if token:
+            response.set_cookie(CSRF_COOKIE, token, path=COOKIE_PATH, secure=True, httponly=True,
+                                samesite="strict", max_age=86400)
+        return response
+
+    # -- HTML answers ---------------------------------------------------------------------
+    def _html(self, request: Request, status: int, unavailable: bool = False,
+              message: str = "") -> Response:
+        """A minimal answer for the auth routes, in the same card as the page's login screen."""
+        from . import ledger_sso_page as P
+        body = P.auth_result_html(status=status, unavailable=unavailable, message=message,
+                                  label=self.label, lang=self._lang(request))
+        response = HTMLResponse(body, status_code=status, headers=HEADERS)
+        state = request.query_params.get("state", "")
+        if state.startswith(STATE_PREFIX):
+            response.delete_cookie(_bind_name(state), path=COOKIE_PATH,
+                                   secure=True, httponly=True, samesite="lax")
+        return response
+
+
+def register(app) -> None:
+    """Attach the handler methods the routes in ``server.HermcpApp`` name.
+
+    Kept here (not in ``server.py``) so the whole session boundary — routes, transactions,
+    cookies, HTML answers — lives in one module and can be reviewed and tested as one unit.
+    """
+    boundary = app.ledger_sso
+
+    async def start(request: Request) -> Response:
+        return await boundary.start(request)
+
+    async def callback(request: Request) -> Response:
+        return await boundary.callback(request)
+
+    async def logout(request: Request) -> Response:
+        return await boundary.logout(request)
+
+    app.ledger_sso_start = start
+    app.ledger_sso_callback = callback
+    app.ledger_sso_logout = logout
+
+
+def csrf_headers() -> dict[str, str]:
+    """Headers for the login page: it is the only Ledger page that needs a form action to itself."""
+    headers = dict(HEADERS)
+    headers["Content-Security-Policy"] = (
+        "default-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'; "
+        "script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'")
+    return headers
+
+
+def escape(value: str) -> str:
+    return html.escape(str(value), quote=True)

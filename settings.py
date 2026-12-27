@@ -138,6 +138,13 @@ class Settings:
     ledger_runs_limit: int = 10      # per-list override for the run lists (failed/interrupted runs)
     ledger_desktop_url: str = ""     # template with {session_id}/{profile} for the "In Desktop-App" button
     ledger_web_url: str = ""         # template with {session_id}/{profile} for the "In Web-App" button
+    # -- Ledger browser SSO (#206): opt-in, off by default, on top of the MCP OIDC adapter (#120) --
+    ledger_sso_enabled: bool = False  # HERMCP_LEDGER_SSO: offer browser sign-in on the Ledger page
+    ledger_oidc_identities: dict[tuple[str, str], str] = field(default_factory=dict, repr=False)
+    ledger_oidc_identities_error: str = ""
+    ledger_oidc_label: str = "Sign in with SSO"   # bounded, escaped display text only
+    ledger_session_ttl: float = 28800.0  # browser session lifetime in seconds (8 h); never beyond the key
+
     # "Ask Claude": a template with {prompt}. `claude` is the documented default web entry point;
     # the Desktop scheme differs per install, so it is only a template and has no default.
     ledger_ask_claude_url: str = "https://claude.ai/new?q={prompt}"
@@ -303,10 +310,19 @@ def proxy_errors(s: "Settings") -> list[str]:
 
 
 def ledger_errors(s: "Settings") -> list[str]:
-    """One readable line per invalid Ledger setting (empty list = fine)."""
-    if s.ledger_auth not in LEDGER_AUTH_MODES:
-        return [f"HERMCP_LEDGER_AUTH must be one of {list(LEDGER_AUTH_MODES)}, got {s.ledger_auth!r}"]
-    return []
+    """One readable line per invalid Ledger setting (empty list = fine).
+
+    ``HERMCP_LEDGER_AUTH`` is checked whenever it is set: a typo there would otherwise fall back to
+    ``key``/``none`` silently, and the whole point of validating it is that an unknown value is a
+    config error rather than a quieter mode. The SSO label is the Ledger page's own display text and
+    is checked only when the page exists, so a leftover value cannot stop a plain ``serve``.
+    """
+    auth = getattr(s, "ledger_auth", "key")
+    if auth not in LEDGER_AUTH_MODES:
+        return [f"HERMCP_LEDGER_AUTH must be one of {list(LEDGER_AUTH_MODES)}, got {auth!r}"]
+    if not getattr(s, "ledger", False):
+        return []
+    return _oidc_label_errors(getattr(s, "ledger_oidc_label", "") or "")
 
 
 def approvals_enabled(s: "Settings") -> bool:
@@ -359,6 +375,17 @@ def ignored_profiles() -> set[str]:
     return set(load_settings(strict=False).profiles_ignore)
 
 
+# The adapter's own endpoint check allows HTTPS or loopback; the mapping follows it, so an HTTP
+# loopback issuer (development, the synthetic test IdP) is valid and nothing else HTTP is.
+_ISSUER_SCHEMES = ("https", "http")
+
+
+def _issuer_is_loopback(issuer: str) -> bool:
+    from urllib.parse import urlsplit as _split
+    host = (_split(issuer).hostname or "").lower()
+    return host in {"localhost", "127.0.0.1", "::1"}
+
+
 def _oidc_identities(raw: str) -> dict[tuple[str, str], str]:
     """Parse explicit issuer/subject/key-ID bindings; reject ambiguity and invalid entries."""
     from urllib.parse import urlsplit
@@ -376,9 +403,12 @@ def _oidc_identities(raw: str) -> dict[tuple[str, str], str]:
         if any(not isinstance(v, str) or not v.strip() for v in (issuer, subject, key_id)):
             raise ValueError("OIDC identity mapping values must be nonempty strings")
         parsed = urlsplit(issuer)
-        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+        if (parsed.scheme not in _ISSUER_SCHEMES or not parsed.hostname
+                or parsed.username is not None
                 or parsed.password is not None or parsed.query or parsed.fragment
                 or any(c.isspace() or c == "\\" for c in issuer)):
+            raise ValueError("OIDC identity mapping requires an HTTPS issuer")
+        if parsed.scheme == "http" and not _issuer_is_loopback(issuer):
             raise ValueError("OIDC identity mapping requires an HTTPS issuer")
         identity = (issuer, subject)
         if identity in result:
@@ -405,6 +435,72 @@ def oidc_error(s: Settings) -> str:
     except ValueError:
         return "OIDC requires an explicit HTTPS HERMCP_PUBLIC_URL"
     return ""
+
+
+def _ledger_oidc_identities(raw: str) -> dict[tuple[str, str], str]:
+    """``HERMCP_LEDGER_OIDC_IDENTITIES``: same shape as the MCP mapping, own setting.
+
+    The Ledger mapping is deliberately separate (#206): a browser session on the situation page
+    and an MCP OAuth client consent are different audiences, so one list cannot grant both.
+    """
+    return _oidc_identities(raw)
+
+
+def _ledger_session_ttl(raw: str) -> float:
+    """``HERMCP_LEDGER_SESSION_TTL`` in seconds, bounded to 60 s .. 24 h (default 8 h)."""
+    try:
+        value = float((raw or "").strip() or 28800)
+    except ValueError:
+        log.warning("HERMCP_LEDGER_SESSION_TTL: %r is not a number; using 28800", raw)
+        return 28800.0
+    if not 60 <= value <= 86400:
+        log.warning("HERMCP_LEDGER_SESSION_TTL: %r is outside 60..86400; using 28800", raw)
+        return 28800.0
+    return value
+
+
+def ledger_sso_error(s: Settings) -> str:
+    """Why browser SSO on the Ledger page is off (``""`` = usable), never raising.
+
+    An incomplete optional configuration disables SSO only: the configured API-key path stays
+    available, exactly as before this setting existed.
+    """
+    if not s.ledger or not s.ledger_sso_enabled:
+        return ""
+    if s.ledger_auth == "none":
+        return "HERMCP_LEDGER_SSO needs HERMCP_LEDGER_AUTH=key (SSO is not a replacement for auth=none)"
+    if not s.oidc_enabled:
+        return "OIDC is not enabled (HERMCP_OIDC_ENABLED)"
+    if s.ledger_oidc_identities_error:
+        return s.ledger_oidc_identities_error
+    if not s.ledger_oidc_identities:
+        return "HERMCP_LEDGER_OIDC_IDENTITIES is missing or empty"
+    from urllib.parse import urlsplit
+    try:
+        origin = urlsplit(s.public_origin)
+    except ValueError:
+        origin = None
+    if (origin is None or origin.scheme != "https" or not origin.hostname
+            or origin.username is not None or origin.password is not None
+            or any(c.isspace() or c == "\\" for c in s.public_origin)):
+        return "Ledger SSO requires an explicit HTTPS HERMCP_PUBLIC_URL"
+    return ""
+
+
+OIDC_LABEL_MAX = 60
+
+
+def _oidc_label_errors(label: str) -> list[str]:
+    """The configured display label is display text only: bounded, no controls, no markup."""
+    if not isinstance(label, str) or not label.strip():
+        return ["HERMCP_OIDC_LABEL must be a nonempty label"]
+    if len(label) > OIDC_LABEL_MAX:
+        return [f"HERMCP_OIDC_LABEL is longer than {OIDC_LABEL_MAX} characters"]
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in label):
+        return ["HERMCP_OIDC_LABEL contains control characters"]
+    if any(c in "<>&\"'`" for c in label):
+        return ["HERMCP_OIDC_LABEL must not contain markup characters"]
+    return []
 
 
 DEFAULT_REDIRECTS = [
@@ -493,6 +589,9 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
         ledger_cache_ttl=max(0.0, float(g("HERMCP_LEDGER_CACHE_TTL", "8"))),
         ledger_cache_max=_ledger_cache_max(g("HERMCP_LEDGER_CACHE_MAX")),
         ledger_view_key=g("HERMCP_LEDGER_VIEW_KEY", "").strip(),
+        ledger_sso_enabled=g("HERMCP_LEDGER_SSO", "").lower() in ("1", "true", "yes", "on"),
+        ledger_oidc_label=(g("HERMCP_OIDC_LABEL", "").strip() or "Sign in with SSO"),
+        ledger_session_ttl=_ledger_session_ttl(g("HERMCP_LEDGER_SESSION_TTL")),
         ledger_list_limit=default_limit,
         ledger_cron_limit=_ledger_limit(g("HERMCP_LEDGER_CRON_LIMIT"), default_limit,
                                         "HERMCP_LEDGER_CRON_LIMIT"),
@@ -513,6 +612,11 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
         except (ValueError, TypeError):
             # Do not log raw configuration, which may contain personal identity information.
             s.oidc_config_error = "Invalid HERMCP_OIDC_IDENTITIES"
+        try:
+            s.ledger_oidc_identities = _ledger_oidc_identities(g("HERMCP_LEDGER_OIDC_IDENTITIES", ""))
+        except (ValueError, TypeError):
+            # Same reason as above: the raw value may carry personal identity information.
+            s.ledger_oidc_identities_error = "Invalid HERMCP_LEDGER_OIDC_IDENTITIES"
     bad = scope_errors(s) + ledger_errors(s) + proxy_errors(s)
     if bad:
         if strict:

@@ -4,6 +4,12 @@ H.E.R.MCP's user-visible milestones, grouped by the week they **landed** in the 
 
 For the original detailed chronology, fixes, tests and commit-level links, see the preserved [pre-0.2.0 change history](docs/CHANGELOG-pre-0.2.0.md). This summary does not remove that information.
 
+## [Unreleased]
+
+### Added
+
+- Optional browser sign-in for the Ledger (`HERMCP_LEDGER_SSO`): a separate, short-lived, opaque read-only session cookie, issued after the shared Hermes OIDC adapter verifies the identity and a configured `HERMCP_LEDGER_OIDC_IDENTITIES` entry maps it to an active key by ID. The API-key path, `HERMCP_LEDGER_AUTH=none` and every existing deployment behave exactly as before; nothing new is on unless the setting is. The session is revalidated against the key store on every request (revoke, expiry and rotation end it; a scope change is picked up), carries only the mapped key's scopes, never contains the key's token, and shares no cookie, state space or mapping with the MCP OAuth flow. The login screen follows the shared GDev login pattern (explicit API-key form, `or` separator, optional SSO button), with a bounded `HERMCP_OIDC_LABEL` and English/German text ([#206](https://github.com/HearthCore/hermcp/issues/206)).
+
 ## [0.2.2] - 2026-12-27
 
 Hardening release. Four things can need action: list extra systemd units in `HERMCP_OPS_UNITS`; open a Ledger without login by a local address or add its name to `HERMCP_ALLOWED_HOSTS`; give `tools_enable` of powerful toolsets to an admin key; and, for the new native clarification controls, grant the explicit `clarify` scope where question text is needed.
@@ -15,6 +21,14 @@ Hardening release. Four things can need action: list extra systemd units in `HER
 - **Clarification lifecycle events:** `hermes.clarify.requested`, `.answered`, `.skipped`, `.expired`, `.cancelled`, ids-only payloads with the verified origin chain, addressable by `clarify_request` (one clarification) or `session_source` (any clarification raised inside a native session chain). Each transition is claimed once in the Ledger, so re-observation and restarts cannot redeliver it.
 - **Verified origin chain:** each clarification reports its root, verified delegating parents (native `_delegate_from` markers) and leaf run/session; unproven ancestors are only ever hints (`verified: false`). See [clarify controls](docs/clarify-controls.md) for the evidence-based compatibility matrix.
 - **Documentation ([#218](https://github.com/HearthCore/hermcp/pull/218)):** the development guide states the Hermes Agent test target (current upstream main).
+
+### Changed
+
+- **Breaking:** `secret_set` stores credential names (`…_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PAT`) for a `write` key; other names and `${VAR}` values need admin. Names that control sign-in, connections or execution are set on the host only, and a value is one line without control characters.
+
+### Fixed
+
+- The Ledger login screen replaces the previous 401 paragraph: an unauthenticated page now shows the key form (and the SSO button when configured) instead of a one-line hint. The exchange it produces is unchanged — the key still becomes the same HttpOnly `hermcp_ledger` cookie, and unauthenticated responses stay `401`.
 
 ### Changed
 
