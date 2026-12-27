@@ -136,7 +136,7 @@ def test_every_call_in_a_batch_counts_against_the_budget(home):
 
 
 # -- ledger host check ---------------------------------------------------------------------------
-@pytest.mark.parametrize("host,status", [("127.0.0.1:9230", 200), ("localhost", 200), ("192.168.1.5:9230", 200),
+@pytest.mark.parametrize("host,status", [("127.0.0.1:9230", 200), ("localhost", 200), ("10.0.0.10:9230", 200),
                                          ("[::1]:9230", 200), ("ledger.example", 200), ("evil.example", 403),
                                          ("8.8.8.8", 403)])
 def test_ledger_without_login_answers_only_local_and_configured_hosts(home, host, status):

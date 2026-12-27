@@ -213,7 +213,7 @@ def cron_create(ctx, schedule, prompt=None, paused=False, **opts):
     add_opts(argv, name=opts.get("name"), deliver=opts.get("deliver"), failure_deliver=opts.get("failure_deliver"),
              repeat=opts.get("repeat"), skill=opts.get("skills"), script=opts.get("script"),
              no_agent=opts.get("no_agent"), workdir=opts.get("workdir"), paused=paused)
-    # Positionals go last, behind `--`: a prompt such as "--workdir=/root" stays a prompt.
+    # Positionals go last, behind `--`: a prompt such as "--workdir=/srv/workdir" stays a prompt.
     argv += ["--", schedule] + ([prompt] if prompt else [])
     return run_write(ctx, "create cron job", argv)
 
