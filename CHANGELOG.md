@@ -4,7 +4,9 @@ H.E.R.MCP's user-visible milestones, grouped by the week they **landed** in the 
 
 For the original detailed chronology, fixes, tests and commit-level links, see the preserved [pre-0.2.0 change history](docs/CHANGELOG-pre-0.2.0.md). This summary does not remove that information.
 
-## [Unreleased]
+## [0.2.2] - 2026-12-27
+
+Hardening release. Four things can need action: list extra systemd units in `HERMCP_OPS_UNITS`; open a Ledger without login by a local address or add its name to `HERMCP_ALLOWED_HOSTS`; give `tools_enable` of powerful toolsets to an admin key; and, for the new native clarification controls, grant the explicit `clarify` scope where question text is needed.
 
 ### Added
 
@@ -12,18 +14,7 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 - **Clarification controls (#205):** `clarify_pending` and `clarify_answer` discover and answer the native Hermes `clarify` of an existing run — an answer to a question, never an approval. The answer forwards to the generation-bound `POST /v1/runs/{id}/clarify` control for the exact run, prompt identity and execution generation; the turn that asked resumes once, no new turn starts, and every non-success is typed (`stale`, `expired`, `unsupported`, `error`) with a readback. Discovery rides the existing views (`chat_run_status.clarifications`, `approvals_pending.pending_clarifications`). Question and option text need the new explicit `clarify` scope; `approvals` alone shows ids and state.
 - **Clarification lifecycle events:** `hermes.clarify.requested`, `.answered`, `.skipped`, `.expired`, `.cancelled`, ids-only payloads with the verified origin chain, addressable by `clarify_request` (one clarification) or `session_source` (any clarification raised inside a native session chain). Each transition is claimed once in the Ledger, so re-observation and restarts cannot redeliver it.
 - **Verified origin chain:** each clarification reports its root, verified delegating parents (native `_delegate_from` markers) and leaf run/session; unproven ancestors are only ever hints (`verified: false`). See [clarify controls](docs/clarify-controls.md) for the evidence-based compatibility matrix.
-
-### Documentation
-
-- [Clarification controls](docs/clarify-controls.md): control contract, JSON and human-readable examples, compatibility matrix, limitations.
-
-### Changed
-
-- **Breaking:** `secret_set` stores credential names (`…_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PAT`) for a `write` key; other names and `${VAR}` values need admin. Names that control sign-in, connections or execution are set on the host only, and a value is one line without control characters.
-
-## [0.2.2] - 2026-12-27
-
-Hardening release. Three things can need action: list extra systemd units in `HERMCP_OPS_UNITS`; open a Ledger without login by a local address or add its name to `HERMCP_ALLOWED_HOSTS`; give `tools_enable` of powerful toolsets to an admin key.
+- **Documentation ([#218](https://github.com/HearthCore/hermcp/pull/218)):** the development guide states the Hermes Agent test target (current upstream main).
 
 ### Changed
 
@@ -32,6 +23,8 @@ Hardening release. Three things can need action: list extra systemd units in `HE
 - **Breaking:** with `HERMCP_LEDGER_AUTH=none` the Ledger checks the `Host` header ([#211](https://github.com/HearthCore/hermcp/issues/211), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
 - JSON-RPC batches are capped at `HERMCP_MAX_BATCH` (default 20) and every call in a batch counts against the key's budget ([#209](https://github.com/HearthCore/hermcp/issues/209), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
 - OAuth endpoints cap body sizes, request rates and pending authorizations; unused client registrations expire ([#212](https://github.com/HearthCore/hermcp/issues/212), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
+- **Breaking:** `secret_set` stores credential names (`…_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PAT`) for a `write` key; other names and `${VAR}` values need admin. Names that control sign-in, connections or execution are set on the host only, and a value is one line without control characters ([#219](https://github.com/HearthCore/hermcp/pull/219)).
+- **Pre-push hook identity checks ([#220](https://github.com/HearthCore/hermcp/pull/220), [#223](https://github.com/HearthCore/hermcp/pull/223), [#225](https://github.com/HearthCore/hermcp/pull/225)):** the commit-identity scanner no longer trips on non-secret example literals, accepts one bounded plus-address family of bot identities, and lets a tag-free template approve the bare bot address. Author and committer must still be the bot identity.
 
 ### Fixed
 
@@ -39,6 +32,16 @@ Hardening release. Three things can need action: list extra systemd units in `HE
 - The Ledger session view lists runs only with the `inbox` toolset ([#213](https://github.com/HearthCore/hermcp/issues/213), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
 - OAuth token and client stores are locked across processes, and a refresh token used again after a retry window revokes that login ([#214](https://github.com/HearthCore/hermcp/issues/214), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
 - Wrongly typed `events/subscribe` parameters answer with invalid-params ([#216](https://github.com/HearthCore/hermcp/issues/216), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
+
+### Documentation
+
+- [Clarification controls](docs/clarify-controls.md): control contract, JSON and human-readable examples, compatibility matrix, limitations.
+
+### Limits of this release
+
+- **Waiter-level exact-once is verified:** a real native waiter in an isolated `HERMES_HOME` receives the answer once and re-delivery settles as already resolved.
+- **The HTTP transport hop and scope enforcement are fixture-only:** the real HTTP hop and `SessionAuthority` scope enforcement are covered by fixtures and fake-gateway tests, not by a live end-to-end run against a real gateway.
+- **Answer authorization is outside the `clarify` scope:** the `clarify` scope governs the question text. Answer authorization is separate and is not covered by it. Review the current scopes before enabling. A tighter answer-scope policy is follow-up work, not part of this release.
 
 ## [0.2.1] - 2026-12-26
 
