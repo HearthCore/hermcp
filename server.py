@@ -221,6 +221,16 @@ class HermcpApp:
 
     @contextlib.asynccontextmanager
     async def _lifespan(self, _app):
+        # Publish this process's Ledger projections for the read-only bridge (``ledger_bridge``).
+        # The dashboard plugin route runs in the gateway's interpreter and cannot see this
+        # process's memory; the bridge is the only supported way for it to ask. Publishing here
+        # means the projection exists exactly while this server serves, and never before it.
+        from . import ledger_bridge
+        if self.settings.ledger:
+            path = ledger_bridge.start(self.settings.data)
+            if path is None:
+                log.warning("ledger: read-only bridge unavailable; the dashboard route will "
+                            "refuse rather than guess")
         task = asyncio.create_task(self.watcher.run(), name="hermcp-run-watcher") if self.watcher else None
         stop_events = asyncio.Event()
         delivery_task = (asyncio.create_task(self.delivery_worker.run(stop_events), name="hermcp-mcp-events")
