@@ -117,6 +117,31 @@ def test_every_section_answers_for_a_full_key(make, monkeypatch):  # noqa: F811
     assert (card["card_id"], card["status"]) == ("t_1", "running") and out["kanban"]["open"] == 1
 
 
+def test_hidden_cards_is_per_workstream_not_carried_over(make, monkeypatch):  # noqa: F811
+    """A count belongs to the workstream it came from (#235 QA F1).
+
+    The counter is per workstream in the code. This pins the invariant for both orders, so a future edit that
+    moves it back outside the loop fails here regardless of how `ws_overview` happens to sort the two rows.
+    """
+    monkeypatch.setenv("FAKE_HERMES_REPLY", json.dumps([MINE]))
+    app = make()
+    _, token = app.key(access="read")
+    key = app.ks.authenticate(token)
+    box = get_inbox(app.settings)
+    for ws in ("ws-leftover", "ws-clean"):
+        box.ws_open(ws, key.id, key.name)
+    box.ws_bind("ws-leftover", key.id, "card", "t_unlistable", scope="default", board="default")
+    box.ws_bind("ws-clean", key.id, "card", "t_mine", scope="default", board="default")
+    out = board(app, token)
+    by_id = {w["id"]: w for w in out["workstreams"]}
+    assert by_id["ws-leftover"]["hidden_cards"] == 1 and by_id["ws-leftover"]["cards"] == []
+    assert "hidden_cards" not in by_id["ws-clean"], by_id["ws-clean"]      # the count must not carry over
+    assert [c["card_id"] for c in by_id["ws-clean"]["cards"]] == ["t_mine"]
+    # exactly one workstream reports a count, whichever one `ws_overview` lists first
+    assert [w["id"] for w in out["workstreams"] if w.get("hidden_cards")] == ["ws-leftover"]
+    assert "t_unlistable" not in json.dumps(out)
+
+
 def test_a_card_the_key_cannot_list_is_counted_not_named(make, monkeypatch):  # noqa: F811
     """No row is invented for a member card this key cannot see: a bare id is still foreign card data."""
     monkeypatch.setenv("FAKE_HERMES_REPLY", json.dumps([{"id": "t_1", "title": "Fix login", "status": "running"}]))

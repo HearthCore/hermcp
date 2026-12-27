@@ -24,6 +24,9 @@ The view reads once when it opens and again on "Refresh". It does not poll. One 
 
 - **Profile list** — `_allowed_profiles()` is the one place that decides which profiles exist for this key; a name outside `scopes.profiles` never enters the profile list, the session scan or the bot-chat scan.
 - **Kanban rows** — every card row (the board section and the workstream members) passes `_in_scope()`, which drops a row whose `assignee` the key may not see. A foreign card is dropped, never copied with its title, id or board. `open` and `by_status` are recomputed from the kept rows.
+- **Workstream cards** — a member card this key could not list is not named at all; the workstream reports `hidden_cards` with the count instead. The count is per workstream, so it never moves onto a different one.
+
+`hidden` lists whole sections the key may not read. `hidden_cards` is narrower: a count of member cards inside a section the key *can* read, named nowhere.
 
 Each delegated tool enforces its own scope too (`kanban_list` forces `--assignee` per profile, `agents_live` narrows to the key's profiles, `sessions_list` takes the profile it was handed). The tests in `tests/test_workboard.py` cover a pinned restricted key: the foreign card is absent, the foreign profile is absent from `profiles`/`sessions`/`bot_chats`, a second restricted profile is not reachable through the `board` argument, and an admin key still sees everything.
 

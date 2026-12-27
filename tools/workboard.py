@@ -157,9 +157,9 @@ def _workstreams(src: _Sections) -> list[dict]:
         for t in _in_scope(ctx, (res or {}).get("tasks", [])):   # same scope gate as the kanban section
             cards[(board, t.get("id"))] = _card_row(t, board)
     out = []
-    hidden_cards = 0
     for w in found:
         row: dict[str, Any] = {"id": w["id"], "last_seen": w["last_seen"], "runs": [], "cards": []}
+        hidden_cards = 0                                      # per workstream: a member card this key could not list
         for m in w["members"]:
             if m["kind"] == "run" and runs_on and ctx.principal.scopes.profile_allowed(m["profile"] or m["scope"]):
                 row["runs"].append({"run_id": m["ref"], "profile": m["profile"] or m["scope"],
@@ -174,7 +174,6 @@ def _workstreams(src: _Sections) -> list[dict]:
                     row["cards"].append(hit)
         if hidden_cards:
             row["hidden_cards"] = hidden_cards                 # counted, never named
-            hidden_cards = 0
         if row["runs"] or row["cards"] or row.get("hidden_cards"):
             out.append(row)
     return out
