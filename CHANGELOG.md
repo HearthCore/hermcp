@@ -6,6 +6,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `secret_set` stores credential names (`…_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PAT`) for a `write` key; other names and `${VAR}` values need admin. Names that control sign-in, connections or execution are set on the host only, and a value is one line without control characters.
+
 ## [0.2.2] - 2026-12-27
 
 Hardening release. Three things can need action: list extra systemd units in `HERMCP_OPS_UNITS`; open a Ledger without login by a local address or add its name to `HERMCP_ALLOWED_HOSTS`; give `tools_enable` of powerful toolsets to an admin key.

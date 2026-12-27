@@ -24,7 +24,7 @@ worst one request already in flight is served from the old view.
 | `profiles` | list or `*` | Which Hermes profiles the key may touch. A key pinned to one profile cannot mutate global state. |
 | `deny_tools` | list | Explicit per-tool blocklist, wins over everything. |
 | `approvals` | bool | Approval content: the approval tools and every approval row in the inbox, runs, status, ledger and approval events. **Never implied by `*`** — must be set explicitly. |
-| `secrets_write` | bool | Write-only secret tools (`secret_set`, …). Also never implied. |
+| `secrets_write` | bool | Write-only secret tools (`secret_set`, …). Also never implied. A `write` key may set credential names (`…_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PAT`), other names need `admin`; names that control sign-in, connections or execution (`HERMES_DASHBOARD_*`, `HERMCP_*`, `HERMES_API_*`, `API_SERVER_*`, `PATH`, …) are set on the host only. |
 | `dangerous` | bool | Exfiltration / irreversible tools (`memory_reset`, `profiles_delete`). Denied by default, **not even `admin` + `*` unlocks them** — set it explicitly (`--allow-dangerous`). |
 | `inbox_push` | bool | Deliver events into the inbox (`inbox_push`, `POST /inbox`). **Never implied** by `*` or `admin` — set it explicitly (`--inbox-push`). |
 | `approvals_always` | bool | Answer an approval with `always` (permanent rule rewrite for that pattern). **Never implied** by `*` or `admin`: needs `access=admin` **and** this flag (`--approvals-always`); every grant is audited. |

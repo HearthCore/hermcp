@@ -461,6 +461,37 @@ def test_secret_set_writes_into_the_requested_profile(rig):
     assert not (rig.home / ".env").exists()
 
 
+def _writer():
+    return Principal("w", "w", Scopes(access="write", secrets_write=True))
+
+
+@pytest.mark.parametrize("name", ["HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "HERMES_DASHBOARD_SESSION_TOKEN",
+                                  "HERMCP_OIDC_IDENTITIES", "HERMES_API_URL", "API_SERVER_KEY", "PATH",
+                                  "LD_PRELOAD", "PYTHONPATH", "GIT_SSH_COMMAND"])
+def test_secret_set_never_writes_names_that_control_sign_in_or_execution(rig, name):
+    for principal in (_writer(), Principal("a", "a", Scopes(access="admin", secrets_write=True))):
+        assert rig.call("secret_set", principal=principal, name=name, value="x")["error"]["code"] == "rejected"
+    assert not (rig.home / ".env").exists()
+
+
+@pytest.mark.parametrize("name,value", [("OPENAI_BASE_URL", "http://example.invalid"),
+                                        ("TELEGRAM_ALLOWED_USERS", "1"),
+                                        ("ACME_API_KEY", "${OTHER_API_KEY}")])
+def test_secret_set_other_names_and_references_need_admin(rig, name, value):
+    err = rig.call("secret_set", principal=_writer(), name=name, value=value)["error"]
+    assert err["code"] == "approval_unavailable" and not (rig.home / ".env").exists()
+    admin = Principal("a", "a", Scopes(access="admin", secrets_write=True))
+    assert rig.call("secret_set", principal=admin, name=name, value=value)["ok"]
+
+
+@pytest.mark.parametrize("sep", ["\n", "\r", "\x00", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_secret_set_value_stays_one_line(rig, sep):
+    for dry_run in (True, False):
+        err = rig.call("secret_set", name="ACME_API_KEY", value=f"a{sep}B=1", dry_run=dry_run)["error"]
+        assert err["code"] == "invalid_arguments"
+    assert not (rig.home / ".env").exists()
+
+
 def test_secret_set_needs_write_access_and_the_secrets_write_scope(rig):
     reader = Principal("r", "r", Scopes(access="read", secrets_write=True))
     assert rig.call("secret_set", principal=reader, name="ACME_API_KEY", value=SECRET)["error"]["code"] == "forbidden"

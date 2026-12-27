@@ -14,6 +14,7 @@ from pathlib import Path
 
 import conftest
 from conftest import tracked_files
+from hermcp import config_policy
 from hermcp.settings import PKG_DIR, env_file, load_settings
 
 
@@ -38,6 +39,8 @@ def test_every_host_setting_the_product_reads_is_blanked():
     read = set(re.findall(r'"((?:HERMCP|HERMES)_[A-Z0-9_]+)"', inspect.getsource(load_settings)))
     assert {"HERMCP_HOST", "HERMES_API_URL"} <= read, "the source scan found no settings — did load_settings move?"
     ignored = {"HERMES_HOME", "HERMES_DISABLE_LAZY_INSTALLS"}
+    # secret_set refuses to write these names; it never reads them.
+    ignored |= config_policy.ENV_RESERVED | set(config_policy.ENV_RESERVED_PREFIXES)
     foreign = {n for n in _env_names_read_by_the_product() if not n.startswith("HERMCP_")} - ignored
     uncovered = {n for n in foreign
                  if n not in conftest.HOST_ENV_VARS and not n.startswith(conftest.HERMES_ENV_PREFIXES)}
