@@ -73,6 +73,7 @@ COOKIE_PATH = "/ledger"
 
 TRANSACTION_TTL = 300.0                     # 5 min to come back from the IdP
 MAX_TRANSACTIONS = 256
+MAX_SESSIONS = 2048                         # server-side session table, oldest makes room
 SESSION_TTL_DEFAULT = 28800.0
 META = (  # sane defaults for every HTML answer this module produces
     "Cache-Control", "no-store",
@@ -109,8 +110,13 @@ def reason_text(code: str) -> str:
 # -- state ------------------------------------------------------------------------------------
 
 
-def _bind_name(state: str) -> str:
-    return BIND_COOKIE + hashlib.sha256(state.encode()).hexdigest()[:16]
+def _bind_name(state: str, prefix: str = BIND_COOKIE) -> str:
+    """The binding cookie for one login transaction, namespaced by surface.
+
+    ``prefix`` keeps two surfaces' in-flight logins in separate cookies, so a state started on one
+    cannot be bound to, or completed against, another.
+    """
+    return prefix + hashlib.sha256(state.encode()).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -136,22 +142,26 @@ def _fp(rec) -> str:
     return str(rec.hash[:16])
 
 
-def _safe_return(value: Optional[str]) -> str:
-    """Only a same-site Ledger path may be returned to; everything else falls back to ``/ledger``."""
-    if not isinstance(value, str) or not value.startswith("/ledger"):
-        return "/ledger"
+def _safe_return(value: Optional[str], base: str = "/ledger") -> str:
+    """Only a same-site path *under this surface's base* may be returned to.
+
+    Everything else falls back to the base itself, so one surface cannot use the open-redirect
+    guard to hand the browser into the other's area.
+    """
+    if not isinstance(value, str) or not value.startswith(base):
+        return base
     parts = urlsplit(value)
-    if parts.scheme or parts.netloc or not parts.path.startswith("/ledger"):
-        return "/ledger"
+    if parts.scheme or parts.netloc or not parts.path.startswith(base):
+        return base
     # no fragment, no control characters, bounded: the browser gets a path it already had
     if "#" in value or any(ord(c) < 0x21 or ord(c) == 0x7f for c in value) or len(value) > 512:
-        return "/ledger"
+        return base
     return value
 
 
-def presented(request: Request) -> bool:
-    """Whether the browser carried an SSO session cookie at all (valid or not)."""
-    return bool(request.cookies.get(SESSION_COOKIE, ""))
+def presented(request: Request, cookie_name: str = SESSION_COOKIE) -> bool:
+    """Whether the browser carried *that surface's* session cookie at all (valid or not)."""
+    return bool(request.cookies.get(cookie_name, ""))
 
 
 @dataclass(frozen=True)
@@ -176,10 +186,20 @@ class Surface:
     login_path: str
     logout_path: str
     state_prefix: str                       # so a callback cannot consume another surface's login
+    bind_prefix: str = BIND_COOKIE          # the per-login binding cookie's name namespace
 
     @property
     def cookie_path(self) -> str:
         return self.base
+
+    def owns(self, path: str) -> bool:
+        """Whether this surface is the one that answers ``path``.
+
+        Path ownership is a property of the surface, not a string compare against a global: a
+        request outside the base is not this surface's request at all.
+        """
+        return isinstance(path, str) and (
+            path == self.base or path.startswith(self.base.rstrip("/") + "/"))
 
 
 LEDGER = Surface(
@@ -191,12 +211,17 @@ LEDGER = Surface(
     login_path=LOGIN_PATH,
     logout_path=LOGOUT_PATH,
     state_prefix=STATE_PREFIX,
+    bind_prefix=BIND_COOKIE,
 )
 
 
-def _creds(request: Request) -> Optional[tuple[str, str]]:
-    """``(sid, secret)`` from the session cookie, or None."""
-    raw = request.cookies.get(SESSION_COOKIE, "")
+def _creds(request: Request, cookie_name: str = SESSION_COOKIE) -> Optional[tuple[str, str]]:
+    """``(sid, secret)`` from *that surface's* session cookie, or None.
+
+    The cookie name is a parameter, not the module constant: a second surface must read its own
+    cookie only, or surface A's session would authorise surface B.
+    """
+    raw = request.cookies.get(cookie_name, "")
     sid, dot, secret = (raw or "").partition(".")
     if not dot or not sid or not secret or len(sid) > 128 or len(secret) > 128:
         return None
@@ -216,8 +241,30 @@ class LedgerSessions:
         self._lock = threading.Lock()
         self._pending: dict[str, _Pending] = {}
         self._starting = 0
+        # Issues (`iat`) and revocations per session id. The cookie proves *who*; this table is the
+        # server's own clock and revocation list, so a session ends on a deadline it never wrote,
+        # and logout/rotation end it at once instead of relying on the browser dropping a cookie.
+        self._issued: dict[str, float] = {}
+        self._revoked: set[str] = set()
 
     # -- availability ---------------------------------------------------------------------
+    @property
+    def opt_in(self) -> bool:
+        """Both switches that turn this surface on, checked as switches rather than as prose.
+
+        ``ledger_sso_error`` returns ``""`` when the Ledger or SSO is *disabled* — it explains a
+        misconfiguration, not a decision. Reading that as "usable" made an explicit "off" a no-op
+        whenever OIDC happened to be configured elsewhere, so the explicit switches are enforced
+        here, where routes and sessions actually consult them.
+        """
+        s = self.p.settings
+        return bool(s.ledger) and bool(s.ledger_sso_enabled)
+
+    def _opt_in_reason(self, s) -> str:
+        if not s.ledger:
+            return "the Ledger is not enabled (HERMCP_LEDGER)"
+        return "browser SSO is not enabled (HERMCP_LEDGER_SSO)"
+
     @property
     def configured(self) -> bool:
         """Locally configured (enabled, mapped, HTTPS public URL) — no network, no IdP call."""
@@ -227,6 +274,8 @@ class LedgerSessions:
     def error(self) -> str:
         """Why SSO is off, or ``""``. Never contacts the IdP."""
         s = self.p.settings
+        if not self.opt_in:
+            return self._opt_in_reason(s)
         why = ledger_sso_error(s)
         if why:
             return why
@@ -295,8 +344,22 @@ class LedgerSessions:
             # from it changes too: an old browser session cannot outlive the token it was issued
             # for. A forged or truncated cookie fails here without any further work.
             return None, "revoked"
-        return Session(rec.id, _fp(rec), Principal(rec.id, rec.name, rec.scopes),
-                       float("inf")), ""
+        with self._lock:
+            issued = self._issued.get(sid)
+            revoked = sid in self._revoked
+        if revoked:
+            return None, "revoked"
+        # A session that is not in the table was never issued by this process (or the process
+        # restarted, or the cookie was lifted from another origin): it has no server-side start
+        # time, so it has no deadline that can be honoured, and it is refused rather than granted
+        # an unbounded one. An expired session is refused on the server's clock, never the
+        # browser's.
+        if issued is None:
+            return None, "revoked"
+        expires = issued + self.session_ttl
+        if time.time() >= expires:
+            return None, "expired"
+        return Session(rec.id, _fp(rec), Principal(rec.id, rec.name, rec.scopes), expires), ""
 
     # -- cookie helpers (the session cookie is bound to the key's *token material*) --------
     @staticmethod
@@ -314,19 +377,40 @@ class LedgerSessions:
         return f"{sid}.{self._cookie_secret(sid, rec)}"
 
     def _set_session(self, response: Response, sid: str, rec, max_age: int) -> None:
+        """Issue a session: record the server-side start time, then hand out the opaque cookie."""
+        with self._lock:
+            now = time.time()
+            cut = now - max(self.session_ttl, float(max_age)) - 60.0
+            if len(self._issued) > MAX_SESSIONS:      # bounded recovery, oldest first
+                for old in [k for k, t in self._issued.items() if t < cut]:
+                    self._issued.pop(old, None)
+                    self._revoked.discard(old)
+            self._issued[sid] = now
+            self._revoked.discard(sid)
         response.set_cookie(self.surface.session_cookie, self._session_cookie_value(sid, rec),
                             path=self.surface.cookie_path,
                             max_age=max_age, secure=True, httponly=True, samesite="lax")
 
     def _clear_session(self, response: Response) -> None:
+        """Drop the cookie. Ending the session server-side is `revoke`, done by logout."""
         response.delete_cookie(self.surface.session_cookie, path=self.surface.cookie_path,
                                secure=True, httponly=True,
                                samesite="lax")
 
+    def revoke(self, sid: str) -> None:
+        """End one session for good: logout, rotation, or an operator decision.
+
+        A revoked id stays revoked, so the same cookie cannot be replayed even while the key it
+        maps to is still valid.
+        """
+        with self._lock:
+            self._revoked.add(sid)
+            self._issued.pop(sid, None)
+
     def session_principal(self, request: Request) -> tuple[Optional[Principal], str]:
         """``(principal, reason)`` from the browser cookie. ``reason`` is set when a cookie was
         presented but no longer resolves (expired, revoked, rotated, forged)."""
-        creds = _creds(request)
+        creds = _creds(request, self.surface.session_cookie)
         if creds is None:
             return None, ""
         session, reason = self._resolve(*creds)
@@ -344,8 +428,8 @@ class LedgerSessions:
         """Where to go back to after a sign-in: the page asked for, never an arbitrary target."""
         target = str(request.query_params.get("next", "") or "")
         if target:
-            return _safe_return(target)
-        return _safe_return(request.url.path)
+            return _safe_return(target, self.surface.base)
+        return _safe_return(request.url.path, self.surface.base)
 
     def login_screen(self, request: Request, message: str = "", status: int = 200) -> Response:
         """The login screen for an unauthenticated browser (the API-key path's replacement)."""
@@ -377,35 +461,41 @@ class LedgerSessions:
         form = await request.form()
         if not self._csrf_ok(request, str(form.get("csrf", ""))):
             return self._html(request, 400, message=reason_text("csrf"))
-        return_to = _safe_return(str(form.get("next", "") or "/ledger"))
+        return_to = _safe_return(str(form.get("next", "") or self.surface.base), self.surface.base)
         with self._lock:
             now = time.time()
             self._prune(now)
             if len(self._pending) + self._starting >= MAX_TRANSACTIONS:
                 return self._html(request, 503, message=reason_text("unavailable"))
             self._starting += 1
+        # The counter is decremented in ONE place, around everything that can raise or be
+        # cancelled. Previously only the second `try` had a `finally`, so an adapter refusal, an
+        # IdP error or a cancellation left `_starting` permanently raised and slowly starved the
+        # surface of transactions until it answered 503 forever.
         try:
-            transaction = await run_in_threadpool(
-                oidc_adapter.begin_login,
-                self.p.settings.public_origin + self.surface.callback_path)
-        except oidc_adapter.OIDCError:
-            # Adapter refusal (configuration, discovery, issuer mismatch): "unavailable", never why.
-            return self._html(request, 503, unavailable=True)
-        except Exception as exc:  # noqa: BLE001 - IdP outage is a readable state, not a 500
-            log.warning("ledger sso: login could not start: %s", type(exc).__name__)
-            return self._html(request, 503, unavailable=True)
-        try:
+            try:
+                transaction = await run_in_threadpool(
+                    oidc_adapter.begin_login,
+                    self.p.settings.public_origin + self.surface.callback_path)
+            except oidc_adapter.OIDCError:
+                # Adapter refusal (configuration, discovery, issuer mismatch): "unavailable", never why.
+                return self._html(request, 503, unavailable=True)
+            except Exception as exc:  # noqa: BLE001 - IdP outage is a readable state, not a 500
+                log.warning("ledger sso: login could not start: %s", type(exc).__name__)
+                return self._html(request, 503, unavailable=True)
             browser = secrets.token_urlsafe(32)
             with self._lock:
+                self._prune(time.time())          # bounded recovery: expired entries make room
                 if transaction.state in self._pending:
                     return self._html(request, 409, message=reason_text("failed"))
                 self._pending[transaction.state] = _Pending(
-                    transaction, browser, "", return_to, now + TRANSACTION_TTL)
+                    transaction, browser, "", return_to, time.time() + TRANSACTION_TTL)
         finally:
             with self._lock:
                 self._starting -= 1
         response = RedirectResponse(transaction.authorization_url, status_code=303, headers=HEADERS)
-        response.set_cookie(_bind_name(transaction.state), browser, path=self.surface.cookie_path,
+        response.set_cookie(_bind_name(transaction.state, self.surface.bind_prefix), browser,
+                            path=self.surface.cookie_path,
                             max_age=int(TRANSACTION_TTL), secure=True, httponly=True,
                             samesite="lax")
         return response
@@ -427,7 +517,7 @@ class LedgerSessions:
             pending = self._pending.pop(state, None)      # atomic single use, replay finds nothing
         if pending is None:
             return self._html(request, 400, message=reason_text("failed"))
-        bound = request.cookies.get(_bind_name(state), "")
+        bound = request.cookies.get(_bind_name(state, self.surface.bind_prefix), "")
         if not bound or not hmac.compare_digest(bound.encode(), pending.browser.encode()):
             return self._html(request, 400, message=reason_text("failed"))
         if time.time() > pending.expires:
@@ -445,17 +535,22 @@ class LedgerSessions:
             return self._html(request, 403, message=reason_text("denied"))
         max_age = int(min(self.session_ttl, max(1.0, identity.expires_at - time.time())))
         response = RedirectResponse(_safe_return(pending.return_to), status_code=303, headers=HEADERS)
-        response.delete_cookie(_bind_name(state), path=self.surface.cookie_path,
+        response.delete_cookie(_bind_name(state, self.surface.bind_prefix),
+                                   path=self.surface.cookie_path,
                                    secure=True, httponly=True,
                                samesite="lax")
         self._set_session(response, rec.id, rec, max_age)
         return response
 
     async def logout(self, request: Request) -> Response:
-        """POST /ledger/auth/logout: drop the session cookie. CSRF-protected, same token seam."""
+        """POST logout: end the session in the browser *and* on the server. CSRF-protected."""
         form = await request.form()
-        response = RedirectResponse("/ledger?reason=logout", status_code=303, headers=HEADERS)
+        response = RedirectResponse(f"{self.surface.base}?reason=logout", status_code=303,
+                                    headers=HEADERS)
         if self._csrf_ok(request, str(form.get("csrf", ""))):
+            creds = _creds(request, self.surface.session_cookie)
+            if creds is not None:
+                self.revoke(creds[0])
             self._clear_session(response)
         return response
 
@@ -511,7 +606,8 @@ class LedgerSessions:
         response = HTMLResponse(body, status_code=status, headers=HEADERS)
         state = request.query_params.get("state", "")
         if state.startswith(self.surface.state_prefix):
-            response.delete_cookie(_bind_name(state), path=self.surface.cookie_path,
+            response.delete_cookie(_bind_name(state, self.surface.bind_prefix),
+                                   path=self.surface.cookie_path,
                                    secure=True, httponly=True, samesite="lax")
         return response
 

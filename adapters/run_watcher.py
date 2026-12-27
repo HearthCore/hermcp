@@ -288,14 +288,6 @@ class RunWatcher:
                 await asyncio.to_thread(self.tick)
             except asyncio.CancelledError:
                 raise
-            except RuntimeError as exc:
-                # The lifespan cancelled us and the loop's executor is already closed: there is no
-                # thread to run in and nobody left to report to. Stop quietly instead of logging a
-                # traceback on every shutdown (it woke every tick interval and looked like a fault).
-                if "cannot schedule new futures after shutdown" in str(exc):
-                    return
-                log.exception("run watcher tick failed")
-                await asyncio.sleep(5)
             except Exception:  # noqa: BLE001 - the watcher must never die
                 log.exception("run watcher tick failed")
                 await asyncio.sleep(5)
