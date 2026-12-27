@@ -119,6 +119,9 @@ FLAT_SELECTORS: dict[str, dict[tuple[str, ...], str]] = {
     # Sorted argument names: flat_selector_kind matches tuple(sorted(arguments)).
     "hermes.cron.run.settled": {("job_id", "profile"): "cron_job"},
     "hermes.workstream.updated": {("workstream_id",): "workstream"},
+    # Clarifications (#205): one clarification, or any clarification raised inside a native session chain.
+    **{f"hermes.clarify.{state}": {("clarify_id",): "clarify_request", ("session_id",): "session_source"}
+       for state in ("requested", "answered", "skipped", "expired", "cancelled")},
     "availability.status_changed": {
         ("instance_id", "target_kind"): "availability_target",
         ("instance_id", "target_kind", "to_status"): "availability_target:to_status",
@@ -265,6 +268,11 @@ SELECTORS.update(approval_events.registrations())
 from . import cron_events  # noqa: E402 - deliberately last: it depends on everything above
 
 SELECTORS.update(cron_events.registrations())
+
+# Clarification lifecycle registrations (#205). Same ordering rule as the slices above.
+from . import clarify_events  # noqa: E402 - deliberately last: it depends on everything above
+
+SELECTORS.update(clarify_events.registrations())
 
 # Workstream updated registrations (#172). Same ordering rule as the slices above.
 from . import workstream_events  # noqa: E402 - deliberately last: it depends on everything above

@@ -6,7 +6,7 @@ Every tool carries a `title` and the four MCP `ToolAnnotations` hints (`readOnly
 
 **Hints are advisory; scopes enforce.** The hints tell a client what kind of prompt to show before it calls a tool. What a key may actually call is decided by its scopes (`access`, `toolsets`, `deny_tools`, plus the explicit `approvals`, `dangerous`, `secrets_write`, `inbox_push` flags), and `tools/list` only advertises what that key may use. Never read a permission out of a hint.
 
-99 of 150 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 51 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
+100 of 152 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 52 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
 
 Class codes (the four booleans, so they cannot drift apart):
 
@@ -49,6 +49,8 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `approvals_answer` | approvals | write | `D` | no | yes | no | no | Approvals answer |
 | `approvals_bridge_status` | approvals | read | `R` | yes | no | yes | no | Approvals bridge status |
 | `approvals_pending` | approvals | read | `R` | yes | no | yes | no | Approvals pending |
+| `clarify_answer` | approvals | write | `D` | no | yes | no | no | Answer a native clarification |
+| `clarify_pending` | approvals | read | `R` | yes | no | yes | no | List pending clarifications |
 | `chat_conversations` | chat | read | `R` | yes | no | yes | no | Chat conversations |
 | `chat_history` | chat | read | `R` | yes | no | yes | no | Chat history |
 | `chat_named_chats` | chat | read | `R` | yes | no | yes | no | List named chats |

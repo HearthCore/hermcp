@@ -85,6 +85,25 @@ def _settle(ctx, *, session_key=None, run_id=None, approval_id=None, choice, not
                                   choice=choice, note=note)
 
 
+def pending_clarifications(ctx) -> list[dict]:
+    """The native clarifications (`clarify`) waiting on this profile's live runs (#205).
+
+    Discovery only, and deliberately separate from the approval lists above: a clarification is an
+    answer, not a permission. Reads the same run status the approval path reads and never writes.
+    """
+    from .clarify import clarifications_of
+    box = get_inbox(ctx.settings)
+    watched = sorted({w["run_id"] for w in box.active_watches() if w.get("profile") == ctx.profile})
+    out = []
+    for run_id in watched:
+        code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=5)
+        if code != 200 or not isinstance(st, dict):
+            continue
+        for item in clarifications_of(ctx, run_id, st):
+            out.append({**item, "run_id": run_id, "profile": ctx.profile})
+    return out
+
+
 def _run_entry(profile: str, run_id: str, request_id: str, row: dict | None, pend: dict | None) -> dict:
     """One run approval. `row` is the inbox row when the watcher already opened one, `pend` the live prompt."""
     if row is not None:
@@ -160,8 +179,10 @@ def approvals_pending(ctx):
     runs = run_approvals(ctx.settings, ctx.profile, exclude_request_ids={e.get("request_id") for e in pending})
     if bridge_error is not None and not runs:
         raise bridge_error
+    clarifications = pending_clarifications(ctx)
     out = {"profile": ctx.profile, "count": len(pending) + len(runs), "pending": pending, "run_pending": runs,
-           "mode": tgt.mode, "socket": str(tgt.socket)}
+           "mode": tgt.mode, "socket": str(tgt.socket),
+           "clarification_count": len(clarifications), "pending_clarifications": clarifications}
     if tgt.shared:
         out["hidden_other_profiles"] = hidden
     if bridge_error is not None:

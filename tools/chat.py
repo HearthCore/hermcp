@@ -598,6 +598,30 @@ def _approval_view(ctx, out: dict, st: dict) -> None:
         out["approval"] = {"request_id": pend["request_id"], "choices": pend["choices"]}
 
 
+def _clarify_visible(ctx) -> bool:
+    """Whether this key may see native clarifications at all: the same `approvals` scope that opens the
+    pending view. The question text inside them additionally needs the `clarify` scope (#205)."""
+    return ctx.principal.scopes.approvals is True
+
+
+def _clarify_view(ctx, out: dict, run_id: str) -> None:
+    """Attach the run's native clarifications (`pending_controls` entries of kind clarify) to `out`.
+
+    A clarification is an ANSWER to a question, not an approval: it travels in its own `clarifications`
+    list, never under `approval`, and answering it can grant nothing. Without the approvals scope the
+    raw `pending_controls` is already stripped and nothing is attached here either.
+    """
+    from .clarify import clarifications_of
+    if not _clarify_visible(ctx):
+        out.pop("clarifications", None)
+        return
+    found = clarifications_of(ctx, run_id, out)
+    if found:
+        out["clarifications"] = found
+    else:
+        out.pop("clarifications", None)
+
+
 STARTED_EVENTS = ("tool.started", "message.interim", "reasoning.available", "subagent.start")
 PERMISSION_EVENTS = ("approval.request", "clarify.request")
 TERMINAL_FRAMES = ("run.completed", "run.failed", "run.interrupted", "run.cancelled")
@@ -1129,6 +1153,8 @@ def chat_run_status(ctx, run_id, include_context=False):
     if isinstance(out, dict) and (out.get("status") == "waiting_for_approval"
                                  or "approval" in out or "pending_controls" in out):
         _approval_view(ctx, out, out)
+    if isinstance(out, dict):
+        _clarify_view(ctx, out, run_id)
     if (include_context and isinstance(out, dict) and out.get("run_id") == run_id
             and CT.session_read_allowed(ctx.registry, ctx.principal.scopes, ctx.profile)):
         box = get_inbox(ctx.settings)

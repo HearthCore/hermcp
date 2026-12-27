@@ -177,6 +177,14 @@ class RunWatcher:
             log.debug("session observation failed", exc_info=True)
 
         self._note_activity(box, w["run_id"], status, st)
+        try:
+            # Clarifications (#205): requested on first sight, terminal when the prompt leaves the
+            # run's pending_controls (answered natively, skipped, timed out, run ended). Ids only.
+            from . import clarify_watch
+
+            clarify_watch.observe(box, self.settings, self, w, st)
+        except Exception:  # noqa: BLE001 - a clarify observation must never stop the watcher
+            log.debug("clarify observation failed", exc_info=True)
         if status != "waiting_for_approval":
             # The run moved on, so the approval it showed was decided natively or timed out. It must stop
             # counting as waiting in the inbox and in approvals_pending (same count as chat_run_status).
@@ -265,6 +273,12 @@ class RunWatcher:
         self._next.pop(w["run_id"], None)
         self._nf.pop(w["run_id"], None)
         self._act.pop(w["run_id"], None)
+        try:
+            from . import clarify_watch
+
+            clarify_watch.forget(self, w["run_id"])
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- service loop --------------------------------------------------------------------
     async def run(self) -> None:

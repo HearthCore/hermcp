@@ -329,7 +329,9 @@ def test_core_tool_count_reasonable(happ):
     c = TestClient(happ.app)
     t = mk(happ, "a", access="admin", approvals=True, secrets_write=True)
     n = tool_names(c, t)
-    assert 15 <= len(n) <= 45, len(n)
+    # 45 until #205 added the clarification pair (clarify_pending, clarify_answer): the core surface
+    # stays bounded, the long tail stays behind hermes_call.
+    assert 15 <= len(n) <= 47, len(n)
     assert len(happ.registry.tools) > len(n)    # long tail lives behind hermes_call
 
 
