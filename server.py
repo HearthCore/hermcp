@@ -247,6 +247,11 @@ class HermcpApp:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            # Withdraw the publish and the socket: after shutdown the bridge must refuse, not keep
+            # answering with the objects of a process that has stopped serving.
+            from . import ledger_bridge
+            ledger_bridge.stop()
+            ledger_bridge.unpublish()
 
     # -- helpers ------------------------------------------------------------------------
     def client_info(self, req: Request) -> ClientInfo:

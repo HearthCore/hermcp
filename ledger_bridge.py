@@ -23,6 +23,7 @@ the kernel for the specific connection, so it cannot be forged by the connecting
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -225,12 +226,16 @@ def start(data_dir: Path) -> Optional[Path]:
 
 
 def stop() -> None:
+    """Shutdown the listener and remove its socket, so a later start is not blocked by a stale path."""
     global _started
     with _start_lock:
         if _started is not None:
+            path = Path(_started.server_address)
             _started.shutdown()
             _started.server_close()
             _started = None
+            with contextlib.suppress(OSError):
+                path.unlink()
 
 
 def alive(path: Path) -> bool:

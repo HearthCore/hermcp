@@ -24,7 +24,18 @@ SCOPES = ("system", "user")
 
 
 def hermes_home() -> Path:
-    return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()
+    """The Hermes home for this process *or this request's bound profile*.
+
+    The native HTTP grant binds the authenticated profile as a context-local home override
+    (``hermes_constants.set_hermes_home_override``, driven by ``grant_home_scope``). Reading only
+    ``os.environ["HERMES_HOME"]`` silently ignored that, so a request authenticated for a secondary
+    profile resolved the *process's* data root instead of its own. ``get_hermes_home`` consults the
+    override first and falls back to the environment, which is the behaviour every other Hermes
+    subsystem already has.
+    """
+    from hermes_constants import get_hermes_home
+
+    return Path(get_hermes_home())
 
 
 def data_dir(home: Path | str | None = None) -> Path:
