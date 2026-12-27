@@ -94,6 +94,7 @@ class Tool:
     meta_opt_in: bool = False      # `_meta` only when the call asks for it (args `_meta: true`); the registry adds it
     suppress_meta: bool = False    # never attach the registry provenance block, not even on an explicit `_meta: true`
     annotations: "_annotations.ToolAnnotations | None" = None  # title + MCP hints; filled in Registry.add
+    descriptor_meta: dict[str, Any] | None = None   # the descriptor's `_meta` (MCP Apps: which view renders it)
 
     def input_schema(self) -> dict[str, Any]:
         props = dict(self.properties)
@@ -116,7 +117,8 @@ class Tool:
             tag += " [dangerous]"
         ann = self.annotations or _annotations.annotations_for(self)
         return {"name": self.name, "title": ann.title, "description": f"{self.description}{tag}",
-                "inputSchema": self.input_schema(), "annotations": ann.as_dict()}
+                "inputSchema": self.input_schema(), "annotations": ann.as_dict(),
+                **({"_meta": self.descriptor_meta} if self.descriptor_meta else {})}
 
 
 class Registry:
@@ -137,13 +139,14 @@ class Registry:
              properties: dict | None = None, required: list[str] | None = None,
              profile_aware: bool = False, core: bool = False, secrets: bool = False, meta: bool = False,
              requires_approvals: bool = False, dangerous: bool = False, requires_inbox_push: bool = False,
-             meta_opt_in: bool = False, suppress_meta: bool = False):
+             meta_opt_in: bool = False, suppress_meta: bool = False,
+             descriptor_meta: dict[str, Any] | None = None):
         def deco(fn):
             self.add(Tool(name=name, toolset=toolset, access=access, description=description, handler=fn,
                           properties=properties or {}, required=required or [], profile_aware=profile_aware,
                           core=core, secrets=secrets, meta=meta, requires_approvals=requires_approvals,
                           dangerous=dangerous, requires_inbox_push=requires_inbox_push, meta_opt_in=meta_opt_in,
-                          suppress_meta=suppress_meta))
+                          suppress_meta=suppress_meta, descriptor_meta=descriptor_meta))
             return fn
         return deco
 

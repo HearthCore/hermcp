@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
-from .. import meta
+from .. import ledger_card, meta
 from ..adapters import overview as OV
 from ..adapters.common import cli_json, list_profile_names, profile_home
 from ..adapters.served import served_info
@@ -257,7 +257,7 @@ def _agents_visible(ctx, seen_runs: set[str]) -> dict:
     return out
 
 
-@reg.tool(DIGEST, toolset="status", core=True, meta_opt_in=True,
+@reg.tool(DIGEST, toolset="status", core=True, meta_opt_in=True, descriptor_meta=ledger_card.TOOL_META,
           description=(
               "START HERE. The compact ledger digest in one cheap call: `verdict` (ok, degraded, down) and `profiles` "
               "(reachable/total); `running` (the runs still going that your key may see — every key's runs on the "
