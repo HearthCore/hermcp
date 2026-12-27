@@ -414,6 +414,35 @@ def test_provider_auth_status_describes_a_running_session(rig, auth_cli):
     assert row["user_code"] == "ABCD-1234" and "Enter code" in row["tail"]
 
 
+def test_a_code_and_prompt_printed_in_two_writes_are_both_captured(rig, tmp_path, monkeypatch):
+    """The drain must not stop at the first chunk.
+
+    A CLI that writes its URL and then its prompt delivers them as two PTY reads. Stopping at the
+    first short read lost the second, so `user_code` and `tail` disagreed - which is what made
+    `test_provider_auth_status_describes_a_running_session` fail under load while passing alone.
+    This pins the behaviour deterministically instead of relying on timing.
+    """
+    p = tmp_path / "slow_hermes_auth"
+    p.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys, time\n"
+        "print('Opening https://example.invalid/device?user_code=ABCD-1234.')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(0.15)\n"          # the second write arrives after the first read
+        "print('Enter code: ABCD-1234')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n",
+        encoding="utf-8")
+    p.chmod(0o755)
+    monkeypatch.setenv("HERMCP_HERMES_BIN", str(p))
+
+    started = rig.ok("provider_auth_start", provider="acme", wait_seconds=2)
+    row = rig.ok("provider_auth_status", auth_id=started["auth_id"])["sessions"][0]
+    assert row["user_code"] == "ABCD-1234"
+    assert "Enter code" in row["tail"], f"the second write was dropped: {row['tail']!r}"
+    rig.ok("provider_auth_cancel", auth_id=started["auth_id"])
+
+
 def test_provider_auth_cancel_rejects_an_unknown_session(rig):
     assert rig.err("provider_auth_cancel", auth_id="auth_9_9")["code"] == "not_found"
 
