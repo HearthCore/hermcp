@@ -72,6 +72,16 @@ def get_value(profile: str, key: str | None) -> dict[str, Any]:
         return {"key": key, "exists": True, "value": mask(key, val)}
 
 
+def current_value(profile: str, key: str) -> tuple[str, Any]:
+    """(exact stored value as text, redacted value or None when unset). The first is only for comparing."""
+    with hermes_scope(profile):
+        c = cfg_mod()
+        val = c._get_nested(call_inproc(c.load_config), key)
+        if val is c._MISSING:
+            return "unset", None
+        return "set:" + repr(val), mask(key, val)
+
+
 def _config_path(profile: str) -> Path:
     c = cfg_mod()
     return Path(c.get_config_path())

@@ -23,6 +23,8 @@ class Scopes:
     inbox_push: bool = False      # may deliver events into the inbox (inbox_push, POST /inbox): explicit opt-in
     approvals_always: bool = False  # may answer an approval with `always` (permanent rule rewrite): explicit opt-in,
                                     # never implied by admin or '*'; additionally needs access=admin
+    decide_requests: bool = False   # this key may decide approval requests on the Ledger page: explicit opt-in,
+                                    # never implied by admin, '*' or `approvals`
 
     def __post_init__(self) -> None:
         if self.access not in ACCESS_LEVELS:
@@ -38,12 +40,13 @@ class Scopes:
         self.dangerous = self.dangerous is True
         self.inbox_push = self.inbox_push is True
         self.approvals_always = self.approvals_always is True
+        self.decide_requests = self.decide_requests is True
 
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> "Scopes":
         d = d or {}
         known = {"access", "toolsets", "profiles", "deny_tools", "approvals", "secrets_write", "dangerous", "inbox_push",
-                 "approvals_always"}
+                 "approvals_always", "decide_requests"}
         extra = set(d) - known
         if extra:
             raise ScopeError(f"unknown scope fields: {sorted(extra)}")
@@ -55,6 +58,8 @@ class Scopes:
             "deny_tools": list(self.deny_tools), "approvals": self.approvals,
             "secrets_write": self.secrets_write, "dangerous": self.dangerous, "inbox_push": self.inbox_push,
             "approvals_always": self.approvals_always,
+            # written only when set, so a key store without it still loads in an older release
+            **({"decide_requests": True} if self.decide_requests else {}),
         }
 
     # -- checks -------------------------------------------------------------------------

@@ -9,27 +9,28 @@ admin  -- everything else, including keys nobody knows.
 """
 from __future__ import annotations
 
-from typing import Any, Callable
-
 from .registry import ToolError
-
-# Who can ask the owner to approve one refused request (later: ledger page, Hermes desktop plugin, other clients).
-# Called as consumer(ctx, action, reason) -> bool; only a literal True lets the request through. None: nobody can.
-approval_consumer: Callable[[Any, str, str], bool] | None = None
 
 GUIDANCE = ("Do not retry or work around this. Tell the user what you wanted to change and why. They can run this "
             "request with an admin key, or make the change with the Hermes CLI or in config.yaml.")
 
+# Config sections no request can open: they decide who may sign in, including who may approve requests.
+NOT_APPROVABLE = frozenset({"dashboard"})
 
-def require_admin(ctx, action: str, reason: str) -> None:
-    """Return for an admin key or an approved request; otherwise refuse with a code, the reason and what to do."""
-    if ctx.principal.scopes.access == "admin":
+
+def require_admin(ctx, action: str, reason: str, *, approvable: bool = True) -> None:
+    """Return for an admin key or an approved request; otherwise refuse with a code, the reason and what to do.
+
+    With approval requests switched on (`ctx.approvals`), a refusal records a request the owner can decide."""
+    if ctx.principal.scopes.access == "admin" or (approvable and getattr(ctx, "approval_id", "")):
         return
-    if approval_consumer is None:
-        raise ToolError("approval_unavailable", f"{action} needs an admin key or the owner's approval: {reason}. No "
-                                                "approval channel is connected, so it is refused.", guidance=GUIDANCE)
-    if approval_consumer(ctx, action, reason) is not True:
-        raise ToolError("approval_denied", f"{action} was not approved: {reason}", guidance=GUIDANCE)
+    approvals = getattr(ctx, "approvals", None)
+    if approvals is None or not approvable:
+        why = "No approval channel is connected" if approvals is None else "This cannot be approved on request"
+        raise ToolError("approval_unavailable", f"{action} needs an admin key or the owner's approval: {reason}. {why}, "
+                                                "so it is refused.", guidance=GUIDANCE)
+    approvals.gate(ctx, action, reason)
+
 
 NEVER = {
     "mcp_servers": "use mcp_add / mcp_remove for HTTP servers; stdio servers are set up with the Hermes CLI only",
@@ -140,6 +141,8 @@ def authorize(ctx, key: str, value: str | None = None, force: bool = False) -> N
     if root in NEVER:
         raise ToolError("rejected", f"{root} is not editable here: {NEVER[root]}")
     action = f"{'unsetting' if value is None else 'setting'} {key!r}"
+    if root in NOT_APPROVABLE:
+        require_admin(ctx, action, "it decides who may sign in", approvable=False)
     if not (".".join(parts) in WRITE_KEYS and len(parts) == len(key.split("."))) and not _plugin_setting(parts):
         require_admin(ctx, action, "a write key may only change plugins.entries.<id>.settings.* and "
                                    f"{', '.join(sorted(WRITE_KEYS))}")

@@ -6,6 +6,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+### Added
+
+- **Approval requests (opt-in, `HERMCP_APPROVAL_REQUESTS=1`):** a call that needs admin can wait for the owner, who approves it once or denies it on `/ledger/approvals` (Hermes webapp login, or a key with the new `decide_requests` scope). Off by default. See [keys and scopes](docs/keys-and-scopes.md#approval-requests).
+
 ### Changed
 
 - **Breaking:** `secret_set` stores credential names (`…_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PAT`) for a `write` key; other names and `${VAR}` values need admin. Names that control sign-in, connections or execution are set on the host only, and a value is one line without control characters.

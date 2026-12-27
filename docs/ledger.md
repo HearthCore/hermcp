@@ -139,7 +139,8 @@ unset — **the new name always wins**:
 |---|---|
 | `HERMCP_LAGEBILD` | `HERMCP_LEDGER` |
 | `HERMCP_LAGEBILD_AUTH` | `HERMCP_LEDGER_AUTH` |
-| `HERMCP_LAGEBILD_BASE_URL` | `HERMCP_LEDGER_BASE_URL` |
+| `HERMCP_LAGEBILD_BASE_URL` | `HERMCP_APPROVAL_REQUESTS` | off | [approval requests](keys-and-scopes.md#approval-requests) on `/ledger/approvals`; needs `HERMCP_LEDGER_AUTH=key`. This page is the one part of the Ledger that writes |
+| `HERMCP_LEDGER_BASE_URL` |
 | `HERMCP_LAGEBILD_POLL_SECONDS` / `_WINDOW_HOURS` / `_CACHE_TTL` | `HERMCP_LEDGER_…` |
 | `/lagebild`, `/lagebild/overview`, `/lagebild/jobs` | 308 to `/ledger…` |
 

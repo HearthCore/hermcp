@@ -124,6 +124,7 @@ class Settings:
     self_systemd_scope: str = "system"  # "system" | "user": manager of hermcp.service itself (hermcp_restart)
     ledger: bool = False             # serve the read-only situation page at /ledger; off by default
     ledger_auth: str = "key"         # "key" (default) | "none" (only from private/loopback addresses)
+    approval_requests: bool = False  # let the owner approve refused calls on the Ledger page; off by default
     ledger_base_url: str = ""        # where session links point (desktop app); empty = from Hermes config
     ledger_kanban_url: str = ""      # opt-in: where the page's Kanban link points (e.g. the desktop app's board view)
     ledger_poll_seconds: int = 15    # page polling interval
@@ -308,6 +309,11 @@ def ledger_errors(s: "Settings") -> list[str]:
     return []
 
 
+def approvals_enabled(s: "Settings") -> bool:
+    """Approval requests need the Ledger and its key login; anything else leaves them off."""
+    return s.approval_requests and s.ledger and s.ledger_auth == "key"
+
+
 def _is_loopback_host(host: str) -> bool:
     """Whether a bind address reaches loopback only (`127.0.0.1`, `127.0.0.2`, `::1`, `localhost`)."""
     text = (host or "").strip().strip("[]").lower()
@@ -327,9 +333,12 @@ def ledger_warnings(s: "Settings") -> list[str]:
     no key of its own in that mode, so `doctor` says the combination out loud instead of ending
     with ALL OK on a page every host on the network can read.
     """
+    off = []
+    if s.approval_requests and not approvals_enabled(s):
+        off = ["HERMCP_APPROVAL_REQUESTS is ignored: it needs HERMCP_LEDGER=1 and HERMCP_LEDGER_AUTH=key"]
     if not s.ledger or s.ledger_auth != "none" or _is_loopback_host(s.host):
-        return []
-    return [f"HERMCP_LEDGER_AUTH=none on a non-loopback bind ({s.host}): every host that can reach "
+        return off
+    return off + [f"HERMCP_LEDGER_AUTH=none on a non-loopback bind ({s.host}): every host that can reach "
             f"port {s.port} reads /ledger without a key; fix: HERMCP_LEDGER_AUTH=key (or bind 127.0.0.1)"]
 
 
@@ -476,6 +485,7 @@ def load_settings(env: dict[str, str] | None = None, strict: bool = True) -> Set
         self_systemd_scope=g("HERMCP_SELF_SYSTEMD_SCOPE", "system").strip().lower() or "system",
         ledger=g("HERMCP_LEDGER", "").lower() in ("1", "true", "yes", "on"),
         ledger_auth=(g("HERMCP_LEDGER_AUTH", "key").strip().lower() or "key"),
+        approval_requests=g("HERMCP_APPROVAL_REQUESTS", "").lower() in ("1", "true", "yes", "on"),
         ledger_base_url=g("HERMCP_LEDGER_BASE_URL", "").rstrip("/"),
         ledger_kanban_url=g("HERMCP_LEDGER_KANBAN_URL", "").strip(),
         ledger_poll_seconds=max(5, int(g("HERMCP_LEDGER_POLL_SECONDS", "15"))),

@@ -53,6 +53,9 @@ class CallContext:
     audit: "AuditLog | None" = None
     limiter: "RateLimiter | None" = None   # the app's per-key call budget; `hermes_call` hands it on
     decision: str = ""                     # set by a tool whose call IS a decision (approvals): a fixed option name
+    args: dict[str, Any] = field(default_factory=dict)   # the validated tool arguments (without profile/dry_run)
+    approvals: Any = None                  # adapters.approval_requests.ApprovalStore, or None when switched off
+    approval_id: str = ""                  # set once an owner's approval let this call through
 
     @property
     def bound(self) -> str | None:
@@ -162,7 +165,7 @@ class Registry:
     # -- invocation ---------------------------------------------------------------------
     def invoke(self, name: str, args: dict[str, Any] | None, principal: Principal,
                settings: Settings, audit: AuditLog | None, via: str = "",
-               limiter: RateLimiter | None = None) -> dict[str, Any]:
+               limiter: RateLimiter | None = None, approvals: Any = None) -> dict[str, Any]:
         """Run one tool. Always returns a dict: {"ok": True, "result": …} or {"ok": False, "error": {…}}.
 
         `limiter` is the process's per-key call budget (#108). It is counted here, after the scope
@@ -220,7 +223,8 @@ class Registry:
                 except RateLimited as exc:
                     raise ToolError("rate_limited", exc.message, retry_after=exc.retry_after) from None
             ctx = CallContext(principal=principal, settings=settings, registry=self, tool=tool,
-                              profile=profile or "default", dry_run=dry, audit=audit, limiter=limiter)
+                              profile=profile or "default", dry_run=dry, audit=audit, limiter=limiter,
+                              args=dict(args), approvals=approvals)
             call_args = {**args, **({"profile": profile} if profile else {})}
             result = redact_result(tool.toolset, tool.name, tool.handler(ctx, **args), call_args, tool.access)   # output only, never data
             decision = ctx.decision      # a tool whose call IS a decision recorded which one; local, not ctx
@@ -256,6 +260,8 @@ class Registry:
             return {"ok": False, "error": {"code": "internal_error", "message": redact_text(f"{type(exc).__name__}: {exc}")}}
         finally:
             _meta.end(col_token)
+            if "ctx" in locals() and ctx.approval_id:      # the approval was used, however the call ended
+                detail = f"approved:{ctx.approval_id} {detail}".strip()
             if audit is not None and not (tool and tool.meta):
                 # Fixed facts about this call's path, so every entry point (`tools/call`, `POST /inbox`,
                 # `hermes_call`, a bridge) writes the same record shape. Booleans and a small vocabulary
@@ -376,7 +382,7 @@ def install_meta_tools(reg: Registry) -> None:
         if name in ("hermes_call",):
             raise ToolError("invalid_arguments", "hermes_call cannot call itself")
         res = ctx.registry.invoke(name, args or {}, ctx.principal, ctx.settings, ctx.audit, via="hermes_call",
-                                  limiter=ctx.limiter)
+                                  limiter=ctx.limiter, approvals=ctx.approvals)
         if not res["ok"]:
             err = dict(res["error"])       # keep the detail fields (pending_request_id, offered, retry_after, ...)
             raise ToolError(err.pop("code"), err.pop("message"), **err)

@@ -100,14 +100,21 @@ def test_write_key_may_set_listed_keys_with_plain_values_only(key):
         config_policy.authorize(_ctx("write"), key, "plain", force=True)
 
 
-def test_only_an_explicit_approval_lets_a_write_key_through(monkeypatch):
-    for answer, ok in ((True, True), (False, False), ("yes", False), (None, False)):
-        monkeypatch.setattr(config_policy, "approval_consumer", lambda ctx, action, reason, a=answer: a)
+def test_only_an_approval_store_that_returns_lets_a_write_key_through():
+    def refuse(ctx, action, reason):
+        raise ToolError("approval_pending", reason)
+
+    for gate, ok in ((lambda ctx, action, reason: None, True), (refuse, False)):
+        ctx = _ctx("write")
+        ctx.approvals = type("Store", (), {"gate": staticmethod(gate)})
         if ok:
-            config_policy.authorize(_ctx("write"), "approvals.mode", "off")
+            config_policy.authorize(ctx, "approvals.mode", "off")
         else:
             with pytest.raises(ToolError) as e:
-                config_policy.authorize(_ctx("write"), "approvals.mode", "off")
-            assert e.value.code == "approval_denied"
-    with pytest.raises(ToolError):
-        config_policy.authorize(_ctx("write"), "hooks.x", "y")      # never: no approval can open it
+                config_policy.authorize(ctx, "approvals.mode", "off")
+            assert e.value.code == "approval_pending"
+        with pytest.raises(ToolError):
+            config_policy.authorize(ctx, "hooks.x", "y")      # never: no approval can open it
+        with pytest.raises(ToolError) as e:                   # sign-in settings cannot be approved
+            config_policy.authorize(ctx, "dashboard.basic_auth.username", "x")
+        assert e.value.code == "approval_unavailable"

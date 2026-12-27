@@ -55,7 +55,8 @@ def test_prefers_the_new_path_and_falls_back_to_the_old(monkeypatch):
     for module_path in available:
         monkeypatch.setattr(hermes_compat, "_USAGE_ANCHOR_MODULES", (module_path,))
         resolved = hermes_compat._resolve("capture_usage_anchor")
-        assert resolved.__module__ == module_path
+        # an older path may forward to where the code lives now, so compare the object, not its __module__
+        assert resolved is importlib.import_module(module_path).capture_usage_anchor
         assert resolved(1, 2, []) is None or isinstance(resolved(1, 2, []), dict)
 
 
