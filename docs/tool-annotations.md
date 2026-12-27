@@ -6,7 +6,7 @@ Every tool carries a `title` and the four MCP `ToolAnnotations` hints (`readOnly
 
 **Hints are advisory; scopes enforce.** The hints tell a client what kind of prompt to show before it calls a tool. What a key may actually call is decided by its scopes (`access`, `toolsets`, `deny_tools`, plus the explicit `approvals`, `dangerous`, `secrets_write`, `inbox_push` flags), and `tools/list` only advertises what that key may use. Never read a permission out of a hint.
 
-100 of 152 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 52 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
+101 of 153 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 52 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
 
 Class codes (the four booleans, so they cannot drift apart):
 
@@ -191,6 +191,7 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `orchestration_overview` | status | read | `R` | yes | no | yes | no | Orchestration overview |
 | `status_doctor` | status | read | `R-o` | yes | no | yes | yes | Run doctor diagnostics |
 | `status_usage` | status | read | `R` | yes | no | yes | no | Usage and cost report |
+| `workboard` | status | read | `R` | yes | no | yes | no | Workboard |
 | `tools_disable` | tools | write | `C-i` | no | no | yes | no | Tools disable |
 | `tools_enable` | tools | write | `C-i` | no | no | yes | no | Tools enable |
 | `tools_list` | tools | read | `R` | yes | no | yes | no | Tools list |

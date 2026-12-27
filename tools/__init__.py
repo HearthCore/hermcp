@@ -8,7 +8,8 @@ def load_all() -> Registry:
     import importlib
     for mod in ("status", "sessions", "models", "config", "tools_cfg", "plugins_ts", "mcp_ts", "skills",
                 "profiles", "kanban", "cron", "chat", "approvals", "clarify", "providers", "memory", "ops", "dashboard",
-                "inbox", "session_cards", "admin", "orch", "files"):
+                "inbox", "session_cards", "admin", "orch", "files",
+                "workboard"):
         try:
             importlib.import_module(f"{__name__}.{mod}")
         except ModuleNotFoundError as exc:

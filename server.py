@@ -29,7 +29,7 @@ from .client_ip import ClientInfo
 from . import ledger_page as LB
 from . import ledger_sso
 from .keys import KeyStore
-from . import ledger_card
+from . import ledger_card, workboard_card
 from .ledger_approvals import ApprovalPage
 from .client_id import derive_client
 from .client_profiles import native_from_headers
@@ -790,10 +790,10 @@ class HermcpApp:
                 else:
                     result = await asyncio.to_thread(self.events_service.unsubscribe, principal, params)
             elif method in ("resources/list", "resources/templates/list"):
-                result = ({"resources": [ledger_card.RESOURCE]} if method == "resources/list"
+                result = ({"resources": [ledger_card.RESOURCE, workboard_card.RESOURCE]} if method == "resources/list"
                           else {"resourceTemplates": []})
             elif method == "resources/read":
-                result = ledger_card.read(params.get("uri"))
+                result = ledger_card.read(params.get("uri")) or workboard_card.read(params.get("uri"))
                 if result is None:
                     return rpc_error(id_, -32002, "resource not found")
             elif method == "prompts/list":

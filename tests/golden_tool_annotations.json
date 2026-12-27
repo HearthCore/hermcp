@@ -1366,5 +1366,14 @@
    "readOnlyHint": true
   },
   "title": "Vault list"
+ },
+ "workboard": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "title": "Workboard"
  }
 }
