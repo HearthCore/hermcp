@@ -14,6 +14,11 @@ Running the tests, the repository layout and the local environment traps.
 scripts/run_tests.sh -q                      # whole suite, ~2.5 min (expected: all passed)
 scripts/run_tests.sh -q -k served            # any pytest args are passed through
 # HERMCP_HERMES_AGENT_DIR=<checkout> overrides ~/.hermes/hermes-agent; HERMCP_TEST_VENV=<dir> keeps the venv
+#
+# What the suite must pass against: the current Hermes Agent upstream main (CI checks it out without a
+# ref, so every PR follows it). A run against an older or pinned Hermes build is an optional, hand-run
+# compatibility check -- invoke it with HERMCP_HERMES_AGENT_DIR when a specific question warrants it,
+# preferably isolated (own checkout, codebox). It is not a CI obligation: no extra matrix, no per-PR run.
 
 # coverage: the CI test job reports it on every run (no threshold, nothing fails on the number).
 # Locally the same command works through the wrapper:
