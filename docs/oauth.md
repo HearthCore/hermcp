@@ -453,6 +453,23 @@ H.E.R.MCP's downstream OAuth server, existing `hmcp_` key consent or direct bear
    to inspect local configuration. Establish provider compatibility and complete a test
    connector login before using it for production workflows.
 
+With `HERMCP_APPROVAL_REQUESTS=1` the approvals page `/approvals` shows the same sign-in, because it
+is the same boundary: the page is a second *surface* on the shared session seam (its own base
+`/approvals`, its own callback `/approvals/auth/callback`, its own cookie `hermcp_approvals_sid`,
+its own state namespace). It reuses the same deadline computation, the same revocation path and
+the same identity-mapping re-check as the Ledger page, so it needs nothing new registered at the
+provider beyond that one redirect URI.
+
+**What signing in grants, precisely.** An OIDC sign-in proves *who* the person is and pins them to
+the key the identity map names. It grants **no** approval authority by itself. A decision requires
+the `decide_requests` scope on that mapped key, exactly as it does for a pasted key: the rule is
+the same for both session kinds (`ApprovalPage._has_switch`), and an SSO session may not borrow it
+implicitly. What the identity map adds is *identity*: the mapped key is chosen by the verified
+`(issuer, subject)` pair rather than by presenting a token, and removing or repointing that pair
+ends live sessions on the next request. Within an approval, the key's other scopes still bound
+what may be decided (`_within_scope`): a request for a tool or profile the key could not use
+itself cannot be approved through it.
+
 The two OAuth transactions have different states and PKCE verifiers. Upstream login uses
 a short-lived, HTTP-only, secure browser cookie plus single-use server-side state. Following
 a verified upstream login, the connector must be explicitly authorized using the displayed

@@ -14,6 +14,8 @@ def surface_of(ctx) -> str:
     `principal.client` is the coarse label derived from request headers (claude-code, cowork, …); a key
     without one is reported as `mcp`. The gateway's own label (telegram, cli, smart) comes from the hook.
     """
+    if surface := getattr(ctx, "surface", ""):
+        return surface
     client = getattr(ctx.principal, "client", "") or ""
     return f"mcp:{client}" if client else "mcp"
 

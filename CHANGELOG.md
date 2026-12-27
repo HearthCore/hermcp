@@ -6,6 +6,8 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-27
+
 ### Added
 
 - **Ledger card in the chat (MCP Apps):** clients with the `io.modelcontextprotocol/ui` extension show a card on `ledger` with verdict, counts, running runs, waiting approvals and a button to `/ledger/approvals`. The card decides nothing, and other clients keep the text digest. See [Ledger card](docs/ledger-card.md).
@@ -17,6 +19,15 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 ### Fixed
 
 - The Ledger login screen replaces the previous 401 paragraph: an unauthenticated page now shows the key form (and the SSO button when configured) instead of a one-line hint. The exchange it produces is unchanged — the key still becomes the same HttpOnly `hermcp_ledger` cookie, and unauthenticated responses stay `401`.
+
+### Approvals page
+
+- **Approval requests (opt-in, `HERMCP_APPROVAL_REQUESTS=1`):** a call that needs admin can wait for the owner, who approves it once or denies it on `/approvals` (Hermes webapp login, or a key with the new `decide_requests` scope). Off by default. See [keys and scopes](docs/keys-and-scopes.md#approval-requests).
+- With approval requests on, `/approvals` also shows Hermes' own approvals and clarify questions and takes the owner's answer.
+- `/approvals` offers the configured OIDC sign-in on the shared auth boundary; a decision needs the explicit `decide_requests` scope on the mapped key, for SSO and key sessions alike.
+- `/approvals` has the Ledger's tiles, buttons and choice controls.
+- The pre-0.2.3 `/ledger/approvals` URL still works: it answers a 302 to `/approvals`, GET only, so an existing link keeps working without becoming a second way in.
+- `/approvals` and the Ledger share one session boundary: the page is a second surface on the same seam (own base, callback, cookie and state), so there is one parser, one deadline rule and one revocation path, and a surface refuses another surface's path.
 
 ## [0.2.2] - 2026-12-27
 

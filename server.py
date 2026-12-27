@@ -172,6 +172,10 @@ class HermcpApp:
             self.approvals = ApprovalStore(settings.data / "approvals.json", settings.public_origin)
             self.approval_page = ApprovalPage(self)
             approval_routes = self.approval_page.routes()
+            # The Approvals surface's auth routes come from the shared boundary, on ITS OWN paths
+            # (login, callback, logout). Without them the page's SSO start would hand the browser
+            # to an IdP that returns to a callback nobody answers.
+            approval_routes += self.approval_page.sso.routes(self.approval_page)
         elif settings.approval_requests:
             log.warning("HERMCP_APPROVAL_REQUESTS is ignored: it needs HERMCP_LEDGER=1 and HERMCP_LEDGER_AUTH=key")
         _base = self.ledger_sso.surface.base        # the Ledger surface's own path prefix

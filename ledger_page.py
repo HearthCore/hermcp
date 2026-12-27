@@ -1156,7 +1156,7 @@ def page_html(poll_seconds: int, view_error: str = "", view_key: str = "", view_
                        "session_id": safe_token(session_id) or "",
                        "settings": settings_summary(settings, view_key, view_name) if settings else []},
                       ensure_ascii=False).replace("<", "\\u003c")
-    link = ('<p class="page"><a href="/ledger/approvals">Freigaben</a></p>'
+    link = ('<p class="page"><a href="/approvals">Freigaben</a></p>'
             if settings is not None and approvals_enabled(settings) else "")
     return (PAGE.replace("__APPROVALS__", link).replace("__APP_JS__", app_js())
             .replace("__SESSION_BAR__", session_bar or "")
