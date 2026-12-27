@@ -1,19 +1,26 @@
-"""The approvals card page of the Ledger: sign in, see open requests, decide them.
+"""The approvals card page of the Ledger: sign in, see what waits for a person, decide it.
+
+Two kinds of cards: calls hermcp refused (approval requests) and Hermes' own approvals and clarify questions.
 
 Server-rendered forms without script. Deciding needs a session made by the login form here: a Bearer token, the
 Ledger's read cookie and ``?key=`` never decide anything.
 
-Who decides: the Hermes webapp login everything; a hermcp key only with the `decide_requests` scope, and only what
-it could call itself (tool and profile). A key without that switch sees its own requests.
+Who decides: the Hermes webapp login everything; an OIDC sign-in within the scope of the key its identity is mapped
+to; a pasted hermcp key only with the `decide_requests` scope, and only what it could call itself (tool and
+profile). A key without that switch sees its own requests.
+Hermes' prompts: a key or OIDC sign-in needs the `approvals` scope and the profile to see them; a pasted key also
+`decide_requests` to answer. Neither gets `session`, only `once` and `deny`.
 """
 from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import secrets
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 from starlette.requests import Request
@@ -21,7 +28,8 @@ from starlette.responses import RedirectResponse, Response
 from starlette.routing import Route
 
 from . import webapp_auth
-from .adapters.approval_requests import PAGE_PATH
+from .adapters import approval_ledger, hermes_prompts
+from .adapters.approval_requests import PAGE_PATH, visible
 
 log = logging.getLogger("hermcp.ledger_approvals")
 
@@ -40,27 +48,54 @@ HEADERS = {
 
 @dataclass
 class Session:
-    kind: str           # "webapp" | "key"
+    kind: str           # "webapp" | "key" | "sso"
     subject: str        # key id, or the fingerprint of the webapp login
     csrf: str
     expires: float
     proof: str = ""     # key sessions: the key's hash, so rotating the key ends the session
+    identity: tuple[str, str] = ("", "")    # sso sessions: issuer and subject, which must stay mapped to the key
 
 
 class ApprovalPage:
     def __init__(self, app):
         self.app = app                       # HermcpApp
+        # SSO for this page is the SHARED boundary, not a second login implementation: a second
+        # LedgerSessions on its own Surface. It reuses _issue/_resolve/_deadline and the identity
+        # mapping re-check, so CSRF, replay, expiry, revocation and the authority record are the
+        # same code as the Ledger page's. What differs is only where it lives and what it is called.
+        from . import ledger_sso
+        self.sso = ledger_sso.LedgerSessions(app, surface=ledger_sso.APPROVALS)
+        # key + webapp sessions stay this page's own (the seam has no notion of a pasted key or a
+        # Hermes webapp login); they are never created by the OIDC path.
         self.sessions: dict[str, Session] = {}
 
     def routes(self) -> list[Route]:
         return [Route(PAGE_PATH, self.page, methods=["GET"]),
                 Route(PAGE_PATH + "/login", self.login, methods=["POST"]),
+                Route(PAGE_PATH + "/oidc", self.sso_start, methods=["GET"]),
                 Route(PAGE_PATH + "/decide", self.decide, methods=["POST"]),
+                Route(PAGE_PATH + "/answer", self.answer, methods=["POST"]),
                 Route(PAGE_PATH + "/logout", self.logout, methods=["POST"])]
 
     # -- who --------------------------------------------------------------------------
     async def _session(self, req: Request) -> tuple[Session | None, object]:
-        """(live session, key record or None). The login behind it is checked again on every request."""
+        """(live session, key record or None). The login behind it is checked again on every request.
+
+        An SSO session is the shared boundary's: raised and revoked there, with the same deadline
+        and the same identity-mapping re-check as the Ledger page. This method only asks it who the
+        caller is and adapts the answer to this page's own shape.
+        """
+        seam_session, _reason = self.sso.resolve_session(req)
+        if seam_session is not None:
+            rec = None
+            try:
+                self.app.keystore._load()
+                rec = self.app.keystore._keys.get(seam_session.key_id)
+            except Exception:  # noqa: BLE001 - an unreadable store leaves no record, not a crash
+                rec = None
+            return Session("sso", seam_session.key_id, self.sso.csrf_token(req),
+                           seam_session.expires, seam_session.key_fp), rec
+
         sid = req.cookies.get(COOKIE) or ""
         s = self.sessions.get(sid)
         if s is None:
@@ -88,12 +123,35 @@ class ApprovalPage:
     def _may_decide(self, session: Session, rec, request) -> bool:
         if session.kind == "webapp":
             return True
-        return rec.scopes.decide_requests and self._within_scope(rec, request)
+        return self._has_switch(session, rec) and self._within_scope(rec, request)
+
+    @staticmethod
+    def _has_switch(session: Session, rec) -> bool:
+        """Whether this login may decide — the SAME rule for every way of signing in.
+
+        A decision is an explicit authority, never a side effect of having signed in. An OIDC
+        sign-in proves *who* someone is; it does not by itself grant the right to approve a
+        request that another agent is blocked on. Both session kinds therefore have to carry the
+        ``decide_requests`` scope on the key they act as, and an SSO session may not borrow it
+        implicitly. What makes SSO different is only that the key is pinned by the identity map.
+        """
+        return bool(rec.scopes.decide_requests)
 
     def _may_see(self, session: Session, rec, request) -> bool:
         if self._may_decide(session, rec, request) or request.key_id == rec.id:
             return True
         return rec.scopes.approvals and self._within_scope(rec, request)
+
+    def _may_see_prompt(self, session: Session, rec, prompt) -> bool:
+        if session.kind == "webapp":
+            return True
+        tool = self.app.registry.tools.get("approvals_answer")
+        return bool(tool and rec.scopes.approvals and rec.scopes.tool_allowed(tool)[0] and prompt.attributed
+                    and rec.scopes.profile_allowed(prompt.profile))
+
+    def _may_answer_prompt(self, session: Session, rec, prompt) -> bool:
+        return self._may_see_prompt(session, rec, prompt) and (session.kind == "webapp"
+                                                                or self._has_switch(session, rec))
 
     # -- requests ---------------------------------------------------------------------
     def _guard(self, req: Request) -> Response | None:
@@ -138,17 +196,49 @@ class ApprovalPage:
                 kind, subject = "webapp", fingerprint
         if not kind:
             self.app.limiter.fail(ip)
-            return self._html("<p>Anmeldung abgelehnt.</p>" + _login_form(), 401)
+            return self._html("<p>Anmeldung abgelehnt.</p>" + self._login_form(), 401)
+        resp = self._back()
+        self._start_session(req, resp, Session(kind, subject, "", 0, proof))
+        return resp
+
+    def _start_session(self, req: Request, resp: Response, session: Session) -> None:
         now = time.time()
         self.sessions = {k: v for k, v in self.sessions.items() if v.expires > now}
         while len(self.sessions) >= MAX_SESSIONS:
             self.sessions.pop(next(iter(self.sessions)))
         sid = secrets.token_urlsafe(32)
-        self.sessions[sid] = Session(kind, subject, secrets.token_urlsafe(32), now + SESSION_TTL, proof)
-        resp = self._back()
+        session.csrf, session.expires = secrets.token_urlsafe(32), now + SESSION_TTL
+        self.sessions[sid] = session
         resp.set_cookie(COOKIE, sid, max_age=SESSION_TTL, httponly=True, samesite="strict",
                         secure=self.app.client_info(req).proto == "https", path=PAGE_PATH)
-        return resp
+
+    def _login_form(self) -> str:
+        sso = self.sso.available
+        # absolute: the provider returns to the public origin, where the cookie of the start has to be
+        return _login_form(f"{self.app.settings.public_origin}{PAGE_PATH}/oidc" if sso else "")
+
+    async def sso_start(self, req: Request) -> Response:
+        """The sign-in entry: hand the browser the seam's own start form, pre-signed.
+
+        The shared boundary's start endpoint is a CSRF-protected POST (that is what stops a third
+        party from beginning a login for someone). A GET here therefore does not start the
+        transaction itself - it returns a page that POSTs the form's own CSRF token to the seam,
+        which then does all of the work: callback path, state namespace, binding cookie.
+        """
+        if (refused := self._guard(req)) is not None:
+            return refused
+        if self.app.limiter.blocked(self.app.client_ip(req)):
+            return self._html("<p>Zu viele Fehlversuche. Später erneut versuchen.</p>", 429)
+        if not self.sso.available:
+            return self._html("<p>SSO ist nicht eingerichtet.</p>" + _back_link(), 404)
+        token = self.sso.csrf_token(req)
+        response = self._html(
+            f'<p>Weiterleitung zum Identitätsanbieter …</p>'
+            f'<form method="post" action="{html.escape(self.sso.surface.login_path)}">'
+            f'<input type="hidden" name="csrf" value="{html.escape(token)}">'
+            f'<input type="hidden" name="next" value="{html.escape(PAGE_PATH)}">'
+            f'<button class="btn solid">Mit SSO anmelden</button></form>', 200)
+        return self.sso.answer(req, response)
 
     async def _checked(self, req: Request):
         """(session, key record, form) for a POST that carries the session's CSRF token, else a refusal."""
@@ -183,7 +273,7 @@ class ApprovalPage:
             return self._html("<p>Diese Anfrage ist nicht mehr offen.</p>" + _back_link(), 409)
         if not self._may_decide(session, rec, request):
             return self._html("<p>Diese Anmeldung darf darüber nicht entscheiden.</p>" + _back_link(), 403)
-        by = "webapp login" if session.kind == "webapp" else f"key {rec.id}"
+        by = _by(session, rec)
         if store.decide(request.id, verdict == "approve", by) is None:
             return self._html("<p>Diese Anfrage ist nicht mehr offen.</p>" + _back_link(), 409)
         log.info("approval %s %s by %s", request.id, request.status, by)
@@ -192,34 +282,83 @@ class ApprovalPage:
                              duration_ms=0, detail=f"{request.tool} by {by}", meta={"via": "ledger"})
         return self._back()
 
+    async def answer(self, req: Request) -> Response:
+        checked = await self._checked(req)
+        if isinstance(checked, Response):
+            return checked
+        session, rec, form = checked
+        prompts, _ = await asyncio.to_thread(hermes_prompts.collect, self.app.settings)
+        prompt = next((p for p in prompts if p.ref == form.get("ref")), None)
+        if prompt is None:
+            return self._html("<p>Diese Frage ist nicht mehr offen.</p>" + _back_link(), 409)
+        if not self._may_answer_prompt(session, rec, prompt):
+            return self._html("<p>Diese Anmeldung darf darauf nicht antworten.</p>" + _back_link(), 403)
+        value = _answer_value(prompt, form, _choices(prompt, session))
+        if value is None:
+            return self._html("<p>Bitte eine angebotene Antwort wählen oder Text eingeben.</p>" + _back_link(), 400)
+        try:
+            taken = await asyncio.to_thread(hermes_prompts.answer, self.app.settings, prompt, value)
+        except (OSError, ValueError):
+            return self._html("<p>Das Gateway ist nicht erreichbar.</p>" + _back_link(), 502)
+        if not taken:
+            return self._html("<p>Diese Frage ist nicht mehr offen.</p>" + _back_link(), 409)
+        by = _by(session, rec)
+        decision = value if prompt.kind == "approval" else ""
+        log.info("hermes %s prompt answered by %s", prompt.kind, by)
+        if prompt.kind == "approval":
+            ctx = SimpleNamespace(settings=self.app.settings, profile=prompt.profile, surface="ledger",
+                                  principal=SimpleNamespace(client="", name=by))
+            await asyncio.to_thread(approval_ledger.settle, ctx, session_key=prompt.session_key or None,
+                                    run_id=prompt.run_id or None, approval_id=prompt.prompt_id, choice=value)
+        self.app.audit.write(key_id="" if session.kind == "webapp" else rec.id,
+                             key_name="webapp" if session.kind == "webapp" else rec.name,
+                             tool="hermes_prompt_answer", args={"prompt_id": prompt.prompt_id},
+                             profile=prompt.profile, status="ok", duration_ms=0,
+                             detail=f"{prompt.kind} by {by}", meta={"via": "ledger", "decision": decision})
+        return self._back()
+
     async def page(self, req: Request) -> Response:
         if (refused := self._guard(req)) is not None:
             return refused
         session, rec = await self._session(req)
         if session is None:
-            return self._html(_login_form(), 200)
+            return self._html(self._login_form(), 200)
         cards = [_card(r, session.csrf, self._may_decide(session, rec, r))
                  for r in self.app.approvals.pending() if self._may_see(session, rec, r)]
         who = "Webapp-Login" if session.kind == "webapp" else f"Schlüssel {html.escape(rec.name)}"
-        body = (f'<p>Angemeldet: {who} <form method="post" action="{PAGE_PATH}/logout">{_csrf(session.csrf)}'
-                '<button>Abmelden</button></form></p>'
-                + ("".join(cards) or "<p>Keine offenen Anfragen.</p>"))
-        return self._html(body, 200, refresh=True)
+        if session.kind == "sso":
+            who = f"SSO, {who}"
+        prompts, complete = await asyncio.to_thread(hermes_prompts.collect, self.app.settings)
+        prompts = [p for p in prompts if self._may_see_prompt(session, rec, p)]
+        hermes = [_prompt_card(p, session.csrf, _choices(p, session), self._may_answer_prompt(session, rec, p))
+                  for p in prompts]
+        note = "" if complete else '<p class="warn">▲ Das Gateway konnte nicht vollständig abgefragt werden.</p>'
+        panels = cards + hermes
+        grid = "".join(_numbered(p, i) for i, p in enumerate(panels, 1))
+        state = f"▲ {len(panels)} offen" if panels else "● nichts offen"
+        body = (f'<div class="page-head"><h1 class="page-title">freigaben<span class="dot">.</span></h1>'
+                f'<span class="sub">{state}</span></div>{note}'
+                + (f'<div class="ap-grid">{grid}</div>' if panels else '<p class="empty">Keine offenen Anfragen.</p>'))
+        account = (f'<span class="chip green">Angemeldet: {who}</span><form method="post" '
+                   f'action="{PAGE_PATH}/logout">{_csrf(session.csrf)}<button class="btn ghost">Abmelden</button></form>')
+        # reloading would wipe an answer being typed
+        return self._html(body, 200, refresh=not any(p.kind == "clarify" for p in prompts), account=account)
 
-    def _html(self, body: str, status: int, refresh: bool = False) -> Response:
+    def _html(self, body: str, status: int, refresh: bool = False, account: str = "", go: str = "") -> Response:
         meta = '<meta http-equiv="refresh" content="20">' if refresh else ""
+        if go:
+            meta = f'<meta http-equiv="refresh" content="0;url={go}">'
         return Response(
             '<!doctype html><html lang="de"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<meta name="robots" content="noindex, nofollow">{meta}<title>hermcp Freigaben</title>'
-            '<link rel="stylesheet" href="/ledger/assets/app.css"><style>'
-            '.ap{max-width:760px;margin:0 auto;padding:16px}.ap form{display:inline}'
-            '.card{border:1px solid #3a3f4b;border-radius:8px;padding:12px;margin:12px 0}'
-            '.ap pre{white-space:pre-wrap;word-break:break-all;margin:2px 0 8px}.warn{color:#ffb020}'
-            '.ap input{display:block;margin:4px 0 8px;padding:8px;width:100%;max-width:360px}'
-            '.ap button{padding:8px 16px;margin-right:8px;background:#232833;color:#e7e9ec;'
-            'border:1px solid #6b7280;border-radius:6px;cursor:pointer}</style></head><body><main class="ap">'
-            f'<h1>Freigaben</h1><p><a href="/ledger">Zum Ledger</a></p>{body}</main></body></html>',
+            '<link rel="stylesheet" href="/ledger/assets/app.css"></head><body><div class="shell">'
+            '<nav class="nav" aria-label="Ledger-Navigation"><div class="nav-in">'
+            '<a class="brand" href="/ledger"><b>hermcp</b> // ledger</a><div class="nav-links">'
+            '<a class="nav-link" href="/ledger">Zum Ledger</a>'
+            f'<a class="nav-link active" href="{PAGE_PATH}">▲ Freigaben</a></div>'
+            + (f'<div class="nav-right">{account}</div>' if account else "") + '</div></nav>'
+            f'<main class="page ap">{body}</main></div></body></html>',
             status_code=status, media_type="text/html", headers=HEADERS)
 
 
@@ -228,30 +367,114 @@ def _csrf(token: str) -> str:
 
 
 def _back_link() -> str:
-    return f'<p><a href="{PAGE_PATH}">Zurück</a></p>'
+    return f'<p><a class="btn" href="{PAGE_PATH}">Zurück</a></p>'
 
 
-def _login_form() -> str:
-    return (f'<div class="card"><h2>Hermes-Webapp-Login</h2><form method="post" action="{PAGE_PATH}/login">'
-            '<input name="username" autocomplete="username" placeholder="Benutzername" required>'
-            '<input name="password" type="password" autocomplete="current-password" placeholder="Passwort" required>'
-            '<button>Anmelden</button></form></div>'
-            f'<div class="card"><h2>hermcp-Schlüssel</h2><form method="post" action="{PAGE_PATH}/login">'
-            '<input name="key" type="password" autocomplete="off" placeholder="hmcp_…" required>'
-            '<button>Anmelden</button></form></div>')
+def _panel(title: str, cmd: str, body: str, foot: str, form: str = "", accent: bool = True) -> str:
+    """One Ledger tile. `title`, `cmd`, `body` and `foot` are HTML; `form` opens the form around body and foot."""
+    return (f'<section class="panel{" accent" if accent else ""}"><header class="panel-head">'
+            f'<span class="panel-no">__NO__ //</span><h2 class="panel-title">{title}</h2>'
+            f'<span class="panel-cmd"><span class="p">$</span> {cmd}</span></header>{form}'
+            f'<div class="panel-body">{body}</div><div class="panel-foot">{foot}</div>'
+            f'{"</form>" if form else ""}</section>')
+
+
+def _numbered(panel: str, number: int) -> str:
+    return panel.replace("__NO__", f"{number:02d}", 1)
+
+
+def _by(session: Session, rec) -> str:
+    if session.kind == "webapp":
+        return "webapp login"
+    return f"{'sso ' if session.kind == 'sso' else ''}key {rec.id}"
+
+
+def _login_form(sso_url: str = "") -> str:
+    def panel(title: str, cmd: str, fields: str) -> str:
+        return _panel(title, cmd, fields, '<button class="btn solid">Anmelden</button>',
+                      f'<form method="post" action="{PAGE_PATH}/login">', accent=False)
+
+    webapp = panel("Hermes-Webapp-Login", "login --webapp",
+                   '<input name="username" autocomplete="username" placeholder="Benutzername" required>'
+                   '<input name="password" type="password" autocomplete="current-password" placeholder="Passwort" '
+                   'required>')
+    key = panel("hermcp-Schlüssel", "login --key",
+                '<input name="key" type="password" autocomplete="off" placeholder="hmcp_…" required>')
+    panels = [webapp, key]
+    if sso_url:
+        panels.append(_panel("Single Sign-on", "login --oidc",
+                             '<p>Über den Identitätsanbieter, im Scope des zugeordneten Schlüssels.</p>',
+                             f'<a class="btn" href="{html.escape(sso_url)}">Mit SSO anmelden</a>',
+                             accent=False))
+    grid = "".join(_numbered(p, i) for i, p in enumerate(panels, 1))
+    return (f'<div class="page-head"><h1 class="page-title">freigaben<span class="dot">.</span></h1></div>'
+            f'<div class="ap-grid">{grid}</div>')
 
 
 def _card(r, csrf: str, may_decide: bool) -> str:
     e = html.escape
-    rows = "".join(f"<div><b>{e(k)}</b><pre>{e(v)}</pre></div>" for k, v in r.shown.items())
-    old = f"<div><b>bisheriger Wert</b><pre>{e(r.old)}</pre></div>" if r.old is not None else ""
-    warn = ('<p class="warn">Warnung: ${VAR} kopiert ein gespeichertes Geheimnis an diese Stelle.</p>'
+    rows = "".join(f'<b>{e(k)}</b><pre>{e(v)}</pre>' for k, v in r.shown.items())
+    old = f'<b>bisheriger Wert</b><pre>{e(r.old)}</pre>' if r.old is not None else ""
+    warn = ('<p class="warn">▲ Warnung: ${VAR} kopiert ein gespeichertes Geheimnis an diese Stelle.</p>'
             if r.warning else "")
-    buttons = (f'<form method="post" action="{PAGE_PATH}/decide">{_csrf(csrf)}'
-               f'<input type="hidden" name="id" value="{e(r.id)}">'
-               '<button name="verdict" value="approve">Einmal freigeben</button>'
-               '<button name="verdict" value="deny">Ablehnen</button></form>'
-               if may_decide else "<p>Diese Anmeldung darf darüber nicht entscheiden.</p>")
     left = max(0, int(r.expires - time.time()) // 60)
-    return (f'<div class="card"><h2>{e(r.tool)}</h2><p>Schlüssel {e(r.key_name)}, Profil {e(r.profile)}, '
-            f'noch {left} min</p><p>{e(r.reasons)}</p>{warn}{rows}{old}{buttons}</div>')
+    body = (f'<p class="ap-meta">Schlüssel {e(r.key_name)}, Profil {e(r.profile)}, noch {left} min</p>'
+            f'<p>{e(r.reasons)}</p>{warn}{rows}{old}')
+    if not may_decide:
+        return _panel(e(r.tool), "approve", body, "Diese Anmeldung darf darüber nicht entscheiden.")
+    form = (f'<form method="post" action="{PAGE_PATH}/decide">{_csrf(csrf)}'
+            f'<input type="hidden" name="id" value="{e(r.id)}">')
+    return _panel(e(r.tool), "approve", body,
+                  '<button class="btn solid" name="verdict" value="approve">Einmal freigeben</button>'
+                  '<button class="btn red" name="verdict" value="deny">Ablehnen</button>', form)
+
+
+LABELS = {"once": "Einmal erlauben", "session": "Für diese Sitzung", "deny": "Ablehnen"}
+STYLES = {"once": "btn solid", "session": "btn", "deny": "btn red"}
+
+
+def _choices(prompt, session: Session) -> list[str]:
+    """What this sign-in may answer: a clarify question's options, or the approval choices."""
+    if prompt.kind == "clarify":
+        return prompt.choices
+    return [c for c in prompt.choices if session.kind == "webapp" or c != "session"]
+
+
+def _answer_value(prompt, form: dict[str, str], choices: list[str]) -> str | None:
+    """The value to send, from the options offered now; None when the form holds no usable answer."""
+    if prompt.kind == "approval":
+        return form.get("choice") if form.get("choice") in choices else None
+    if form.get("skip"):
+        return ""
+    picked = [label for i, label in enumerate(choices)
+              if (form.get(f"pick{i}") if prompt.multi_select else form.get("pick") == str(i))]
+    own = (form.get("text") or "").strip()
+    if prompt.multi_select:
+        picked += [own] if own else []
+        return json.dumps(picked, ensure_ascii=False) if picked else None
+    return own or (picked[0] if picked else None)
+
+
+def _prompt_card(p, csrf: str, choices: list[str], may_answer: bool) -> str:
+    e = html.escape
+    shown = [visible(c) for c in p.choices]
+    where = f"Lauf {p.run_id}" if p.source == "run" else f"Sitzung {p.session_key}"
+    title, cmd = (("Hermes fragt", "clarify") if p.kind == "clarify"
+                  else ("Hermes will freigeben lassen", "approval"))
+    body = (f'<p class="ap-meta">Profil {e(p.profile)}, {e(visible(where))}</p><pre>{e(visible(p.text))}</pre>'
+            + (f"<p>{e(visible(p.description))}</p>" if p.description else ""))
+    if not may_answer:
+        return _panel(title, cmd, body, "Diese Anmeldung darf darauf nicht antworten.")
+    form = (f'<form method="post" action="{PAGE_PATH}/answer">{_csrf(csrf)}'
+            f'<input type="hidden" name="ref" value="{p.ref}">')
+    if p.kind == "approval":
+        buttons = "".join(f'<button class="{STYLES[c]}" name="choice" value="{c}">{LABELS[c]}</button>'
+                          for c in choices)
+        return _panel(title, cmd, body, buttons, form)
+    kind = "checkbox" if p.multi_select else "radio"
+    options = "".join(
+        f'<label class="ap-option"><input type="{kind}" name="{f"pick{i}" if p.multi_select else "pick"}" '
+        f'value="{i}">{e(c)}</label>' for i, c in enumerate(shown))
+    body += f'{options}<input type="text" name="text" placeholder="Eigene Antwort" maxlength="4000">'
+    return _panel(title, cmd, body, '<button class="btn solid">Antworten</button>'
+                  '<button class="btn ghost" name="skip" value="1">Überspringen</button>', form)

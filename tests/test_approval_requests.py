@@ -13,7 +13,7 @@ from hermcp.app import create_app
 from hermcp.scopes import Scopes
 from hermcp.settings import load_settings
 
-PAGE = "/ledger/approvals"
+PAGE = "/approvals"        # the approvals page owns its own surface base, not a path under /ledger
 ORIGIN = {"origin": "http://testserver"}
 
 

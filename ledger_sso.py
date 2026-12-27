@@ -237,6 +237,24 @@ LEDGER = Surface(
 )
 
 
+# The Ledger approvals page (#224) is the second surface on this boundary. It authenticates against
+# the same IdP and must go through the same validation path - a second flow would be a second place
+# to get CSRF, replay, expiry and revocation wrong. What it owns is only its *location*: its own
+# base, its own two paths, and its own cookie and state names, because one origin sends every
+# cookie and colliding names would let one surface overwrite the other's session.
+APPROVALS = Surface(
+    name="Approvals",
+    base="/approvals",
+    callback_path="/approvals/auth/callback",
+    session_cookie="hermcp_approvals_sid",
+    csrf_cookie="hermcp_approvals_csrf",
+    login_path="/approvals/auth/login",
+    logout_path="/approvals/auth/logout",
+    state_prefix="approvals:",
+    bind_prefix="hermcp_approvals_bind",
+)
+
+
 def _creds(request: Request, cookie_name: str = SESSION_COOKIE) -> Optional[tuple[str, str]]:
     """``(sid, secret)`` from *that surface's* session cookie, or None.
 
@@ -499,6 +517,17 @@ class LedgerSessions:
                 self._sessions[sid] = _SessionRec(**{**rec.__dict__, "revoked": True})
                 self._sessions.pop(sid, None)
 
+    def resolve_session(self, request: Request):
+        """``(Session, reason)`` for this surface's cookie — the record, not just the principal.
+
+        `session_principal` answers "who"; a page that also needs the mapped key id, its token
+        fingerprint and the exact deadline needs the session itself. Same store, same checks.
+        """
+        creds = _creds(request, self.surface.session_cookie)
+        if creds is None:
+            return None, ""
+        return self._resolve(*creds)
+
     def session_principal(self, request: Request) -> tuple[Optional[Principal], str]:
         """``(principal, reason)`` from the browser cookie. ``reason`` is set when a cookie was
         presented but no longer resolves (expired, revoked, rotated, forged)."""
@@ -655,6 +684,29 @@ class LedgerSessions:
                 self.revoke(creds[0])
             self._clear_session(response)
         return response
+
+    def routes(self, page) -> list:
+        """The three auth routes THIS surface answers, bound to `page`'s own landing behaviour.
+
+        A second surface gets exactly the same session machinery on its own paths: no second
+        callback, no second state namespace and no module constant that would make it answer on
+        the Ledger's path by accident. `page` is only what to show when there is nothing to say -
+        the surface owns everything that decides *whether* there is a session.
+        """
+        from starlette.routing import Route as _Route
+
+        async def start(request: Request) -> Response:
+            return await self.start(request)
+
+        async def callback(request: Request) -> Response:
+            return await self.callback(request)
+
+        async def logout(request: Request) -> Response:
+            return await self.logout(request)
+
+        return [_Route(self.surface.login_path, start, methods=["POST"]),
+                _Route(self.surface.callback_path, callback, methods=["GET"]),
+                _Route(self.surface.logout_path, logout, methods=["POST"])]
 
     # -- CSRF -----------------------------------------------------------------------------
     # One per-process secret signs a random nonce per browser: the double-submit cookie pattern
