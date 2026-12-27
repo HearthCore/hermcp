@@ -256,30 +256,33 @@ class ApprovalPage:
         who = "Webapp-Login" if session.kind == "webapp" else f"Schlüssel {html.escape(rec.name)}"
         prompts, complete = await asyncio.to_thread(hermes_prompts.collect, self.app.settings)
         prompts = [p for p in prompts if self._may_see_prompt(session, rec, p)]
-        hermes = "".join(_prompt_card(p, session.csrf, _choices(p, session), self._may_answer_prompt(session, rec, p))
-                         for p in prompts)
-        note = "" if complete else '<p class="warn">Das Gateway konnte nicht vollständig abgefragt werden.</p>'
-        body = (f'<p>Angemeldet: {who} <form method="post" action="{PAGE_PATH}/logout">{_csrf(session.csrf)}'
-                f'<button>Abmelden</button></form></p>{note}'
-                + ("".join(cards) + hermes or "<p>Keine offenen Anfragen.</p>"))
+        hermes = [_prompt_card(p, session.csrf, _choices(p, session), self._may_answer_prompt(session, rec, p))
+                  for p in prompts]
+        note = "" if complete else '<p class="warn">▲ Das Gateway konnte nicht vollständig abgefragt werden.</p>'
+        panels = cards + hermes
+        grid = "".join(_numbered(p, i) for i, p in enumerate(panels, 1))
+        state = f"▲ {len(panels)} offen" if panels else "● nichts offen"
+        body = (f'<div class="page-head"><h1 class="page-title">freigaben<span class="dot">.</span></h1>'
+                f'<span class="sub">{state}</span></div>{note}'
+                + (f'<div class="ap-grid">{grid}</div>' if panels else '<p class="empty">Keine offenen Anfragen.</p>'))
+        account = (f'<span class="chip green">Angemeldet: {who}</span><form method="post" '
+                   f'action="{PAGE_PATH}/logout">{_csrf(session.csrf)}<button class="btn ghost">Abmelden</button></form>')
         # reloading would wipe an answer being typed
-        return self._html(body, 200, refresh=not any(p.kind == "clarify" for p in prompts))
+        return self._html(body, 200, refresh=not any(p.kind == "clarify" for p in prompts), account=account)
 
-    def _html(self, body: str, status: int, refresh: bool = False) -> Response:
+    def _html(self, body: str, status: int, refresh: bool = False, account: str = "") -> Response:
         meta = '<meta http-equiv="refresh" content="20">' if refresh else ""
         return Response(
             '<!doctype html><html lang="de"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<meta name="robots" content="noindex, nofollow">{meta}<title>hermcp Freigaben</title>'
-            '<link rel="stylesheet" href="/ledger/assets/app.css"><style>'
-            '.ap{max-width:760px;margin:0 auto;padding:16px}.ap form{display:inline}'
-            '.card{border:1px solid #3a3f4b;border-radius:8px;padding:12px;margin:12px 0}'
-            '.ap pre{white-space:pre-wrap;word-break:break-all;margin:2px 0 8px}.warn{color:#ffb020}'
-            '.ap input{display:block;margin:4px 0 8px;padding:8px;width:100%;max-width:360px}'
-            '.ap input[type=radio],.ap input[type=checkbox]{display:inline;width:auto;margin-right:8px}'
-            '.ap button{padding:8px 16px;margin-right:8px;background:#232833;color:#e7e9ec;'
-            'border:1px solid #6b7280;border-radius:6px;cursor:pointer}</style></head><body><main class="ap">'
-            f'<h1>Freigaben</h1><p><a href="/ledger">Zum Ledger</a></p>{body}</main></body></html>',
+            '<link rel="stylesheet" href="/ledger/assets/app.css"></head><body><div class="shell">'
+            '<nav class="nav" aria-label="Ledger-Navigation"><div class="nav-in">'
+            '<a class="brand" href="/ledger"><b>hermcp</b> // ledger</a><div class="nav-links">'
+            '<a class="nav-link" href="/ledger">Zum Ledger</a>'
+            f'<a class="nav-link active" href="{PAGE_PATH}">▲ Freigaben</a></div>'
+            + (f'<div class="nav-right">{account}</div>' if account else "") + '</div></nav>'
+            f'<main class="page ap">{body}</main></div></body></html>',
             status_code=status, media_type="text/html", headers=HEADERS)
 
 
@@ -288,36 +291,57 @@ def _csrf(token: str) -> str:
 
 
 def _back_link() -> str:
-    return f'<p><a href="{PAGE_PATH}">Zurück</a></p>'
+    return f'<p><a class="btn" href="{PAGE_PATH}">Zurück</a></p>'
+
+
+def _panel(title: str, cmd: str, body: str, foot: str, form: str = "", accent: bool = True) -> str:
+    """One Ledger tile. `title`, `cmd`, `body` and `foot` are HTML; `form` opens the form around body and foot."""
+    return (f'<section class="panel{" accent" if accent else ""}"><header class="panel-head">'
+            f'<span class="panel-no">__NO__ //</span><h2 class="panel-title">{title}</h2>'
+            f'<span class="panel-cmd"><span class="p">$</span> {cmd}</span></header>{form}'
+            f'<div class="panel-body">{body}</div><div class="panel-foot">{foot}</div>'
+            f'{"</form>" if form else ""}</section>')
+
+
+def _numbered(panel: str, number: int) -> str:
+    return panel.replace("__NO__", f"{number:02d}", 1)
 
 
 def _login_form() -> str:
-    return (f'<div class="card"><h2>Hermes-Webapp-Login</h2><form method="post" action="{PAGE_PATH}/login">'
-            '<input name="username" autocomplete="username" placeholder="Benutzername" required>'
-            '<input name="password" type="password" autocomplete="current-password" placeholder="Passwort" required>'
-            '<button>Anmelden</button></form></div>'
-            f'<div class="card"><h2>hermcp-Schlüssel</h2><form method="post" action="{PAGE_PATH}/login">'
-            '<input name="key" type="password" autocomplete="off" placeholder="hmcp_…" required>'
-            '<button>Anmelden</button></form></div>')
+    def panel(title: str, cmd: str, fields: str) -> str:
+        return _panel(title, cmd, fields, '<button class="btn solid">Anmelden</button>',
+                      f'<form method="post" action="{PAGE_PATH}/login">', accent=False)
+
+    webapp = panel("Hermes-Webapp-Login", "login --webapp",
+                   '<input name="username" autocomplete="username" placeholder="Benutzername" required>'
+                   '<input name="password" type="password" autocomplete="current-password" placeholder="Passwort" '
+                   'required>')
+    key = panel("hermcp-Schlüssel", "login --key",
+                '<input name="key" type="password" autocomplete="off" placeholder="hmcp_…" required>')
+    return (f'<div class="page-head"><h1 class="page-title">freigaben<span class="dot">.</span></h1></div>'
+            f'<div class="ap-grid">{_numbered(webapp, 1)}{_numbered(key, 2)}</div>')
 
 
 def _card(r, csrf: str, may_decide: bool) -> str:
     e = html.escape
-    rows = "".join(f"<div><b>{e(k)}</b><pre>{e(v)}</pre></div>" for k, v in r.shown.items())
-    old = f"<div><b>bisheriger Wert</b><pre>{e(r.old)}</pre></div>" if r.old is not None else ""
-    warn = ('<p class="warn">Warnung: ${VAR} kopiert ein gespeichertes Geheimnis an diese Stelle.</p>'
+    rows = "".join(f'<b>{e(k)}</b><pre>{e(v)}</pre>' for k, v in r.shown.items())
+    old = f'<b>bisheriger Wert</b><pre>{e(r.old)}</pre>' if r.old is not None else ""
+    warn = ('<p class="warn">▲ Warnung: ${VAR} kopiert ein gespeichertes Geheimnis an diese Stelle.</p>'
             if r.warning else "")
-    buttons = (f'<form method="post" action="{PAGE_PATH}/decide">{_csrf(csrf)}'
-               f'<input type="hidden" name="id" value="{e(r.id)}">'
-               '<button name="verdict" value="approve">Einmal freigeben</button>'
-               '<button name="verdict" value="deny">Ablehnen</button></form>'
-               if may_decide else "<p>Diese Anmeldung darf darüber nicht entscheiden.</p>")
     left = max(0, int(r.expires - time.time()) // 60)
-    return (f'<div class="card"><h2>{e(r.tool)}</h2><p>Schlüssel {e(r.key_name)}, Profil {e(r.profile)}, '
-            f'noch {left} min</p><p>{e(r.reasons)}</p>{warn}{rows}{old}{buttons}</div>')
+    body = (f'<p class="ap-meta">Schlüssel {e(r.key_name)}, Profil {e(r.profile)}, noch {left} min</p>'
+            f'<p>{e(r.reasons)}</p>{warn}{rows}{old}')
+    if not may_decide:
+        return _panel(e(r.tool), "approve", body, "Diese Anmeldung darf darüber nicht entscheiden.")
+    form = (f'<form method="post" action="{PAGE_PATH}/decide">{_csrf(csrf)}'
+            f'<input type="hidden" name="id" value="{e(r.id)}">')
+    return _panel(e(r.tool), "approve", body,
+                  '<button class="btn solid" name="verdict" value="approve">Einmal freigeben</button>'
+                  '<button class="btn red" name="verdict" value="deny">Ablehnen</button>', form)
 
 
 LABELS = {"once": "Einmal erlauben", "session": "Für diese Sitzung", "deny": "Ablehnen"}
+STYLES = {"once": "btn solid", "session": "btn", "deny": "btn red"}
 
 
 def _choices(prompt, session: Session) -> list[str]:
@@ -346,20 +370,22 @@ def _prompt_card(p, csrf: str, choices: list[str], may_answer: bool) -> str:
     e = html.escape
     shown = [visible(c) for c in p.choices]
     where = f"Lauf {p.run_id}" if p.source == "run" else f"Sitzung {p.session_key}"
-    title = "Hermes fragt" if p.kind == "clarify" else "Hermes will freigeben lassen"
-    head = (f'<div class="card"><h2>{title}</h2><p>Profil {e(p.profile)}, {e(visible(where))}</p>'
-            f'<pre>{e(visible(p.text))}</pre>'
+    title, cmd = (("Hermes fragt", "clarify") if p.kind == "clarify"
+                  else ("Hermes will freigeben lassen", "approval"))
+    body = (f'<p class="ap-meta">Profil {e(p.profile)}, {e(visible(where))}</p><pre>{e(visible(p.text))}</pre>'
             + (f"<p>{e(visible(p.description))}</p>" if p.description else ""))
     if not may_answer:
-        return head + "<p>Diese Anmeldung darf darauf nicht antworten.</p></div>"
+        return _panel(title, cmd, body, "Diese Anmeldung darf darauf nicht antworten.")
     form = (f'<form method="post" action="{PAGE_PATH}/answer">{_csrf(csrf)}'
             f'<input type="hidden" name="ref" value="{p.ref}">')
     if p.kind == "approval":
-        buttons = "".join(f'<button name="choice" value="{c}">{LABELS[c]}</button>' for c in choices)
-        return f"{head}{form}{buttons}</form></div>"
+        buttons = "".join(f'<button class="{STYLES[c]}" name="choice" value="{c}">{LABELS[c]}</button>'
+                          for c in choices)
+        return _panel(title, cmd, body, buttons, form)
     kind = "checkbox" if p.multi_select else "radio"
     options = "".join(
-        f'<label><input type="{kind}" name="{f"pick{i}" if p.multi_select else "pick"}" value="{i}">{e(c)}</label><br>'
-        for i, c in enumerate(shown))
-    return (f'{head}{form}{options}<input name="text" placeholder="Eigene Antwort" maxlength="4000">'
-            '<button>Antworten</button><button name="skip" value="1">Überspringen</button></form></div>')
+        f'<label class="ap-option"><input type="{kind}" name="{f"pick{i}" if p.multi_select else "pick"}" '
+        f'value="{i}">{e(c)}</label>' for i, c in enumerate(shown))
+    body += f'{options}<input type="text" name="text" placeholder="Eigene Antwort" maxlength="4000">'
+    return _panel(title, cmd, body, '<button class="btn solid">Antworten</button>'
+                  '<button class="btn ghost" name="skip" value="1">Überspringen</button>', form)
