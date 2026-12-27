@@ -14,6 +14,7 @@ This page preserves the detailed previous README, so the shorter landing page lo
 | Agent runs, named chat dispatch, Kanban work, workstream membership | [Inbox and runs](inbox-and-runs.md) · [Client sessions](client-sessions.md) · [Session lineage](session-lineage-s6.md) |
 | Native MCP Events, typed scopes, delivery and subscriptions | [MCP Events](mcp-events-slices.md) · [Inbox and runs](inbox-and-runs.md) |
 | Approvals | [Approvals](approvals.md) |
+| Clarifications (native `clarify`: discover, answer, origin chain, lifecycle events) | [Clarification controls](clarify-controls.md) |
 | Gateway and dashboard | [Dashboard control](dashboard-control.md) · [Ledger](ledger.md) |
 | Tool discovery, exact schemas, annotations, provenance | [Tool surface](tool-surface.md) · [Catalog](tools.html) · [Annotations](tool-annotations.md) · [Provenance](provenance.md) |
 | Local development, design, troubleshooting | [Development](development.md) · [Design contract](DESIGN.md) · [Troubleshooting](troubleshooting.md) |

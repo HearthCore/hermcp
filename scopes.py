@@ -25,6 +25,8 @@ class Scopes:
                                     # never implied by admin or '*'; additionally needs access=admin
     decide_requests: bool = False   # this key may decide approval requests on the Ledger page: explicit opt-in,
                                     # never implied by admin, '*' or `approvals`
+    clarify: bool = False          # may read a clarification's question/options text (clarify content): explicit
+                                   # opt-in, never implied by approvals — an answer is not permission (#205)
 
     def __post_init__(self) -> None:
         if self.access not in ACCESS_LEVELS:
@@ -41,12 +43,13 @@ class Scopes:
         self.inbox_push = self.inbox_push is True
         self.approvals_always = self.approvals_always is True
         self.decide_requests = self.decide_requests is True
+        self.clarify = self.clarify is True
 
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> "Scopes":
         d = d or {}
         known = {"access", "toolsets", "profiles", "deny_tools", "approvals", "secrets_write", "dangerous", "inbox_push",
-                 "approvals_always", "decide_requests"}
+                 "approvals_always", "decide_requests", "clarify"}
         extra = set(d) - known
         if extra:
             raise ScopeError(f"unknown scope fields: {sorted(extra)}")
@@ -60,6 +63,7 @@ class Scopes:
             "approvals_always": self.approvals_always,
             # written only when set, so a key store without it still loads in an older release
             **({"decide_requests": True} if self.decide_requests else {}),
+            **({"clarify": True} if self.clarify else {}),
         }
 
     # -- checks -------------------------------------------------------------------------

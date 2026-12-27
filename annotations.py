@@ -164,6 +164,9 @@ OVERRIDES: dict[str, str] = {
     # -- refusals and approvals can authorise a destructive call ------------------------
     "approvals_answer": "D",
     "chat_run_approval": "D",
+    # An answer resolves the native waiter of its turn and cannot be undone: destructive. A repeat
+    # after the waiter is gone is refused rather than applied twice.
+    "clarify_answer": "D",
     # -- own network I/O ----------------------------------------------------------------
     "kanban_decompose": "G",          # auxiliary model may overwrite the root and fan out
     "kanban_specify": "G",            # auxiliary model overwrites title/body
@@ -198,6 +201,8 @@ TITLE_OVERRIDES: dict[str, str] = {
     "capture_report": "Report captured client requests",
     "status_usage": "Usage and cost report",
     "status_doctor": "Run doctor diagnostics",
+    "clarify_answer": "Answer a native clarification",
+    "clarify_pending": "List pending clarifications",
 }
 
 #: Words that must not be title-cased by the mechanical rule.

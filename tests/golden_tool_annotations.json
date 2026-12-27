@@ -152,6 +152,24 @@
   },
   "title": "Chat session queue"
  },
+ "clarify_answer": {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "title": "Answer a native clarification"
+ },
+ "clarify_pending": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "title": "List pending clarifications"
+ },
  "clients_overview": {
   "annotations": {
    "destructiveHint": false,
