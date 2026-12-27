@@ -6,6 +6,12 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+### Fixed
+
+- **Ledger sign-in page no longer calls an unconfigured SSO "temporarily unavailable":** it now says
+  whether single sign-on is not switched on, not fully set up, or could not be started at the identity
+  provider. The missing setting is named in the server log and in `hermes hermcp doctor`, not on the page.
+
 ## [0.2.4] - 2026-12-27
 
 Feature release for MCP Apps clients, plus a read-only Ledger route foundation and one auth-output
