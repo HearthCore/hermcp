@@ -6,11 +6,13 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+### Added
+
+- **Workboard (`workboard`, MCP Apps):** one read-only view of bot chats, running agents, recent sessions, the key's workstreams and open Kanban cards. Clients can open it from their sidebar or as a side panel. Every section needs the right to call the tool behind it; a section whose tool the key may not call is named in `hidden`. A profile-restricted key only ever sees the profiles it is scoped to. See [Workboard](docs/workboard.md).
+
 ## [0.2.3] - 2026-12-27
 
 ### Added
-
-- **Workboard (`workboard`, MCP Apps):** one read-only view of bot chats, running agents, recent sessions, the key's workstreams and open Kanban cards. Clients can open it from their sidebar or as a side panel. Every section needs the right to call the tool behind it. See [Workboard](docs/workboard.md).
 
 - **Ledger card in the chat (MCP Apps):** clients with the `io.modelcontextprotocol/ui` extension show a card on `ledger` with verdict, counts, running runs, waiting approvals and a button to `/approvals`. The card decides nothing, and other clients keep the text digest. See [Ledger card](docs/ledger-card.md).
 

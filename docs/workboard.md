@@ -18,6 +18,17 @@ A workstream appears under a bot chat when one of its runs ran in that chat's se
 
 The view reads once when it opens and again on "Refresh". It does not poll. One `workboard` call counts as one call against the key's rate limit and writes one audit record.
 
+## What a profile-restricted key sees
+
+`workboard` is classified **own** in the pinning table: it reduces its whole answer to the key's profile(s), it does not take a `profile` argument, and it is therefore not registered `profile_aware` (a `profile` parameter would have to be forced back to the same set the handler already filters by). The filter is enforced at two points, not only inherited from the tools it calls:
+
+- **Profile list** — `_allowed_profiles()` is the one place that decides which profiles exist for this key; a name outside `scopes.profiles` never enters the profile list, the session scan or the bot-chat scan.
+- **Kanban rows** — every card row (the board section and the workstream members) passes `_in_scope()`, which drops a row whose `assignee` the key may not see. A foreign card is dropped, never copied with its title, id or board. `open` and `by_status` are recomputed from the kept rows.
+
+Each delegated tool enforces its own scope too (`kanban_list` forces `--assignee` per profile, `agents_live` narrows to the key's profiles, `sessions_list` takes the profile it was handed). The tests in `tests/test_workboard.py` cover a pinned restricted key: the foreign card is absent, the foreign profile is absent from `profiles`/`sessions`/`bot_chats`, a second restricted profile is not reachable through the `board` argument, and an admin key still sees everything.
+
+`_meta.profile` is `null` for this tool, deliberately: there is no single profile a Workboard answer belongs to. That is not a permission signal — the scope is enforced in the handler and is visible through `hermes_whoami` (`profile_restricted`, `bound_profile`).
+
 ## Where it opens
 
 | Client | In a conversation | Beside the chat | Without a prompt | Status |

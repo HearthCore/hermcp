@@ -105,15 +105,32 @@ def test_every_section_answers_for_a_full_key(make, monkeypatch):  # noqa: F811
     app = make()
     _, token = app.key(access="read")
     get_inbox(app.settings).ws_open("ws-cards", app.ks.authenticate(token).id, "agent")
-    get_inbox(app.settings).ws_bind("ws-cards", app.ks.authenticate(token).id, "card", "t_unknown",
+    get_inbox(app.settings).ws_bind("ws-cards", app.ks.authenticate(token).id, "card", "t_1",
                                     scope="default", board="default")
     out = board(app, token)
     assert not out.get("hidden")
     assert {"bot_chats", "live", "sessions", "kanban", "workstreams"} <= set(out)
     assert set(out.get("errors", {})) <= {"live"}, out["errors"]
-    assert out["workstreams"][0]["cards"][0]["card_id"] == "t_unknown"
+    assert out["workstreams"][0]["cards"][0]["card_id"] == "t_1"     # a listed card keeps its row
+    assert "hidden_cards" not in out["workstreams"][0]
     (card,) = out["kanban"]["cards"]
     assert (card["card_id"], card["status"]) == ("t_1", "running") and out["kanban"]["open"] == 1
+
+
+def test_a_card_the_key_cannot_list_is_counted_not_named(make, monkeypatch):  # noqa: F811
+    """No row is invented for a member card this key cannot see: a bare id is still foreign card data."""
+    monkeypatch.setenv("FAKE_HERMES_REPLY", json.dumps([{"id": "t_1", "title": "Fix login", "status": "running"}]))
+    app = make()
+    _, token = app.key(access="read")
+    key = app.ks.authenticate(token)
+    get_inbox(app.settings).ws_open("ws-gone", key.id, key.name)
+    get_inbox(app.settings).ws_bind("ws-gone", key.id, "card", "t_vanished",
+                                    scope="default", board="default")
+    out = board(app, token)
+    body = json.dumps(out)
+    assert "t_vanished" not in body and "t_vanished" not in json.dumps(out.get("workstreams"))
+    (ws,) = out["workstreams"]
+    assert ws["cards"] == [] and ws["hidden_cards"] == 1
 
 
 def test_a_profile_bound_key_sees_only_its_profile(rig):  # noqa: F811
@@ -125,3 +142,86 @@ def test_a_profile_bound_key_sees_only_its_profile(rig):  # noqa: F811
     assert out["profiles"] == {"shown": 1, "total": 1}
     assert [c["profile"] for c in out["bot_chats"]] == ["researcher"]
     assert "local-aaaaaaaaaaaaaaaa" not in json.dumps(out)
+
+
+# ---- a pinned restricted key and Kanban: the foreign card never reaches the answer (#235 QA) -------------------
+FOREIGN = {"id": "t_forbidden", "title": "default-only secret", "status": "ready", "assignee": "default"}
+MINE = {"id": "t_mine", "title": "researcher mine", "status": "ready", "assignee": "researcher"}
+NONE = {"id": "t_nobody", "title": "unassigned", "status": "triage", "assignee": None}
+
+
+def _kanban_rig(make, monkeypatch, rows):  # noqa: F811 - `make` is the app fixture, passed through
+    """An app whose kanban CLI lists `rows` regardless of --assignee: the worst case for a filter."""
+    from hermcp.tools import kanban
+    monkeypatch.setenv("FAKE_HERMES_REPLY", json.dumps(rows))
+    seen = []
+    real = kanban.cli_json
+
+    def spy(argv, profile=None, timeout=30.0):
+        seen.append(list(argv))
+        return real(argv, profile, timeout)
+    monkeypatch.setattr(kanban, "cli_json", spy)
+    app = make()
+    return app, seen
+
+
+def test_a_pinned_key_never_sees_a_foreign_card(make, monkeypatch):  # noqa: F811
+    app, seen = _kanban_rig(make, monkeypatch, [MINE, FOREIGN])
+    _, token = app.key("pinned", access="read", profiles=["researcher"])
+    out = board(app, token)
+    body = json.dumps(out)
+    assert [c["card_id"] for c in out["kanban"]["cards"]] == ["t_mine"], out["kanban"]
+    assert out["kanban"]["open"] == 1 and out["kanban"]["by_status"] == {"ready": 1}
+    for leak in ("t_forbidden", "default-only secret"):
+        assert leak not in body, leak                     # negative: dropped, not copied
+    assert any("--assignee" in argv and "researcher" in argv for argv in seen), seen
+
+
+def test_an_unassigned_card_is_dropped_for_a_restricted_key(make, monkeypatch):  # noqa: F811
+    app, _ = _kanban_rig(make, monkeypatch, [MINE, NONE])
+    _, token = app.key("pinned", access="read", profiles=["researcher"])
+    body = json.dumps(board(app, token))
+    assert [c["card_id"] for c in json.loads(body)["kanban"]["cards"]] == ["t_mine"]
+    assert "t_nobody" not in body and "unassigned" not in body
+
+
+def test_an_admin_key_still_sees_every_card(make, monkeypatch):  # noqa: F811
+    app, _ = _kanban_rig(make, monkeypatch, [MINE, FOREIGN])
+    _, admin = app.key("boss", access="admin")
+    ids = {c["card_id"] for c in board(app, admin)["kanban"]["cards"]}
+    assert ids == {"t_mine", "t_forbidden"}                 # the filter must not narrow an unrestricted key
+
+
+def test_the_board_argument_cannot_reach_a_profile_outside_the_key(make, monkeypatch):  # noqa: F811
+    app, _ = _kanban_rig(make, monkeypatch, [MINE, FOREIGN])
+    _, token = app.key("pinned", access="read", profiles=["researcher"])
+    out = board(app, token)                                  # `board` names a board, never a profile
+    assert out["profiles"] == {"shown": 1, "total": 1}
+    assert "default" not in {c.get("assignee") for c in out["kanban"]["cards"]}
+
+
+def test_workstream_cards_are_scope_filtered_too(make, monkeypatch):  # noqa: F811
+    app, _ = _kanban_rig(make, monkeypatch, [MINE, FOREIGN])
+    _, token = app.key("pinned", access="read", profiles=["researcher"])
+    key = app.ks.authenticate(token)
+    box = get_inbox(app.settings)
+    box.ws_open("ws-mixed", key.id, key.name)
+    box.ws_bind("ws-mixed", key.id, "card", "t_mine", scope="default", board="default")
+    box.ws_bind("ws-mixed", key.id, "card", "t_forbidden", scope="default", board="default")
+    body = json.dumps(board(app, token))
+    assert "t_forbidden" not in body and "default-only secret" not in body
+    assert [c["card_id"] for c in json.loads(body)["workstreams"][0]["cards"]] == ["t_mine"]
+
+
+def test_the_workboard_is_classified_own_and_has_no_profile_argument():
+    """The classification QA asked for, asserted where it is decided: no `profile` argument, own-scope."""
+    from hermcp import pinning
+    from hermcp.tools import load_all
+    reg = load_all()
+    tool = reg.tools["workboard"]
+    assert tool.profile_aware is False                       # a forced-profile argument would be a second, empty gate
+    assert pinning.classify(tool) == "own"
+    assert "profile" not in tool.input_schema()["properties"]
+    assert pinning.bound_verdict(tool, bound=True)[0] is True
+    row = [r for r in pinning.table(reg.tools.values()) if r["tool"] == "workboard"][0]
+    assert row["bound_key"] == "filtered"

@@ -100,17 +100,44 @@ def _card_row(task: dict, board: str | None) -> dict:
             "status": task.get("status"), "assignee": task.get("assignee")}
 
 
+def _allowed_profiles(ctx) -> list[str]:
+    """The profiles this key may see through the Workboard: its scope, clamped to the profiles that exist.
+
+    A profile-restricted key never sees a name outside `scopes.profiles`, whatever this host holds. An unrestricted
+    key sees every profile. This is the ONE place the Workboard decides profile visibility; every section is fed
+    from it, so a section cannot widen the scope by asking a tool with a looser default.
+    """
+    scopes = ctx.principal.scopes
+    return [n for n in list_profile_names() if scopes.profile_allowed(n)]
+
+
 def _kanban(src: _Sections, board: str | None) -> dict | None:
+    """Open cards of one board — the caller's own cards only when the key is profile-restricted.
+
+    `kanban_list` already forces `--assignee` per profile for a restricted key, but it does so from the request's
+    context. The rows are filtered here a second time against the key's scope, so a card that any section ever
+    fetched with a looser scan (a board-wide sweep, a workstream member) cannot reach the answer: an out-of-scope
+    assignee is dropped, never copied with its title, id or board.
+    """
     res = src.call("kanban", "kanban_list", board=board, limit=CARD_ROWS)
     if not isinstance(res, dict) or "tasks" not in res:
         if res is not None:
             src.errors["kanban"] = "unexpected_answer"
         return None
+    tasks = _in_scope(src.ctx, res["tasks"])
     by_status: dict[str, int] = {}
-    for t in res["tasks"]:
+    for t in tasks:
         by_status[t.get("status") or "?"] = by_status.get(t.get("status") or "?", 0) + 1
-    return {"board": board, "open": res.get("total", len(res["tasks"])), "by_status": by_status,
-            "cards": [_card_row(t, board) for t in res["tasks"][:MAX_CARDS]]}
+    return {"board": board, "open": res.get("total", len(tasks)) if len(tasks) == len(res["tasks"]) else len(tasks),
+            "by_status": by_status, "cards": [_card_row(t, board) for t in tasks[:MAX_CARDS]]}
+
+
+def _in_scope(ctx, tasks) -> list[dict]:
+    """Drop cards whose assignee this key may not see. An unrestricted key keeps every row."""
+    scopes = ctx.principal.scopes
+    if not scopes.restricted:
+        return list(tasks)
+    return [t for t in tasks if isinstance(t, dict) and scopes.profile_allowed(str(t.get("assignee") or ""))]
 
 
 def _workstreams(src: _Sections) -> list[dict]:
@@ -127,9 +154,10 @@ def _workstreams(src: _Sections) -> list[dict]:
     cards: dict[tuple, dict] = {}
     for board in boards:
         res = src.call("workstreams", "kanban_list", board=board, include="all", limit=CARD_ROWS)
-        for t in (res or {}).get("tasks", []):
+        for t in _in_scope(ctx, (res or {}).get("tasks", [])):   # same scope gate as the kanban section
             cards[(board, t.get("id"))] = _card_row(t, board)
     out = []
+    hidden_cards = 0
     for w in found:
         row: dict[str, Any] = {"id": w["id"], "last_seen": w["last_seen"], "runs": [], "cards": []}
         for m in w["members"]:
@@ -137,10 +165,17 @@ def _workstreams(src: _Sections) -> list[dict]:
                 row["runs"].append({"run_id": m["ref"], "profile": m["profile"] or m["scope"],
                                     "session_id": m["session_id"], "status": m["status"], "done": bool(m["done"])})
             elif m["kind"] == "card" and cards_on:
-                # A card this key cannot list keeps its id and nothing else.
-                row["cards"].append(cards.get((m["board"], m["ref"]),
-                                              {"card_id": m["ref"], "board": m["board"], "status": None}))
-        if row["runs"] or row["cards"]:
+                # A card this key could not list is counted, not named: its id and board are the foreign card's
+                # data, and the member row belongs to the key's own workstream, not to the card's owner.
+                hit = cards.get((m["board"], m["ref"]))
+                if hit is None:
+                    hidden_cards += 1
+                else:
+                    row["cards"].append(hit)
+        if hidden_cards:
+            row["hidden_cards"] = hidden_cards                 # counted, never named
+            hidden_cards = 0
+        if row["runs"] or row["cards"] or row.get("hidden_cards"):
             out.append(row)
     return out
 
@@ -155,7 +190,7 @@ def _workstreams(src: _Sections) -> list[dict]:
 def workboard(ctx, board=None):
     src = _Sections(ctx)
     served = served_info()["served"]
-    names = [n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)]
+    names = _allowed_profiles(ctx)          # the key's scope, already clamped by _allowed_profiles
     names.sort(key=lambda n: (n not in served, n != "default", n))
     profiles = names[:MAX_PROFILES]
     out: dict[str, Any] = {"generated_at": time.time(), "profiles": {"shown": len(profiles), "total": len(names)}}
