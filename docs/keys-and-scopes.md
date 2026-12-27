@@ -124,7 +124,7 @@ Off by default. With `HERMCP_APPROVAL_REQUESTS=1` (needs `HERMCP_LEDGER=1` and `
 | Bound to | key, profile, tool, every argument and, for config changes, the current value |
 | After deny | the same call gets `approval_denied` for 1 hour |
 | Open requests | 3 per key |
-| Restart | drops open requests and unused approvals (they are held in memory) |
+| Restart | open requests, unused approvals and denials stay, with their original deadlines (`approvals.json` in the data dir, mode 0600, no argument values) |
 | `dry_run` | creates no request |
 | Never approvable | keys that run commands (`mcp_servers`, `hooks`, `quick_commands`, `hooks_auto_accept`), `dashboard.*`, reserved `.env` names, and tools that are admin-only |
 

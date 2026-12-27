@@ -299,3 +299,29 @@ def test_the_cli_grants_and_removes_the_switch(make, capsys):
     rig.ks._load()
     assert not rig.ks.get("mine").scopes.decide_requests
     assert "decide_requests" not in rig.ks.get("mine").scopes.to_dict()
+
+
+def test_a_restart_keeps_requests_and_approvals_and_never_reuses_one(make):
+    rig = make()
+    _, token = rig.key(secrets_write=True)
+    rid = request(rig, token)
+    rig.mcp(token, "secret_set", {"name": "OPENAI_BASE_URL", "value": "https://s3cr3t.example"})
+    path = rig.hermcp.approvals.path
+    assert "s3cr3t" not in path.read_text() and path.stat().st_mode & 0o777 == 0o600
+
+    again = make()                                           # a new process over the same data dir
+    assert request(again, token) == rid
+    decide(owner(again), rid)
+    third = make()
+    assert third.mcp(token, "config_set", SET)["ok"]
+    fourth = make()
+    assert fourth.hermcp.approvals.decide(rid, True, "test") is None
+    assert request(fourth, token, {**SET, "value": "manual"}) != rid
+
+
+def test_an_unreadable_request_file_starts_empty(make):
+    rig = make()
+    rig.hermcp.approvals.path.parent.mkdir(parents=True, exist_ok=True)
+    rig.hermcp.approvals.path.write_text("not json")
+    again = make()
+    assert again.hermcp.approvals.pending() == []

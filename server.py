@@ -159,7 +159,7 @@ class HermcpApp:
                         self.capture.path, settings.debug_capture_hours)
         self.approvals, approval_routes = None, []
         if approvals_enabled(settings):
-            self.approvals = ApprovalStore(settings.public_origin)
+            self.approvals = ApprovalStore(settings.data / "approvals.json", settings.public_origin)
             approval_routes = ApprovalPage(self).routes()
         elif settings.approval_requests:
             log.warning("HERMCP_APPROVAL_REQUESTS is ignored: it needs HERMCP_LEDGER=1 and HERMCP_LEDGER_AUTH=key")

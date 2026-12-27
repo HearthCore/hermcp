@@ -3,24 +3,29 @@
 A tool that needs admin calls `config_policy.require_admin`; with requests switched on that records a request here
 and refuses with `approval_pending`. After the owner approves, repeating the exact same call passes once.
 
-Everything lives in memory: a restart drops open requests and unused approvals, which only ever refuses more.
-No argument value is written to disk; only digests (keyed with a per-process secret) and redacted copies are held.
+Requests are kept in a 0600 file in the data dir, so a restart keeps what is open, with its original deadlines.
+No argument value is written there: only keyed digests and the redacted copies the card shows.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import logging
+import os
 import re
 import secrets
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ..redact import redact
 from ..registry import ToolError
+
+log = logging.getLogger("hermcp.approvals")
 
 REQUEST_TTL = 15 * 60        # an unanswered request counts as denied
 GRANT_TTL = 10 * 60          # an approval must be used within this time
@@ -95,11 +100,29 @@ def _current(ctx) -> tuple[str, str | None]:
 
 
 class ApprovalStore:
-    def __init__(self, public_origin: str = ""):
-        self._salt = secrets.token_bytes(32)
+    def __init__(self, path: Path, public_origin: str = ""):
+        self.path = Path(path)
         self._lock = threading.Lock()
-        self._requests: dict[str, Request] = {}
+        self._salt, self._requests = self._load()
         self.url = f"{public_origin.rstrip('/')}{PAGE_PATH}" if public_origin else PAGE_PATH
+
+    def _load(self) -> tuple[bytes, dict[str, Request]]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return bytes.fromhex(data["salt"]), {r["id"]: Request(**r) for r in data["requests"]}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError) as exc:   # unreadable: start empty, which refuses more
+            log.warning("approval requests in %s are unreadable and dropped: %s", self.path, type(exc).__name__)
+        return secrets.token_bytes(32), {}
+
+    def _save(self) -> None:
+        """Replace the file. Lock held. A failure raises, so nothing passes that could pass again after a restart."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            json.dump({"salt": self._salt.hex(), "requests": [asdict(r) for r in self._requests.values()]}, f)
+        os.replace(tmp, self.path)
 
     def _digest(self, value: Any) -> str:
         data = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "surrogatepass")
@@ -138,6 +161,7 @@ class ApprovalStore:
                     del self._requests[rid]
                 elif r.status == "approved":
                     r.status, r.decided = "used", now
+                    self._save()
                     ctx.approval_id = r.id
                     return
                 else:
@@ -153,6 +177,7 @@ class ApprovalStore:
                     reasons=visible(f"{action}: {reason}"), warning="${" in json.dumps(ctx.args, default=str),
                     created=now, expires=now + REQUEST_TTL)
                 self._requests[pending.id] = pending
+                self._save()
         raise ToolError("approval_pending", f"{action} waits for the owner's approval: {reason}",
                         request_id=pending.id, approve_at=self.url,
                         expires_in_s=max(0, int(pending.expires - now)),
@@ -175,4 +200,5 @@ class ApprovalStore:
             r.status, r.decided, r.decided_by = ("approved" if approve else "denied"), now, by
             if approve:
                 r.grant_expires = now + GRANT_TTL
+            self._save()
             return r
