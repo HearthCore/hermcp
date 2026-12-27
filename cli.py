@@ -61,6 +61,8 @@ def setup_parser(p: argparse.ArgumentParser) -> None:
     c.add_argument("--inbox-push", action="store_true", help="allow delivering events into the inbox (inbox_push, POST /inbox)")
     c.add_argument("--approvals-always", action="store_true",
                    help="allow answering an approval with `always` (permanent rule rewrite; needs access=admin)")
+    c.add_argument("--decide-requests", action="store_true",
+                   help="let this key decide approval requests on the Ledger page (never set it on a key an agent holds)")
     c.add_argument("--expires", help="30d / 12h / ISO date")
     k.add_parser("list", help="list keys")
     k.add_parser("policy", help="table of what a profile-bound key may call (no key is created)")
@@ -80,6 +82,7 @@ def setup_parser(p: argparse.ArgumentParser) -> None:
     sc.add_argument("--profiles", help="comma list or *")
     sc.add_argument("--deny-tools", help="comma list (replaces the current list)")
     for flag, h in (("approvals", "approvals toolset"), ("approvals-always", "answer approvals with `always` (needs admin)"),
+                    ("decide-requests", "decide approval requests on the Ledger page with this key"),
                     ("inbox-push", "deliver events into the inbox"), ("secrets-write", "write-only secret tools"),
                     ("dangerous", "exfiltration / irreversible tools")):
         sc.add_argument(f"--{flag}", action=argparse.BooleanOptionalAction, default=None, help=h)
@@ -165,7 +168,8 @@ def _keys(args, ks: KeyStore) -> int:
         sc = Scopes(access=args.access, toolsets=_csv(args.toolsets, ["*"]), profiles=_csv(args.profiles, ["*"]),
                     deny_tools=_csv(args.deny_tools, []), approvals=args.approvals,
                     secrets_write=args.secrets_write, dangerous=args.allow_dangerous,
-                    inbox_push=args.inbox_push, approvals_always=args.approvals_always)
+                    inbox_push=args.inbox_push, approvals_always=args.approvals_always,
+                    decide_requests=args.decide_requests)
         rec, token = ks.create(args.name, sc, owner=args.owner, expires=parse_expiry(args.expires))
         print(f"created key {rec.id} ({rec.name})  scopes={json.dumps(rec.scopes.to_dict())}")
         print(f"TOKEN (shown once): {token}")
@@ -197,6 +201,7 @@ def _keys(args, ks: KeyStore) -> int:
             "deny_tools": _csv(args.deny_tools, []) if args.deny_tools is not None else None,
             "approvals": args.approvals,
             "approvals_always": args.approvals_always,
+            "decide_requests": args.decide_requests,
             "inbox_push": args.inbox_push,
             "secrets_write": args.secrets_write,
             "dangerous": args.dangerous,
@@ -210,7 +215,7 @@ def _keys(args, ks: KeyStore) -> int:
         before = rec.scopes.to_dict()
         ks.update_scopes(args.key, new)
         after = new.to_dict()
-        changed = {k: (before.get(k), after.get(k)) for k in after if before.get(k) != after.get(k)}
+        changed = {k: (before.get(k), after.get(k)) for k in {**before, **after} if before.get(k) != after.get(k)}
         print(f"scopes updated for {rec.id} ({rec.name})"
               + (f" from {args.copy_from!r}" if args.copy_from else ""))
         if not changed:

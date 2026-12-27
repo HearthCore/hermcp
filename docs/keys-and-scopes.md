@@ -28,6 +28,7 @@ worst one request already in flight is served from the old view.
 | `dangerous` | bool | Exfiltration / irreversible tools (`memory_reset`, `profiles_delete`). Denied by default, **not even `admin` + `*` unlocks them** — set it explicitly (`--allow-dangerous`). |
 | `inbox_push` | bool | Deliver events into the inbox (`inbox_push`, `POST /inbox`). **Never implied** by `*` or `admin` — set it explicitly (`--inbox-push`). |
 | `approvals_always` | bool | Answer an approval with `always` (permanent rule rewrite for that pattern). **Never implied** by `*` or `admin`: needs `access=admin` **and** this flag (`--approvals-always`); every grant is audited. |
+| `decide_requests` | bool | Sign in to the Ledger approvals page with this key and decide approval requests for calls the key could make itself (tool and profile). **Never implied** (`--decide-requests`). Whoever holds the token can approve, so never set it on a key an agent holds. |
 
 Key examples:
 
@@ -100,7 +101,7 @@ not part of the hash), and the server picks the change up at the next request.
 | `tools_enable` for every other toolset (`terminal`, `file`, `code_execution`, `browser`, `cronjob`, `delegation`, `skills`, plugin toolsets, ...) and for MCP tools (`server:tool`) | refused | yes |
 | `tools_disable` | yes | yes |
 
-A refusal that an owner approval could lift returns `approval_unavailable` with a `guidance` field. No approval channel exists yet.
+A refusal that an owner approval could lift returns `approval_unavailable` with a `guidance` field, unless [approval requests](#approval-requests) are on.
 
 ## Which systemd units the `ops` tools reach
 
@@ -108,3 +109,33 @@ A refusal that an owner approval could lift returns `approval_unavailable` with 
 
 MCP servers: `mcp_add` adds HTTP servers only. Set up stdio servers with `hermes mcp add` on the host.
 
+## Approval requests
+
+Off by default. With `HERMCP_APPROVAL_REQUESTS=1` (needs `HERMCP_LEDGER=1` and `HERMCP_LEDGER_AUTH=key`), a call that needs admin records a request instead of only being refused.
+
+1. The call returns `approval_pending` with `request_id`, `approve_at` and the remaining time.
+2. The owner opens `/ledger/approvals`, signs in and chooses **approve once** or **deny**. The card shows key, profile, tool, arguments (secrets hidden), the current value for config changes and the reason.
+3. After approval the caller repeats exactly the same call. It passes once.
+
+| Rule | Value |
+|---|---|
+| Unanswered request | expires after 15 minutes |
+| Unused approval | expires after 10 minutes |
+| Bound to | key, profile, tool, every argument and, for config changes, the current value |
+| After deny | the same call gets `approval_denied` for 1 hour |
+| Open requests | 3 per key |
+| Restart | drops open requests and unused approvals (they are held in memory) |
+| `dry_run` | creates no request |
+| Never approvable | keys that run commands (`mcp_servers`, `hooks`, `quick_commands`, `hooks_auto_accept`), `dashboard.*`, reserved `.env` names, and tools that are admin-only |
+
+Who can decide:
+
+| Sign-in on `/ledger/approvals` | Sees | Decides |
+|---|---|---|
+| Hermes webapp username and password | everything | everything |
+| hermcp key with `decide_requests` | own requests and those within its scope | requests for a tool and profile the key could use itself |
+| hermcp key without it | own requests; with `approvals`, those within its scope | nothing |
+
+A Bearer token, the Ledger read cookie and `?key=` never decide. The webapp login uses `dashboard.basic_auth` from `config.yaml`, or the `HERMES_DASHBOARD_BASIC_AUTH_*` variables visible to the hermcp service. A session lasts 30 minutes and ends when the password changes or the key is revoked or rotated. Use HTTPS when the page is reachable beyond the host.
+
+This does not stop an agent that has a terminal on the host: it can read the files these logins rest on.

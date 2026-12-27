@@ -21,18 +21,20 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from . import __version__
+from .adapters.approval_requests import ApprovalStore
 from .audit import AuditLog
 from .capture import Capture, FILE_NAME as CAPTURE_FILE
 from . import client_ip
 from .client_ip import ClientInfo
 from . import ledger_page as LB
 from .keys import KeyStore
+from .ledger_approvals import ApprovalPage
 from .client_id import derive_client
 from .client_profiles import native_from_headers
 from .registry import Principal, Registry, render
 from .ratelimit import RateLimited, RateLimiter
 from .scopes import Scopes
-from .settings import Settings
+from .settings import Settings, approvals_enabled
 from .adapters.mcp_events_service import CallbackVerificationError
 from .adapters.subscriptions import owner_fingerprint
 
@@ -155,6 +157,12 @@ class HermcpApp:
         if settings.debug_capture:
             log.warning("HERMCP_DEBUG_CAPTURE is on: recording request metadata to %s for %.0f h",
                         self.capture.path, settings.debug_capture_hours)
+        self.approvals, approval_routes = None, []
+        if approvals_enabled(settings):
+            self.approvals = ApprovalStore(settings.public_origin)
+            approval_routes = ApprovalPage(self).routes()
+        elif settings.approval_requests:
+            log.warning("HERMCP_APPROVAL_REQUESTS is ignored: it needs HERMCP_LEDGER=1 and HERMCP_LEDGER_AUTH=key")
         routes = [
             Route("/health", self.health, methods=["GET"]),
             Route("/mcp", self.mcp, methods=["POST", "GET", "DELETE"]),
@@ -177,6 +185,7 @@ class HermcpApp:
                Route("/lagebild", self.ledger_legacy_redirect, methods=["GET"]),
                Route("/lagebild/{rest:path}", self.ledger_legacy_redirect, methods=["GET"])]
               if settings.ledger else []),
+            *approval_routes,
             *(extra_routes or []),
         ]
         self._ledger_cache: collections.OrderedDict[tuple, tuple] = collections.OrderedDict()
@@ -746,7 +755,7 @@ class HermcpApp:
         try:
             res = await asyncio.wait_for(
                 asyncio.to_thread(self.registry.invoke, name, args, principal, self.settings, self.audit,
-                                  limiter=self.ratelimit),
+                                  limiter=self.ratelimit, approvals=self.approvals),
                 timeout=timeout)
         except asyncio.TimeoutError:
             res = {"ok": False, "error": {"code": "timeout", "message": f"{name} exceeded "

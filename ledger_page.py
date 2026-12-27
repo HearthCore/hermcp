@@ -58,6 +58,7 @@ from .client_ip import parse_ip
 from .ratelimit import RateLimited, RateLimiter
 from .registry import Principal
 from .scopes import Scopes
+from .settings import approvals_enabled
 from .settings import LEDGER_LIST_MAX as LIST_LIMIT_MAX, LEDGER_LIST_MIN as LIST_LIMIT_MIN
 from .toolsets import holds, scope_view
 
@@ -1079,7 +1080,7 @@ PAGE = """<!doctype html>
 <body>
 <div class="shell">
 <nav class="nav" aria-label="Ledger-Navigation"><div class="nav-in" id="nav"></div></nav>
-<main class="page" id="root"><div class="empty">lade …</div></main>
+__APPROVALS__<main class="page" id="root"><div class="empty">lade …</div></main>
 <footer class="foot" id="foot"></footer>
 </div>
 <script>
@@ -1153,7 +1154,9 @@ def page_html(poll_seconds: int, view_error: str = "", view_key: str = "", view_
                        "session_id": safe_token(session_id) or "",
                        "settings": settings_summary(settings, view_key, view_name) if settings else []},
                       ensure_ascii=False).replace("<", "\\u003c")
-    return (PAGE.replace("__APP_JS__", app_js())
+    link = ('<p class="page"><a href="/ledger/approvals">Freigaben</a></p>'
+            if settings is not None and approvals_enabled(settings) else "")
+    return (PAGE.replace("__APPROVALS__", link).replace("__APP_JS__", app_js())
             .replace("__POLL__", poll)
             .replace("__META__", meta))
 
