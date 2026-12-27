@@ -1,7 +1,6 @@
 # H.E.R.MCP v0.2.2
 
-Hardening release. No intermediate deploy — this is the release-preparation branch only; the tag and
-deploy are separate decisions.
+Hardening release.
 
 ## What changed
 
@@ -26,13 +25,16 @@ deploy are separate decisions.
 - **Documentation (#218):** the development guide states the Hermes Agent test target (current
   upstream main).
 
-## Documented qualifiers
+## Scope and test limits
 
-- **Native transport hop:** the #205 clarification answer path and its scope enforcement are covered
-  by fake-gateway tests. There is no live end-to-end run against a real gateway in this release tree.
-- **Answering scope:** the explicit `clarify` scope for answering clarifications ships as the enforced
-  requirement. Splitting it into a more granular scope per deployment is a recommended follow-up, not
-  a blocker for this release.
+- **Waiter-level exact-once is verified:** a real native waiter in an isolated `HERMES_HOME` receives
+  the answer once, and re-delivery settles as already resolved.
+- **The HTTP transport hop and scope enforcement are fixture-only:** the real HTTP hop and
+  `SessionAuthority` scope enforcement are covered by fixtures and fake-gateway tests, not by a live
+  end-to-end run against a real gateway.
+- **Answer authorization is outside the `clarify` scope:** the `clarify` scope governs the question
+  text. Answer authorization is separate and is not covered by it. Review the current scopes before
+  enabling. A tighter answer-scope policy is follow-up work, not part of this release.
 
 ## Not in this release
 
