@@ -23,6 +23,7 @@ OPEN = {
 OWN = {
     "gateway": "platforms, served/parked and profiles reduced to the key's profile(s); debug data needs an unbound "
                "admin key (hermes_health, status_gateway and status_version merged, #153)",
+    "workboard": "bot chats, sessions, live agents, cards and own workstreams of the key's profile(s) only",
     "ledger": "verdict, running runs, approval/run/cron counts reduced to the key's profile(s)",
     "agents_live": "only rows attributable to the key's profile(s); a profile argument outside the scope is refused",
     "orchestration_overview": "profiles, cron, MCP, plugins, gateway, runs reduced to the key's profile(s); no kanban config or boards",

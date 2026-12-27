@@ -1543,6 +1543,24 @@ class Inbox:
         _ws_check(row, key_id, ws_id)
         return {"id": ws_id, "exists": True}
 
+    def ws_overview(self, key_id: str, *, limit: int = 10, members: int = 20) -> list[dict[str, Any]]:
+        """Read-only: this key's live workstreams, newest first, each with its members and, for a run, the
+        watcher's last status. `session_id` is the proven native session when there is one."""
+        with self._session() as db:
+            roots = db.execute("SELECT id, last_seen FROM workstreams WHERE owner_key_id=? AND expires_at>? "
+                               "ORDER BY last_seen DESC LIMIT ?", (key_id, time.time(), limit)).fetchall()
+            out = []
+            for root in roots:
+                rows = db.execute(
+                    "SELECT n.kind, n.scope, n.ref, n.profile, n.board, "
+                    "COALESCE(CASE WHEN n.session_proof IS NOT NULL THEN n.session_id END, w.session_id) "
+                    "AS session_id, w.last_status AS status, w.done AS done FROM ws_nodes n "
+                    "LEFT JOIN watches w ON n.kind='run' AND w.run_id=n.ref AND w.profile=n.scope "
+                    "WHERE n.workstream_id=? AND n.owner_key_id=? ORDER BY n.bound_at DESC LIMIT ?",
+                    (root["id"], key_id, members)).fetchall()
+                out.append({"id": root["id"], "last_seen": root["last_seen"], "members": [dict(r) for r in rows]})
+        return out
+
     def ws_open(self, ws_id: str, key_id: str, key_name: str) -> dict[str, Any]:
         """Create the workstream for this key, or confirm an existing one owned by the same key.
 
