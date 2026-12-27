@@ -12,18 +12,18 @@ Hardening release. Three things can need action: list extra systemd units in `HE
 
 ### Changed
 
-- **Breaking:** `ops_gateway_logs` and `gateway_restart` work on the Hermes gateway units and on units listed in `HERMCP_OPS_UNITS`; others answer `unit_not_allowed` ([#208](https://github.com/HearthCore/hermcp/issues/208)).
-- **Breaking:** `tools_enable` with a `write` key is limited to toolsets that cannot run code or change the system; others need admin ([#215](https://github.com/HearthCore/hermcp/issues/215)).
-- **Breaking:** with `HERMCP_LEDGER_AUTH=none` the Ledger checks the `Host` header ([#211](https://github.com/HearthCore/hermcp/issues/211)).
-- JSON-RPC batches are capped at `HERMCP_MAX_BATCH` (default 20) and every call in a batch counts against the key's budget ([#209](https://github.com/HearthCore/hermcp/issues/209)).
-- OAuth endpoints cap body sizes, request rates and pending authorizations; unused client registrations expire ([#212](https://github.com/HearthCore/hermcp/issues/212)).
+- **Breaking:** `ops_gateway_logs` and `gateway_restart` work on the Hermes gateway units and on units listed in `HERMCP_OPS_UNITS`; others answer `unit_not_allowed` ([#208](https://github.com/HearthCore/hermcp/issues/208), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
+- **Breaking:** `tools_enable` with a `write` key is limited to toolsets that cannot run code or change the system; others need admin ([#215](https://github.com/HearthCore/hermcp/issues/215), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
+- **Breaking:** with `HERMCP_LEDGER_AUTH=none` the Ledger checks the `Host` header ([#211](https://github.com/HearthCore/hermcp/issues/211), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
+- JSON-RPC batches are capped at `HERMCP_MAX_BATCH` (default 20) and every call in a batch counts against the key's budget ([#209](https://github.com/HearthCore/hermcp/issues/209), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
+- OAuth endpoints cap body sizes, request rates and pending authorizations; unused client registrations expire ([#212](https://github.com/HearthCore/hermcp/issues/212), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
 
 ### Fixed
 
-- A valid key is served while its address is throttled for failed attempts ([#210](https://github.com/HearthCore/hermcp/issues/210)).
-- The Ledger session view lists runs only with the `inbox` toolset ([#213](https://github.com/HearthCore/hermcp/issues/213)).
-- OAuth token and client stores are locked across processes, and a refresh token used again after a retry window revokes that login ([#214](https://github.com/HearthCore/hermcp/issues/214)).
-- Wrongly typed `events/subscribe` parameters answer with invalid-params ([#216](https://github.com/HearthCore/hermcp/issues/216)).
+- A valid key is served while its address is throttled for failed attempts ([#210](https://github.com/HearthCore/hermcp/issues/210), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
+- The Ledger session view lists runs only with the `inbox` toolset ([#213](https://github.com/HearthCore/hermcp/issues/213), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
+- OAuth token and client stores are locked across processes, and a refresh token used again after a retry window revokes that login ([#214](https://github.com/HearthCore/hermcp/issues/214), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
+- Wrongly typed `events/subscribe` parameters answer with invalid-params ([#216](https://github.com/HearthCore/hermcp/issues/216), [`57b3dbc`](https://github.com/HearthCore/hermcp/commit/57b3dbc), [#217](https://github.com/HearthCore/hermcp/pull/217)).
 
 ## [0.2.1] - 2026-12-26
 
