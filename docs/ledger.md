@@ -118,6 +118,12 @@ route behind the proxy's auth, and see
 `none` is **safe only inside a trusted network**. Never put it behind an edge that does not strip or
 overwrite forwarding headers, and never forward the port to the internet.
 
+In this mode the `Host` header must name the machine too: `localhost`, a loopback or private address,
+the machine's own host name, or a name in `HERMCP_ALLOWED_HOSTS` (which includes the host of
+`HERMCP_PUBLIC_URL` when the list is not set). Anything else gets `403`.
+
+The session view lists runs only for keys that hold the `inbox` toolset.
+
 `hermes hermcp doctor` says the combination out loud: with `HERMCP_LEDGER=1` and
 `HERMCP_LEDGER_AUTH=none` on a bind address that is not loopback, it prints a
 `[warn] Ledger exposure` row naming the port and the fix (`HERMCP_LEDGER_AUTH=key`, or bind

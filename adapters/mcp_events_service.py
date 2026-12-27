@@ -247,6 +247,16 @@ class EventsService:
 
     @staticmethod
     def _selection(record, params):
+        """``_parse_selection``, with wrongly typed parameters answered like any other invalid ones."""
+        if not isinstance(params, dict):
+            raise ValueError("unsupported event or arguments")
+        try:
+            return EventsService._parse_selection(record, params)
+        except (TypeError, AttributeError) as exc:
+            raise ValueError("unsupported event or arguments") from exc
+
+    @staticmethod
+    def _parse_selection(record, params):
         """``(name, arguments, typed)``; ``typed`` is ``(kind, keys, types, definition, argued)``.
 
         ``argued`` is the tri-state of the advertised optional per-event argument

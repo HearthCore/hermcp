@@ -49,6 +49,23 @@ WRITE_KEYS = frozenset({
 })
 
 
+# Toolsets a `write` key may switch on: none of them runs code, drives the machine, schedules work or grants access.
+# Extend deliberately. Everything else (terminal, file, code_execution, browser, computer_use, cronjob, delegation,
+# skills, kanban, connections, plugin toolsets, MCP tools, unknown names) needs admin.
+WRITE_TOOLSETS = frozenset({
+    "web", "vision", "video", "image_gen", "video_gen", "x_search", "tts", "stt", "todo", "clarify", "memory",
+    "session_search",
+})
+
+
+def authorize_tools_enable(ctx, names: list[str]) -> None:
+    """Raise unless this key may enable every one of `names`."""
+    powerful = sorted({n for n in names if n not in WRITE_TOOLSETS})
+    if powerful:
+        require_admin(ctx, f"enabling {', '.join(powerful)}",
+                      f"a write key may only enable {', '.join(sorted(WRITE_TOOLSETS))}")
+
+
 def segments(key: str) -> list[str]:
     """Split like Hermes does: on `.`, except where it is written `\\.`."""
     return [p.replace("\0", ".") for p in key.replace("\\.", "\0").split(".")]

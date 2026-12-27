@@ -88,7 +88,9 @@ Rules, in code and not by convention:
   `X-Forwarded-Host` shape the cookie's `Secure` flag and the base URL of generated links.
 * Unparsable entries (`unknown`, `_hidden`, junk) are skipped, never turned into an address.
   A chain of only trusted proxies falls back to its leftmost address.
-* The same resolution keys the failed-auth limiter on `/mcp` **and** on the OAuth consent form
+* The same resolution keys the failed-auth limiter and the OAuth request limits. The limiter only
+  answers failed attempts with `429`: a request with a valid key is served even while its address is
+  throttled. It covers `/mcp`, `/inbox` and the OAuth consent form
   (`POST /authorize/consent`); the leftmost `X-Forwarded-For` entry is never used on its own.
 
 `HERMCP_TRUST_PROXY` (the old boolean) is **deprecated**: it no longer widens anything.
@@ -323,6 +325,12 @@ WantedBy=multi-user.target
   wall-clock minute and 14 in the busiest rolling window on any one key — so the defaults sit far
   above what a normal client does; a key that reaches them is the runaway or leaked key this exists
   for.
+- A JSON-RPC batch holds at most `HERMCP_MAX_BATCH` messages (default 20); a larger one is refused as a
+  whole. Every call in a batch counts against the budget, including `ping`, list and discovery calls
+  and meta tools, which are free when sent alone.
+- With OAuth on: request bodies are capped (16 KiB for `/register`, 64 KiB for `/token`, `/revoke` and
+  the consent forms), `/register` takes 10 and `/authorize` 30 requests per minute per client address,
+  and at most 100 authorization requests wait for consent at a time (the oldest is dropped).
 - A refused `tools/call` keeps the MCP convention: HTTP `200` with an `isError` result and
   `{"ok": false, "error": {"code": "rate_limited", "message": …, "retry_after": <s>}}` — the shape
   `inbox_push` already returns. `POST /inbox` answers `429` with a `Retry-After` header instead. The

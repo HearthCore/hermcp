@@ -58,12 +58,20 @@ Not every client parses it, so the well-known paths are still served directly.
 - `/register` (RFC 7591) — mounted only with `HERMCP_OAUTH_DCR=1`. Without it, the static
   `client_id` / `client_secret` pair is pre-shared and POSTing to `/register` gets `unsupported`.
   With it, clients register themselves (see §1a below); each request is bounded by the
-  redirect allowlist and the registry is capped at 100 clients (`503` beyond that).
+  redirect allowlist and the registry is capped at 100 clients (`503` beyond that). A registration
+  that no key holder approves within 24 hours is dropped; when the registry is full, older unapproved
+  ones make room first. Limits: 10 registrations per minute per client address.
 - `/revoke` (RFC 7009) — always mounted. Accepts `token` and optional `token_type_hint`,
   authenticates the client (`client_id` alone for a registered public client, `client_secret_post`
   otherwise), and answers `200` for unknown tokens and for tokens that belong to another client.
   Revoking a refresh token also drops the access tokens minted from it. A revoked access token
   stops working on `/mcp` on the next request.
+
+**Refresh token reuse.** Every refresh rotates the token. The same token again within 30 seconds is
+refused (`invalid_grant`) as a retry. Later than that it means two parties hold it, so all access and
+refresh tokens from that login are revoked and the client has to authorize again. Server and
+`hermes hermcp oauth` commands share a file lock (`oauth.lock`), so `revoke-all` holds while the
+server is running.
 
 ### 1a. Dynamic client registration (`HERMCP_OAUTH_DCR=1`)
 
@@ -78,7 +86,7 @@ Not every client parses it, so the well-known paths are still served directly.
   you need, comma-separated. It is read at start: after a change, restart H.E.R.MCP. The client id
   and secret stay the same, so connectors keep working without being rebuilt.
 - `scope` must be `hermes`, `response_types` must be `["code"]`, `grant_types` may only be
-  `authorization_code` and `refresh_token`. Bodies over 16 KiB get `413`.
+  `authorization_code` and `refresh_token`. Bodies over 16 KiB get `413` (64 KiB on `/token`, `/revoke` and the consent forms).
 - Registration grants no access by itself. Every connection still ends at the consent page, where
   an `hmcp_` key is pasted (below). Registration is therefore an opt-in convenience, not a
   bypass; leave the flag off on hosts where that trade-off is not wanted.

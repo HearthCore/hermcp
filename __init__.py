@@ -3,7 +3,7 @@
 Hermes loads this package as a plugin (``register``) that registers the ``hermes hermcp`` CLI,
 a setup skill and gateway observers. The server runs separately: ``python -m hermcp serve``.
 """
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 from pathlib import Path
 

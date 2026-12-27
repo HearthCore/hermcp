@@ -1635,7 +1635,7 @@ function renderSession(){
     var dl = el("dl", "meta-list");
     [["Session", s.id], ["Profil", s.profile], ["Oberfläche", s.surface], ["Modell", s.model],
      ["gestartet", dayClock(s.started_at)], ["letzte Aktivität", dayClock(s.last_active)],
-     ["Runs", (d.runs || []).length]].forEach(function(pair){
+     ["Runs", d.runs_hint || (d.runs || []).length]].forEach(function(pair){
       dl.appendChild(el("dt", null, pair[0]));
       dl.appendChild(el("dd", null, pair[1] || "—"));
     });

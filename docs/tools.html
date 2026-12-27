@@ -40,7 +40,7 @@ footer{color:var(--dim);font-size:11px;padding:0 26px 40px;max-width:1180px}
 
 </style></head><body>
 <header><h1>herm<span>cp</span> — tool catalog</h1>
-<div class='sub'>What an MCP client sees. Generated from the live registry (hermcp 0.2.1). Regenerate: <code>python -m hermcp docs</code></div></header>
+<div class='sub'>What an MCP client sees. Generated from the live registry (hermcp 0.2.2). Regenerate: <code>python -m hermcp docs</code></div></header>
 <div class='wrap'>
 <div class='grid'>
 <div class='stat'><b>150</b>tools total</div>
@@ -3189,10 +3189,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
   },
   &quot;additionalProperties&quot;: false
 }</pre></details></div>
-<div class='card' data-h='gateway_restart ops admin restart the hermes gateway unit. destructive: running agent sessions are drained for a while and then interrupted mid-turn (approval prompts included), and runs started with chat_send end as interrupted. needs confirm=true; without it, or with dry_run, only the plan is returned (applied false), and the plan lists the agents that are running (`running_agents`, same data as agents_live) so you see who would be cut off. the mcp connection itself survives. core'>
+<div class='card' data-h='gateway_restart ops admin restart the hermes gateway unit (or a unit listed in hermcp_ops_units). destructive: running agent sessions are drained for a while and then interrupted mid-turn (approval prompts included), and runs started with chat_send end as interrupted. needs confirm=true; without it, or with dry_run, only the plan is returned (applied false), and the plan lists the agents that are running (`running_agents`, same data as agents_live) so you see who would be cut off. the mcp connection itself survives. core'>
 <div class='name'>gateway_restart</div>
 <div class='badges'><span class='b' style='color:#da3633;border-color:#da3633'>admin</span><span class='b' style='color:#3fb950;border-color:#3fb950'>core</span></div>
-<p class='desc'>Restart the Hermes gateway unit. DESTRUCTIVE: running agent sessions are drained for a while and then interrupted mid-turn (approval prompts included), and runs started with chat_send end as interrupted. Needs confirm=true; without it, or with dry_run, only the plan is returned (applied false), and the plan lists the agents that are running (`running_agents`, same data as agents_live) so you see who would be cut off. The MCP connection itself survives.</p>
+<p class='desc'>Restart the Hermes gateway unit (or a unit listed in HERMCP_OPS_UNITS). DESTRUCTIVE: running agent sessions are drained for a while and then interrupted mid-turn (approval prompts included), and runs started with chat_send end as interrupted. Needs confirm=true; without it, or with dry_run, only the plan is returned (applied false), and the plan lists the agents that are running (`running_agents`, same data as agents_live) so you see who would be cut off. The MCP connection itself survives.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,
@@ -3271,10 +3271,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
   },
   &quot;additionalProperties&quot;: false
 }</pre></details></div>
-<div class='card' data-h='ops_gateway_logs ops read last n lines of the gateway&#x27;s systemd journal (read-only, max 2000 lines; output is cut to the last 20000 characters). log lines can contain personal data; do not repeat them unnecessarily. '>
+<div class='card' data-h='ops_gateway_logs ops read last n lines of the systemd journal of the gateway or of a unit listed in hermcp_ops_units (read-only, max 2000 lines; output is cut to the last 20000 characters). log lines can contain personal data; do not repeat them unnecessarily. '>
 <div class='name'>ops_gateway_logs</div>
 <div class='badges'><span class='b' style='color:#1f6feb;border-color:#1f6feb'>read</span></div>
-<p class='desc'>Last N lines of the gateway&#x27;s systemd journal (read-only, max 2000 lines; output is cut to the last 20000 characters). Log lines can contain personal data; do not repeat them unnecessarily.</p>
+<p class='desc'>Last N lines of the systemd journal of the gateway or of a unit listed in HERMCP_OPS_UNITS (read-only, max 2000 lines; output is cut to the last 20000 characters). Log lines can contain personal data; do not repeat them unnecessarily.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,
@@ -4862,10 +4862,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
     &quot;names&quot;
   ]
 }</pre></details></div>
-<div class='card' data-h='tools_enable tools write enable toolsets or mcp tools for a platform; affects which tools the agent can use in new sessions. '>
+<div class='card' data-h='tools_enable tools write enable toolsets or mcp tools for a platform; affects which tools the agent can use in new sessions. below admin only toolsets that cannot run code or change the system (web, vision, tts, ...). '>
 <div class='name'>tools_enable</div>
 <div class='badges'><span class='b' style='color:#d29922;border-color:#d29922'>write</span><span class='b'>profile-aware</span></div>
-<p class='desc'>Enable toolsets or MCP tools for a platform; affects which tools the agent can use in new sessions.</p>
+<p class='desc'>Enable toolsets or MCP tools for a platform; affects which tools the agent can use in new sessions. Below admin only toolsets that cannot run code or change the system (web, vision, tts, ...).</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,

@@ -553,7 +553,10 @@ def build_session(registry, principal: Principal, settings, hermes_config: Dict[
         messages = []
     rows = _message_rows(messages)
     state = session_status(meta, _now())
-    runs = _runs_of(settings, used_profile, sid, None)
+    # Runs come from the inbox store: without the inbox toolset it is not read (#159).
+    inbox = _view(principal, "inbox", profiles)
+    runs = _runs_of(settings, used_profile, sid, set(inbox.profiles)) if inbox.native else []
+    runs_hint = None if inbox.native else "Runs brauchen das Toolset inbox"
     open_approvals = _open_approvals(settings, used_profile, sid, approvals=_approvals_visible(principal))
 
     usage: Dict[str, int] = {}
@@ -610,6 +613,7 @@ def build_session(registry, principal: Principal, settings, hermes_config: Dict[
         "messages": rows,
         "tool_usage": tool_usage,
         "runs": runs,
+        "runs_hint": runs_hint,
         "signals": signals,
         "links": {"session": f"/ledger/session/{quote(sid, safe='')}",
                   **app_links(settings, targets, used_profile, sid)},

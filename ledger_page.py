@@ -44,6 +44,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+import socket
 import time
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -340,6 +341,19 @@ def is_local_address(ip: Any) -> bool:
     if ip.is_loopback:
         return True
     return any(ip in net for net in LOCAL_NETWORKS if net.version == ip.version)
+
+
+def is_local_host(host: str) -> bool:
+    """A Host header that names this machine: `localhost`, a loopback or private address, its own host name."""
+    text = (host or "").strip().lower()
+    if text.startswith("["):
+        text = text[1:].split("]", 1)[0]
+    elif text.count(":") == 1:
+        text = text.split(":", 1)[0]
+    if text == "localhost" or text == socket.gethostname().lower():
+        return True
+    ip = parse_ip(text)
+    return ip is not None and is_local_address(ip)
 
 
 def request_allowed(info) -> tuple[bool, str]:

@@ -250,6 +250,15 @@ class HermcpApp:
     async def health(self, req: Request) -> Response:
         return JSONResponse({"status": "ok", "name": "hermcp", "version": __version__})
 
+    def _auth_failed(self, ip: str) -> Response:
+        """401, or 429 once this address has failed too often. A valid key never gets here, so one client's
+        wrong tokens cannot lock out another's key behind the same address."""
+        if self.limiter.blocked(ip):
+            return JSONResponse({"error": "too many failed attempts"}, status_code=429,
+                                headers={"Retry-After": str(int(self.settings.auth_fail_window))})
+        self.limiter.fail(ip)
+        return self.unauthorized()
+
     # -- ledger (opt-in, read-only) ----------------------------------------------------
     LEDGER_COOKIE = "hermcp_ledger"
 
@@ -346,6 +355,9 @@ class HermcpApp:
         info = self.client_info(req)
         peer = info.peer or "?"
         ok, why = LB.request_allowed(info)
+        if ok and not (self.host_ok(req) or LB.is_local_host(req.headers.get("host", ""))):
+            ok, why = False, ("host name not allowed: open the Ledger by a local address, or add the name to "
+                              "HERMCP_ALLOWED_HOSTS")
         if ok:
             return None
         log.warning("ledger: refused unauthenticated request from %s (%s)", peer, why)
@@ -584,13 +596,9 @@ class HermcpApp:
         if not self.host_ok(req):
             return JSONResponse({"error": "host not allowed"}, status_code=403)
         ip = self.client_ip(req)
-        if self.limiter.blocked(ip):
-            return JSONResponse({"error": "too many failed attempts"}, status_code=429,
-                                headers={"Retry-After": str(int(self.settings.auth_fail_window))})
         principal = self.authenticate(req)
         if principal is None:
-            self.limiter.fail(ip)
-            return self.unauthorized()
+            return self._auth_failed(ip)
         if req.method == "GET":      # no server-initiated SSE stream: stateless
             self._capture(req, principal, [])
             return Response(status_code=405, headers={"Allow": "POST"})
@@ -606,7 +614,11 @@ class HermcpApp:
             return JSONResponse(rpc_error(None, -32700, "parse error"), status_code=400)
         self._capture(req, principal, msg if isinstance(msg, list) else [msg])
         if isinstance(msg, list):
-            outs = [o for o in [await self.handle(m, principal) for m in msg] if o is not None]
+            if len(msg) > self.settings.max_batch:
+                return JSONResponse(rpc_error(None, -32600, f"batch too large: {len(msg)} messages, at most "
+                                                            f"{self.settings.max_batch} (HERMCP_MAX_BATCH); send "
+                                                            "smaller batches"), status_code=400)
+            outs = [o for o in [await self._handle_batched(m, principal) for m in msg] if o is not None]
             return JSONResponse(outs) if outs else Response(status_code=202)
         out = await self.handle(msg, principal)
         return JSONResponse(out) if out is not None else Response(status_code=202)
@@ -626,13 +638,9 @@ class HermcpApp:
         if not self.host_ok(req):
             return JSONResponse({"error": "host not allowed"}, status_code=403)
         ip = self.client_ip(req)
-        if self.limiter.blocked(ip):
-            return JSONResponse({"error": "too many failed attempts"}, status_code=429,
-                                headers={"Retry-After": str(int(self.settings.auth_fail_window))})
         principal = self.authenticate(req)
         if principal is None:
-            self.limiter.fail(ip)
-            return self.unauthorized()
+            return self._auth_failed(ip)
         body = await _read_capped(req, MAX_INBOX_BODY)
         if body is None:
             return JSONResponse({"ok": False, "error": {"code": "too_large", "message": "body too large"}}, status_code=413)
@@ -650,6 +658,25 @@ class HermcpApp:
         err = res["error"]
         headers = {"Retry-After": str(err["retry_after"])} if "retry_after" in err else None
         return JSONResponse(res, status_code=_HTTP_STATUS.get(err.get("code"), 500), headers=headers)
+
+    async def _handle_batched(self, msg: Any, principal: Principal) -> dict[str, Any] | None:
+        """One message of a batch. Calls that `handle` does not charge (list, discovery, meta tools) are
+        charged as reads here, so a batch cannot multiply free work."""
+        method = msg.get("method") if isinstance(msg, dict) else None
+        if isinstance(method, str) and "id" in msg and not method.startswith("events/"):
+            charged = False
+            if method == "tools/call":
+                params = msg.get("params")
+                name = params.get("name") if isinstance(params, dict) else None
+                tool = self.registry.tools.get(name) if isinstance(name, str) else None
+                charged = tool is not None and (tool.toolset != "meta" or name == "hermes_call")
+            if not charged:
+                try:
+                    self.ratelimit.check(principal.id, "read", method)
+                except RateLimited as exc:
+                    return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {
+                        "code": -32000, "message": "rate limit reached", "data": {"retry_after": exc.retry_after}}}
+        return await self.handle(msg, principal)
 
     # -- JSON-RPC -----------------------------------------------------------------------
     async def handle(self, msg: Any, principal: Principal) -> dict[str, Any] | None:
