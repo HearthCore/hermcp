@@ -372,10 +372,10 @@ def _login_form(sso_url: str = "") -> str:
                 '<input name="key" type="password" autocomplete="off" placeholder="hmcp_…" required>')
     panels = [webapp, key]
     if sso_url:
-        panels.insert(0, _panel("Single Sign-on", "login --oidc",
-                                '<p>Über den Identitätsanbieter, im Scope des zugeordneten Schlüssels.</p>',
-                                f'<a class="btn solid" href="{html.escape(sso_url)}">Mit SSO anmelden</a>',
-                                accent=False))
+        panels.append(_panel("Single Sign-on", "login --oidc",
+                             '<p>Über den Identitätsanbieter, im Scope des zugeordneten Schlüssels.</p>',
+                             f'<a class="btn" href="{html.escape(sso_url)}">Mit SSO anmelden</a>',
+                             accent=False))
     grid = "".join(_numbered(p, i) for i, p in enumerate(panels, 1))
     return (f'<div class="page-head"><h1 class="page-title">freigaben<span class="dot">.</span></h1></div>'
             f'<div class="ap-grid">{grid}</div>')
