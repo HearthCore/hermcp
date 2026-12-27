@@ -162,4 +162,9 @@ never implied by `approvals`: an answer is not permission (#205). A key or SSO s
 sees no clarify card at all, rather than a card whose question is visible and only the button is
 withheld. `decide_requests` is what permits approving; the two are checked separately.
 
+Answering a clarification therefore needs **both** its `clarify` scope and the `clarify_answer`
+tool permission (`deny_tools` can withdraw it) — in addition to the approvals grant and the
+profile bounds, never instead of them. Without either, the POST is refused and the gateway is
+never called.
+
 `always` is not offered on the page. Nothing is stored by hermcp: the prompts are read live, so a restart of hermcp loses none. Answers are audited without the text of a clarify answer. The page reloads itself every 20 seconds, except while a question with a text field is open.

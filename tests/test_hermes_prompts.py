@@ -161,3 +161,59 @@ def test_an_unreachable_gateway_is_said_on_the_page(make, monkeypatch):  # noqa:
     r = make()
     get_inbox(r.settings).add_watch(run_id="run_1", profile="default", session_id="s1", key_id="k", key_name="agent")
     assert "nicht vollständig abgefragt" in owner(r).get(PAGE).text
+
+
+# -- answering a clarification needs its own grants (#231 review, round 2) ------------------
+# Real HTTP through the page, against the fake gateway above. `Gateway.posts` is recorded by the
+# server itself, so "the gateway was never called" is observed, not inferred from a unit return.
+
+def _clarify_ref(client) -> str:
+    """The ref of the clarify card visible on the page."""
+    body = client.get(PAGE).text
+    assert "Which target?" in body, "the clarify card should be listed for this key"
+    page = client.get(PAGE).text
+    return refs(page)[-1]
+
+
+def test_answering_a_clarification_needs_the_clarify_scope_over_real_http(rig):
+    """approvals + decide_requests, but no `clarify` scope: POSTing an answer is refused."""
+    owner(rig)
+    _, key = rig.key("no-clarify", approvals=True, decide_requests=True)
+    client = login(rig, key=key)
+    assert "Which target?" not in client.get(PAGE).text, "without clarify the text must stay hidden"
+    Gateway.posts.clear()
+    Gateway.controls = [dict(CLARIFY)]
+
+    out = answer(client, refs(owner(rig).get(PAGE).text)[-1], pick="0")
+    assert out.status_code == 403, "a key that cannot read the question must not answer it"
+    assert Gateway.posts == [], f"the gateway was called: {Gateway.posts}"
+
+
+def test_answering_a_clarification_needs_the_clarify_answer_tool_permission(rig):
+    """Clarify scope present, but `deny_tools` covers `clarify_answer`: also refused."""
+    asker = owner(rig)
+    _, key = rig.key("denied-answer", approvals=True, decide_requests=True, clarify=True,
+                     deny_tools=["clarify_answer"])
+    client = login(rig, key=key)
+    assert "Which target?" in client.get(PAGE).text, "the text is readable with the clarify scope"
+    Gateway.posts.clear()
+    Gateway.controls = [dict(CLARIFY)]
+
+    out = answer(client, refs(asker.get(PAGE).text)[-1], pick="0")
+    assert out.status_code == 403, "a denied clarify_answer tool must refuse the answer"
+    assert Gateway.posts == [], f"the gateway was called: {Gateway.posts}"
+
+
+def test_answering_a_clarification_goes_through_once_when_permitted(rig):
+    """clarify scope + clarify_answer permitted + inside the profile bounds: exactly one call."""
+    asker = owner(rig)
+    _, key = rig.key("may-answer", approvals=True, decide_requests=True, clarify=True)
+    client = login(rig, key=key)
+    assert "Which target?" in client.get(PAGE).text
+    Gateway.posts.clear()
+    Gateway.controls = [dict(CLARIFY)]
+
+    out = answer(client, refs(asker.get(PAGE).text)[-1], pick="0")
+    assert out.status_code in (200, 303), out.text[:300]
+    assert len(Gateway.posts) == 1, f"expected exactly one gateway call, saw {Gateway.posts}"
+    assert "cl-1" in json.dumps(Gateway.posts[0][1])

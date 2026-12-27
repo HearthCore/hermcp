@@ -176,11 +176,25 @@ class ApprovalPage:
                     and rec.scopes.profile_allowed(prompt.profile))
 
     def _may_answer_prompt(self, session: Session, rec, prompt) -> bool:
-        """Answering needs the SEE check plus the switch — and for a clarification, its own scope."""
+        """Answering needs the SEE check, the switch — and, for a clarification, its own grants.
+
+        A clarification's question text can be hidden from a key while the key still carries
+        `approvals` + `decide_requests`: that combination must not let it POST an answer to a
+        question it may not read. Answering a clarification therefore additionally requires the
+        explicit `clarify` scope AND the `clarify_answer` tool permission — the same `tool_allowed`
+        machinery that `deny_tools` feeds. Both are in ADDITION to the existing checks, never
+        instead of them, and the webapp owner keeps exactly the rule it has today.
+        """
         if not self._may_see_prompt(session, rec, prompt):
             return False
         if session.kind == "webapp":
             return True
+        if prompt.kind == "clarify":
+            if not rec.scopes.clarify:
+                return False
+            tool = self.app.registry.tools.get("clarify_answer")
+            if not (tool and rec.scopes.tool_allowed(tool)[0]):
+                return False
         return self._has_switch(session, rec)
 
     # -- requests ---------------------------------------------------------------------
