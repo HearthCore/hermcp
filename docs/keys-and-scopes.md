@@ -133,6 +133,7 @@ Who can decide:
 | Sign-in on `/ledger/approvals` | Sees | Decides |
 |---|---|---|
 | Hermes webapp username and password | everything | everything |
+| OIDC sign-in (button on the page, when [OIDC](oauth.md#optional-hermes-self-hosted-oidc-sign-in) is configured) | own requests of the mapped key; with `approvals`, those within its scope | requests for a tool and profile the mapped key could use itself |
 | hermcp key with `decide_requests` | own requests and those within its scope | requests for a tool and profile the key could use itself |
 | hermcp key without it | own requests; with `approvals`, those within its scope | nothing |
 
@@ -153,6 +154,7 @@ The same page shows what Hermes itself waits for, whatever the scope of the agen
 |---|---|---|
 | Hermes webapp login | everything | `once`, `session`, `deny`; clarify options, own text or skip |
 | hermcp key with `approvals` and `decide_requests` | the profiles of the key | `once`, `deny`; clarify |
+| OIDC sign-in, mapped key has `approvals` | the profiles of the key | `once`, `deny`; clarify |
 | hermcp key with `approvals` only | the profiles of the key | nothing |
 
 `always` is not offered on the page. Nothing is stored by hermcp: the prompts are read live, so a restart of hermcp loses none. Answers are audited without the text of a clarify answer. The page reloads itself every 20 seconds, except while a question with a text field is open.

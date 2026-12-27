@@ -453,6 +453,11 @@ H.E.R.MCP's downstream OAuth server, existing `hmcp_` key consent or direct bear
    to inspect local configuration. Establish provider compatibility and complete a test
    connector login before using it for production workflows.
 
+With `HERMCP_APPROVAL_REQUESTS=1` the approvals page `/ledger/approvals` shows the same sign-in. It uses the same
+redirect URI and identity map, so nothing new has to be registered at the provider. It needs the connector OAuth
+itself (`hermes hermcp oauth init`). The session acts within the
+scope of the mapped key and does not need `decide_requests`.
+
 The two OAuth transactions have different states and PKCE verifiers. Upstream login uses
 a short-lived, HTTP-only, secure browser cookie plus single-use server-side state. Following
 a verified upstream login, the connector must be explicitly authorized using the displayed

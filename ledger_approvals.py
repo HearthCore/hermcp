@@ -5,10 +5,11 @@ Two kinds of cards: calls hermcp refused (approval requests) and Hermes' own app
 Server-rendered forms without script. Deciding needs a session made by the login form here: a Bearer token, the
 Ledger's read cookie and ``?key=`` never decide anything.
 
-Who decides: the Hermes webapp login everything; a hermcp key only with the `decide_requests` scope, and only what
-it could call itself (tool and profile). A key without that switch sees its own requests.
-Hermes' prompts: a key needs the `approvals` scope and the profile to see them, and `decide_requests` to answer.
-A key never gets `session`, only `once` and `deny`.
+Who decides: the Hermes webapp login everything; an OIDC sign-in within the scope of the key its identity is mapped
+to; a pasted hermcp key only with the `decide_requests` scope, and only what it could call itself (tool and
+profile). A key without that switch sees its own requests.
+Hermes' prompts: a key or OIDC sign-in needs the `approvals` scope and the profile to see them; a pasted key also
+`decide_requests` to answer. Neither gets `session`, only `once` and `deny`.
 """
 from __future__ import annotations
 
@@ -47,21 +48,27 @@ HEADERS = {
 
 @dataclass
 class Session:
-    kind: str           # "webapp" | "key"
+    kind: str           # "webapp" | "key" | "sso"
     subject: str        # key id, or the fingerprint of the webapp login
     csrf: str
     expires: float
     proof: str = ""     # key sessions: the key's hash, so rotating the key ends the session
+    identity: tuple[str, str] = ("", "")    # sso sessions: issuer and subject, which must stay mapped to the key
 
 
 class ApprovalPage:
     def __init__(self, app):
         self.app = app                       # HermcpApp
         self.sessions: dict[str, Session] = {}
+        # the OIDC sign-in of the connector consent page, when that is configured
+        self.oidc = getattr(getattr(app.extra_auth, "__self__", None), "oidc", None)
+        if self.oidc is not None:
+            self.oidc.page_login = self.sso_finish
 
     def routes(self) -> list[Route]:
         return [Route(PAGE_PATH, self.page, methods=["GET"]),
                 Route(PAGE_PATH + "/login", self.login, methods=["POST"]),
+                Route(PAGE_PATH + "/oidc", self.sso_start, methods=["GET"]),
                 Route(PAGE_PATH + "/decide", self.decide, methods=["POST"]),
                 Route(PAGE_PATH + "/answer", self.answer, methods=["POST"]),
                 Route(PAGE_PATH + "/logout", self.logout, methods=["POST"])]
@@ -81,7 +88,8 @@ class ApprovalPage:
             else:
                 self.app.keystore._load()
                 rec = self.app.keystore._keys.get(s.subject)
-                if rec is not None and not rec.disabled and not rec.expired() and rec.hash == s.proof:
+                mapped = s.kind != "sso" or self.app.settings.oidc_identities.get(s.identity) == s.subject
+                if rec is not None and not rec.disabled and not rec.expired() and rec.hash == s.proof and mapped:
                     return s, rec
         self.sessions.pop(sid, None)
         return None, None
@@ -96,7 +104,12 @@ class ApprovalPage:
     def _may_decide(self, session: Session, rec, request) -> bool:
         if session.kind == "webapp":
             return True
-        return rec.scopes.decide_requests and self._within_scope(rec, request)
+        return self._has_switch(session, rec) and self._within_scope(rec, request)
+
+    @staticmethod
+    def _has_switch(session: Session, rec) -> bool:
+        """An OIDC sign-in is a person; a pasted key decides only with its `decide_requests` scope."""
+        return session.kind == "sso" or rec.scopes.decide_requests
 
     def _may_see(self, session: Session, rec, request) -> bool:
         if self._may_decide(session, rec, request) or request.key_id == rec.id:
@@ -111,7 +124,8 @@ class ApprovalPage:
                     and rec.scopes.profile_allowed(prompt.profile))
 
     def _may_answer_prompt(self, session: Session, rec, prompt) -> bool:
-        return self._may_see_prompt(session, rec, prompt) and (session.kind == "webapp" or rec.scopes.decide_requests)
+        return self._may_see_prompt(session, rec, prompt) and (session.kind == "webapp"
+                                                                or self._has_switch(session, rec))
 
     # -- requests ---------------------------------------------------------------------
     def _guard(self, req: Request) -> Response | None:
@@ -156,16 +170,44 @@ class ApprovalPage:
                 kind, subject = "webapp", fingerprint
         if not kind:
             self.app.limiter.fail(ip)
-            return self._html("<p>Anmeldung abgelehnt.</p>" + _login_form(), 401)
+            return self._html("<p>Anmeldung abgelehnt.</p>" + self._login_form(), 401)
+        resp = self._back()
+        self._start_session(req, resp, Session(kind, subject, "", 0, proof))
+        return resp
+
+    def _start_session(self, req: Request, resp: Response, session: Session) -> None:
         now = time.time()
         self.sessions = {k: v for k, v in self.sessions.items() if v.expires > now}
         while len(self.sessions) >= MAX_SESSIONS:
             self.sessions.pop(next(iter(self.sessions)))
         sid = secrets.token_urlsafe(32)
-        self.sessions[sid] = Session(kind, subject, secrets.token_urlsafe(32), now + SESSION_TTL, proof)
-        resp = self._back()
+        session.csrf, session.expires = secrets.token_urlsafe(32), now + SESSION_TTL
+        self.sessions[sid] = session
         resp.set_cookie(COOKIE, sid, max_age=SESSION_TTL, httponly=True, samesite="strict",
                         secure=self.app.client_info(req).proto == "https", path=PAGE_PATH)
+
+    def _login_form(self) -> str:
+        sso = self.oidc is not None and self.oidc.available
+        # absolute: the provider returns to the public origin, where the cookie of the start has to be
+        return _login_form(f"{self.app.settings.public_origin}{PAGE_PATH}/oidc" if sso else "")
+
+    async def sso_start(self, req: Request) -> Response:
+        if (refused := self._guard(req)) is not None:
+            return refused
+        if self.app.limiter.blocked(self.app.client_ip(req)):
+            return self._html("<p>Zu viele Fehlversuche. Später erneut versuchen.</p>", 429)
+        if self.oidc is None:
+            return self._html("<p>SSO ist nicht eingerichtet.</p>" + _back_link(), 404)
+        return await self.oidc.start_page_login()
+
+    def sso_finish(self, req: Request, identity, rec) -> Response:
+        """Called by the OIDC callback with a verified identity and the key it is mapped to."""
+        # A page, not a redirect: a SameSite=strict cookie is not sent along a redirect chain that began at the
+        # identity provider, and it is sent on this page's own reload.
+        resp = self._html(f'<p>Angemeldet.</p><p><a class="btn" href="{PAGE_PATH}">Weiter</a></p>', 200,
+                          go=PAGE_PATH)
+        self._start_session(req, resp, Session("sso", rec.id, "", 0, rec.hash,
+                                               (identity.issuer, identity.subject)))
         return resp
 
     async def _checked(self, req: Request):
@@ -201,7 +243,7 @@ class ApprovalPage:
             return self._html("<p>Diese Anfrage ist nicht mehr offen.</p>" + _back_link(), 409)
         if not self._may_decide(session, rec, request):
             return self._html("<p>Diese Anmeldung darf darüber nicht entscheiden.</p>" + _back_link(), 403)
-        by = "webapp login" if session.kind == "webapp" else f"key {rec.id}"
+        by = _by(session, rec)
         if store.decide(request.id, verdict == "approve", by) is None:
             return self._html("<p>Diese Anfrage ist nicht mehr offen.</p>" + _back_link(), 409)
         log.info("approval %s %s by %s", request.id, request.status, by)
@@ -230,7 +272,7 @@ class ApprovalPage:
             return self._html("<p>Das Gateway ist nicht erreichbar.</p>" + _back_link(), 502)
         if not taken:
             return self._html("<p>Diese Frage ist nicht mehr offen.</p>" + _back_link(), 409)
-        by = "webapp login" if session.kind == "webapp" else f"key {rec.id}"
+        by = _by(session, rec)
         decision = value if prompt.kind == "approval" else ""
         log.info("hermes %s prompt answered by %s", prompt.kind, by)
         if prompt.kind == "approval":
@@ -250,10 +292,12 @@ class ApprovalPage:
             return refused
         session, rec = await self._session(req)
         if session is None:
-            return self._html(_login_form(), 200)
+            return self._html(self._login_form(), 200)
         cards = [_card(r, session.csrf, self._may_decide(session, rec, r))
                  for r in self.app.approvals.pending() if self._may_see(session, rec, r)]
         who = "Webapp-Login" if session.kind == "webapp" else f"Schlüssel {html.escape(rec.name)}"
+        if session.kind == "sso":
+            who = f"SSO, {who}"
         prompts, complete = await asyncio.to_thread(hermes_prompts.collect, self.app.settings)
         prompts = [p for p in prompts if self._may_see_prompt(session, rec, p)]
         hermes = [_prompt_card(p, session.csrf, _choices(p, session), self._may_answer_prompt(session, rec, p))
@@ -270,8 +314,10 @@ class ApprovalPage:
         # reloading would wipe an answer being typed
         return self._html(body, 200, refresh=not any(p.kind == "clarify" for p in prompts), account=account)
 
-    def _html(self, body: str, status: int, refresh: bool = False, account: str = "") -> Response:
+    def _html(self, body: str, status: int, refresh: bool = False, account: str = "", go: str = "") -> Response:
         meta = '<meta http-equiv="refresh" content="20">' if refresh else ""
+        if go:
+            meta = f'<meta http-equiv="refresh" content="0;url={go}">'
         return Response(
             '<!doctype html><html lang="de"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -307,7 +353,13 @@ def _numbered(panel: str, number: int) -> str:
     return panel.replace("__NO__", f"{number:02d}", 1)
 
 
-def _login_form() -> str:
+def _by(session: Session, rec) -> str:
+    if session.kind == "webapp":
+        return "webapp login"
+    return f"{'sso ' if session.kind == 'sso' else ''}key {rec.id}"
+
+
+def _login_form(sso_url: str = "") -> str:
     def panel(title: str, cmd: str, fields: str) -> str:
         return _panel(title, cmd, fields, '<button class="btn solid">Anmelden</button>',
                       f'<form method="post" action="{PAGE_PATH}/login">', accent=False)
@@ -318,8 +370,15 @@ def _login_form() -> str:
                    'required>')
     key = panel("hermcp-Schlüssel", "login --key",
                 '<input name="key" type="password" autocomplete="off" placeholder="hmcp_…" required>')
+    panels = [webapp, key]
+    if sso_url:
+        panels.insert(0, _panel("Single Sign-on", "login --oidc",
+                                '<p>Über den Identitätsanbieter, im Scope des zugeordneten Schlüssels.</p>',
+                                f'<a class="btn solid" href="{html.escape(sso_url)}">Mit SSO anmelden</a>',
+                                accent=False))
+    grid = "".join(_numbered(p, i) for i, p in enumerate(panels, 1))
     return (f'<div class="page-head"><h1 class="page-title">freigaben<span class="dot">.</span></h1></div>'
-            f'<div class="ap-grid">{_numbered(webapp, 1)}{_numbered(key, 2)}</div>')
+            f'<div class="ap-grid">{grid}</div>')
 
 
 def _card(r, csrf: str, may_decide: bool) -> str:

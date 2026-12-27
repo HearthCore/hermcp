@@ -638,13 +638,26 @@ dialog.peek::backdrop { background: rgba(3, 6, 4, 0.72); backdrop-filter: blur(2
 .ap input::placeholder { color: #5c6f60; }
 .ap input:focus { outline: none; border-color: var(--green); }
 .ap input:focus-visible { outline: 1px solid var(--green); outline-offset: 1px; }
-.ap-option { display: flex; gap: 8px; align-items: center; margin: 0 0 6px; font: 400 12px var(--mono);
-  cursor: pointer; }
-.ap-option input { margin: 0; accent-color: var(--green); }
+/* a choice is a tile: the whole row clicks, the mark is a ring (one of) or a square (several) */
+.ap-option { display: flex; gap: 10px; align-items: center; margin: 0 0 6px; padding: 7px 10px;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-dark);
+  font: 400 12px/1.5 var(--mono); cursor: pointer; }
+.ap-option:hover { border-color: var(--line2); }
+.ap-option:has(input:checked) { border-color: var(--green); background: rgba(0, 255, 65, 0.08); }
+.ap-option:has(input:focus-visible) { outline: 1px solid var(--green); outline-offset: 1px; }
+.ap-option input { appearance: none; flex: none; width: 14px; height: 14px; margin: 0; padding: 0;
+  display: grid; place-content: center; background: #050806; border: 1px solid var(--line2);
+  border-radius: 50%; cursor: pointer; }
+.ap-option input[type="checkbox"] { border-radius: 2px; }
+.ap-option input::before { content: ""; width: 6px; height: 6px; border-radius: inherit;
+  background: var(--green); box-shadow: 0 0 8px rgba(0, 255, 65, 0.8); transform: scale(0); }
+.ap-option input:checked { border-color: var(--green); }
+.ap-option input:checked::before { transform: scale(1); }
 .ap .warn { color: var(--amber); }
 .ap .btn { font-size: 11px; letter-spacing: 0.04em; padding: 6px 12px; background: rgba(0, 255, 65, 0.07);
   color: var(--green); }
-.ap .btn:hover { background: rgba(0, 255, 65, 0.16); }
+.ap .btn:hover { background: rgba(0, 255, 65, 0.16); text-decoration: none; }
+.ap a.btn.solid:hover { background: var(--green-d); }
 .ap .btn.solid { background: var(--green); color: #04120a; border-color: var(--green); font-weight: 700; }
 .ap .btn.ghost, .nav .btn.ghost { background: transparent; color: var(--dim); border-color: var(--line); }
 .ap .btn.red { background: rgba(255, 92, 92, 0.1); color: var(--red); border-color: rgba(255, 92, 92, 0.35); }
