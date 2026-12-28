@@ -19,6 +19,9 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 - `tools_list` no longer starts the Hermes CLI for every call: a listing is reused until the profile's config or plugins
   change, for at most 10 minutes (`refresh: true` asks again). The first call is as slow as before
   ([#239](https://github.com/HearthCore/hermcp/issues/239)).
+- **Ledger sign-in page no longer calls an unconfigured SSO "temporarily unavailable":** it now says
+  whether single sign-on is not switched on, not fully set up, or could not be started at the identity
+  provider. The missing setting is named in the server log and in `hermes hermcp doctor`, not on the page.
 
 ## [0.2.4] - 2026-12-27
 
