@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import annotations as _annotations
+from . import guide as _guide
 from .audit import DECISIONS, AuditLog
 from .client_id import clean_handle
+from .client_profiles import KINDS
 from .ratelimit import RateLimited, RateLimiter
 from .scopes import Scopes
 from .settings import Settings, ignored_profiles
@@ -87,7 +89,8 @@ class Tool:
     profile_aware: bool = False
     core: bool = False
     secrets: bool = False          # needs secrets_write scope; args fully redacted in audit
-    meta: bool = False             # meta tools: always advertised, never audited themselves
+    meta: bool = False             # meta tools: always advertised, not budgeted, not audited unless `audited`
+    audited: bool = False          # a meta tool that does leave an audit record (usage of the guide, #239)
     requires_approvals: bool = False  # needs the explicit `approvals` scope (never implied by '*')
     dangerous: bool = False        # exfiltration/irreversible: needs the explicit `dangerous` scope
     requires_inbox_push: bool = False  # needs the explicit `inbox_push` scope (never implied by '*')
@@ -139,14 +142,14 @@ class Registry:
              properties: dict | None = None, required: list[str] | None = None,
              profile_aware: bool = False, core: bool = False, secrets: bool = False, meta: bool = False,
              requires_approvals: bool = False, dangerous: bool = False, requires_inbox_push: bool = False,
-             meta_opt_in: bool = False, suppress_meta: bool = False,
+             meta_opt_in: bool = False, suppress_meta: bool = False, audited: bool = False,
              descriptor_meta: dict[str, Any] | None = None):
         def deco(fn):
             self.add(Tool(name=name, toolset=toolset, access=access, description=description, handler=fn,
                           properties=properties or {}, required=required or [], profile_aware=profile_aware,
                           core=core, secrets=secrets, meta=meta, requires_approvals=requires_approvals,
                           dangerous=dangerous, requires_inbox_push=requires_inbox_push, meta_opt_in=meta_opt_in,
-                          suppress_meta=suppress_meta, descriptor_meta=descriptor_meta))
+                          suppress_meta=suppress_meta, audited=audited, descriptor_meta=descriptor_meta))
             return fn
         return deco
 
@@ -265,7 +268,7 @@ class Registry:
             _meta.end(col_token)
             if "ctx" in locals() and ctx.approval_id:      # the approval was used, however the call ended
                 detail = f"approved:{ctx.approval_id} {detail}".strip()
-            if audit is not None and not (tool and tool.meta):
+            if audit is not None and not (tool and tool.meta and not tool.audited):
                 # Fixed facts about this call's path, so every entry point (`tools/call`, `POST /inbox`,
                 # `hermes_call`, a bridge) writes the same record shape. Booleans and a small vocabulary
                 # only; `AuditLog.build` keeps a closed allowlist over these keys.
@@ -390,6 +393,21 @@ def install_meta_tools(reg: Registry) -> None:
             err = dict(res["error"])       # keep the detail fields (pending_request_id, offered, retry_after, ...)
             raise ToolError(err.pop("code"), err.pop("message"), **err)
         return res["result"]
+
+    @reg.tool("hermes_guide", toolset="meta", meta=True, audited=True,
+              description="Roadmaps for this key's workflows (delegate a job, kanban, watch, decide, resume, "
+                          "schedule, operate). Without `workflow`: the index. With it: ordered steps with the tool, "
+                          "its required parameters, whether it is listed or runs through hermes_call (then with its "
+                          "parameters), and when to stop. Read it before a multi-step job.",
+              properties={"workflow": {"type": "string", "enum": list(_guide.WORKFLOWS)},
+                          "client_kind": {"type": "string", "enum": list(KINDS),
+                                          "description": "Your surface; adds a report style, never permissions"}})
+    def guide(ctx: CallContext, workflow: str | None = None, client_kind: str | None = None):
+        if workflow is None:
+            return {"workflows": _guide.index(ctx.registry, ctx.principal.scopes)}
+        if not _guide.runnable(ctx.registry, ctx.principal.scopes, workflow):
+            raise ToolError("forbidden", f"this key cannot run workflow {workflow!r}; call hermes_guide() for its list")
+        return _guide.plan(ctx.registry, ctx.principal.scopes, workflow, client_kind)
 
     @reg.tool("hermes_whoami", toolset="meta", meta=True,
               description="Show the calling key's name, scopes and visible toolsets.")

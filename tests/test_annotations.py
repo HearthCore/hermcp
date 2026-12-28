@@ -192,15 +192,15 @@ def test_tools_list_serves_title_and_annotations(happ):
     assert any(row["annotations"]["readOnlyHint"] is False for row in listed)
 
 
-def test_a_read_key_is_offered_only_read_only_tools_except_the_documented_three(happ):
-    """`tools/list` varies per key, so a read key sees no claim of writing — with three exceptions,
+def test_a_read_key_is_offered_only_read_only_tools_except_the_documented_four(happ):
+    """`tools/list` varies per key, so a read key sees no claim of writing — with four exceptions,
     all annotated truthfully: `hermes_call` dispatches (destructive), `inbox_ack` marks the key's own
     inbox events read, and `inbox_poll` registers the consumer and freezes its floor. None of them
-    can mutate anything else: the scope gate decides."""
+    can mutate anything else: the scope gate decides. `session_card_set` writes the caller's own session card."""
     c, tok = _client(happ, access="read")
     listed = {row["name"]: row for row in _tools_list(c, tok)}
     writing = sorted(n for n, row in listed.items() if not row["annotations"]["readOnlyHint"])
-    assert writing == ["hermes_call", "inbox_ack", "inbox_poll"], writing
+    assert writing == ["hermes_call", "inbox_ack", "inbox_poll", "session_card_set"], writing
     assert listed["hermes_call"]["annotations"]["destructiveHint"] is True
     assert listed["inbox_ack"]["annotations"]["idempotentHint"] is True
     assert listed["inbox_poll"]["annotations"]["idempotentHint"] is True

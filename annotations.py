@@ -187,6 +187,7 @@ TITLE_OVERRIDES: dict[str, str] = {
     "hermes_search_tools": "Search tools",
     "ledger": "Ledger digest",
     "hermes_whoami": "Show this key's identity",
+    "hermes_guide": "Workflow guide for this key",
     "inbox_ack": "Acknowledge inbox events",
     "inbox_push": "Push an inbox event",
     "session_card_set": "Register or update a session card",

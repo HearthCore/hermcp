@@ -7,7 +7,7 @@ The tool catalog, the meta tools, the server instructions a client receives, and
 ---
 
 <!-- tool-counts:tool-surface -->
-**153 tools in the catalog — 149 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly** (42 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
+**154 tools in the catalog — 149 in 18 toolsets plus 5 meta tools — of which 48 are advertised directly** (43 core tools plus 5 meta tools; a key sees only what its scopes and opt-in flags allow).
 <!-- /tool-counts:tool-surface --> Models (and especially voice modes) degrade with huge tool
 lists, so the long tail is reachable through meta tools:
 
@@ -24,10 +24,20 @@ worker, …) that the descriptions themselves do not carry. The keywords are sea
 
 Toolsets (tools per set): `status` 8, `chat` 9, `sessions` 9, `models` 11, `config` 6, `tools` 4,
 `plugins` 10, `mcp` 7, `skills` 8, `profiles` 7, `kanban` 18, `cron` 13, `providers` 11,
-`approvals` 3, `memory` 4, `ops` 6, `inbox` 7, `admin` 3, plus the 4 `meta` tools. A key only ever
+`approvals` 3, `memory` 4, `ops` 6, `inbox` 7, `admin` 3, plus the 5 `meta` tools. A key only ever
 sees (and can only call) the tools its scopes allow; the live truth for a key is `hermes_whoami`, and
 `hermes hermcp docs` regenerates the full catalog. These numbers move with every feature release —
 treat them as a snapshot, not a contract.
+
+### Which tools are listed
+
+The listed set is fixed and chosen by use (#239): no `admin` tool and no configuration write; read tools are the
+base; a tool the server instructions name is listed or marked "through `hermes_call`". A key still sees only what
+its scopes allow. `tests/test_guide.py` pins the set.
+
+`hermes_guide` returns a workflow (delegate, kanban, watch, decide, resume, schedule, operate) as ordered steps for
+this key, with the parameters of unlisted tools. `client_kind` changes the report style only. The same workflows are
+MCP prompts (`prompts/list`, `prompts/get`). The source is one table in `guide.py`. Guide calls are audited.
 
 ### Manual Kanban triage
 

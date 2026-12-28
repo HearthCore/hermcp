@@ -156,7 +156,7 @@ def _interesting(text: str) -> dict:
 
 
 # --------------------------------------------------------------------------- inventory
-@reg.tool("providers_list", toolset="providers", core=True,
+@reg.tool("providers_list", toolset="providers",
           description=("Names of configured providers and custom providers, plus a text listing of the pooled "
                        "credentials from `hermes auth list` (redacted by hermcp)."),
           properties={"include_credentials": {"type": "boolean", "default": True}})
@@ -178,7 +178,7 @@ def providers_list(ctx, include_credentials=True):
     return out
 
 
-@reg.tool("providers_add", toolset="providers", access="admin", core=True,
+@reg.tool("providers_add", toolset="providers", access="admin",
           description=(("Register a custom OpenAI-compatible provider (base_url + name of the key env var). Writes "
                         "config.yaml through `hermes config set` (backup + validation). The API key itself goes through "
                         "secret_set, never through this tool.")),
@@ -206,7 +206,7 @@ def providers_add(ctx, name, base_url, key_env=None, models=None):
 
 
 # --------------------------------------------------------------------------- remote auth
-@reg.tool("provider_auth_start", toolset="providers", access="write", core=True,
+@reg.tool("provider_auth_start", toolset="providers", access="write",
           description=(("Start an OAuth login for a provider WITHOUT a local browser. Returns an auth_id plus the "
                         "verification URL (and the user code when the provider uses device flow) so the user can finish "
                         "it on a phone. Follow up with provider_auth_continue if the provider asks for a pasted code; "

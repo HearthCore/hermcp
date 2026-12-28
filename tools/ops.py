@@ -94,7 +94,7 @@ def _restricted_profiles(ctx) -> set[str] | None:
     return set(scopes.profiles) if scopes.restricted else None
 
 
-@reg.tool("gateway_restart", toolset="ops", access="admin", core=True,
+@reg.tool("gateway_restart", toolset="ops", access="admin",
           description=(("Restart the Hermes gateway unit (or a unit listed in HERMCP_OPS_UNITS). DESTRUCTIVE: running agent sessions are drained for a while and then "
                         "interrupted mid-turn (approval prompts included), and runs started with chat_send end as "
                         "interrupted. Needs confirm=true; without it, or with dry_run, only the plan is returned (applied "
@@ -220,7 +220,7 @@ def _timer_state(unit_name: str, scope: str = "system") -> str:
     return (cp.stdout or "").strip() or "unknown"
 
 
-@reg.tool("hermcp_restart", toolset="ops", access="admin", core=True,
+@reg.tool("hermcp_restart", toolset="ops", access="admin",
           description=("Restart the hermcp service itself (hermcp.service only, never the gateway or the dashboard). "
                        "DESTRUCTIVE for this MCP connection: hermcp exits and comes back after ~"
                        f"{RESTART_DELAY_S} s; the answer is returned first (applied=true means the restart is scheduled, not finished) and a "

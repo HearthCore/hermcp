@@ -89,7 +89,8 @@ operation ran and never carries its payload; a tool flagged `secrets` records no
 all. Every string is fully masked by the diagnostic masker, and a failed sink drops the record with
 at most one bounded diagnostic per window — auditing never changes the outcome of the call it
 audits. Meta tools are not audited (they are advertised to every scoped key; the call they dispatch
-is recorded once, at the tool that ran). Read tool `audit_tail` (admin).
+is recorded once, at the tool that ran). The one exception is
+`hermes_guide`, recorded so that the listed set can be re-checked against use. Read tool `audit_tail` (admin).
 
 ### What an approval decision records
 

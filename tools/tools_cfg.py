@@ -1,6 +1,7 @@
 """tools toolset: list / enable / disable tools and toolsets per platform (via `hermes tools`)."""
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -14,6 +15,9 @@ PLATFORM = {"type": "string", "pattern": "^[a-z0-9_-]{1,40}$", "default": "cli",
             "description": "Platform: cli, telegram, discord, api_server, ..."}
 NAMES = {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,100}$"}, "minItems": 1,
          "description": "Toolset names (e.g. web) or MCP tools as server:tool"}
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 # `hermes tools list` is a cold start of the Hermes CLI and takes many seconds on a host with many plugins. The
@@ -179,16 +183,45 @@ def _listing(profile: str, platform: str, refresh: bool) -> tuple[str, float]:
             in_flight.set()                          # always wake OUR waiters: even a failure must not strand them
 
 
+_ROW = re.compile(r"^\s*[✓✗]\s+(enabled|disabled)\s+(\S+)\s*(.*?)\s*$")
+_SECTIONS = {"Built-in toolsets": "builtin", "Plugin toolsets": "plugin", "MCP servers": "mcp"}
+
+
+def _parse_listing(text: str) -> dict | None:
+    """`hermes tools list` as data. None when nothing is recognised (a changed CLI format): the caller then returns
+    the text, so nothing is silently lost. Lines outside the known sections (interpreter warnings) are dropped."""
+    toolsets: list[dict] = []
+    servers: list[dict] = []
+    section = None
+    for line in _ANSI.sub("", text).splitlines():
+        head = next((kind for title, kind in _SECTIONS.items() if line.startswith(title)), None)
+        if head:
+            section = head
+            continue
+        row = _ROW.match(line)
+        if row and section in ("builtin", "plugin"):
+            toolsets.append({"name": row[2], "label": row[3], "enabled": row[1] == "enabled", "source": section})
+        elif section in ("builtin", "plugin") and toolsets and line.strip().startswith("⚠"):
+            toolsets[-1]["note"] = line.strip().lstrip("⚠ ")
+        elif section == "mcp" and line.startswith(" ") and line.strip():
+            name, _, rest = line.strip().partition("  ")
+            servers.append({"name": name, "tools": rest.strip().strip("[]") or "all tools enabled"})
+    return {"toolsets": toolsets, "mcp_servers": servers} if toolsets else None
+
+
 @reg.tool("tools_list", toolset="tools", profile_aware=True, core=True,
-          description=("Show all tools/toolsets and whether each is enabled for a platform (default cli; use api_server "
-                       "or telegram for those surfaces). Free text. A repeated call is answered from a cache "
+          description=("Toolsets and MCP servers of a profile and whether each is enabled for a platform (default "
+                       "api_server, the surface chat_send uses; also cli, telegram, discord, ...). Read it before "
+                       "delegating a job that needs certain tools. A repeated call is answered from a cache "
                        "(`age_s`) until the profile's config or plugin directories change, and at most 10 minutes; "
                        "that check is coarse (mtime/size of config.yaml, .env and the two plugins directories), not a "
                        "content hash. refresh=true asks Hermes again and supersedes a run already in flight."),
-          properties={"platform": PLATFORM, "refresh": {"type": "boolean", "default": False}})
-def tools_list(ctx, platform="cli", refresh=False):
+          properties={"platform": {**PLATFORM, "default": "api_server"},
+                      "refresh": {"type": "boolean", "default": False}})
+def tools_list(ctx, platform="api_server", refresh=False):
     text, age = _listing(ctx.profile, platform, refresh)
-    return {"platform": platform, "listing": text, "age_s": age}
+    parsed = _parse_listing(text)
+    return {"platform": platform, **(parsed or {"listing": text}), "age_s": age}
 
 
 @reg.tool("tools_summary", toolset="tools", profile_aware=True,

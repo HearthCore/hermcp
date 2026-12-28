@@ -413,6 +413,15 @@
   },
   "title": "Describe a tool"
  },
+ "hermes_guide": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "title": "Workflow guide for this key"
+ },
  "hermes_search_tools": {
   "annotations": {
    "destructiveHint": false,

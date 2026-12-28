@@ -135,7 +135,7 @@ def cron_status(ctx):
     return {"status": cli_text(["cron", "status"], None if ctx.profile == "default" else ctx.profile, 30).strip()}
 
 
-@reg.tool("cron_runs", toolset="cron", profile_aware=True,
+@reg.tool("cron_runs", toolset="cron", profile_aware=True, core=True,
           description=("Recent cron runs, read-only from the scheduler's execution ledger (the row id is the "
                        "run_id). Lean by design: no run text, only metadata — use cron_run_output for the full saved "
                        "output of one run. Filter by job_id, status, since (ISO date/time) and has_session; limit "
@@ -160,7 +160,7 @@ def cron_runs(ctx, job_id=None, status=None, platform="cron", since=None, limit=
     return CL.list_runs(home, job_id=job_id, status=status, since=since, limit=limit, has_session=has_session)
 
 
-@reg.tool("cron_run_output", toolset="cron", profile_aware=True,
+@reg.tool("cron_run_output", toolset="cron", profile_aware=True, core=True,
           description=("One cron run by run_id (from cron_runs): its metadata plus the full saved output document "
                        "(header, prompt, response or raw script stdout). max_chars default 8000, max 50000; use offset "
                        "and next_offset to page through a long document. include_prompt=false drops the '## Prompt' "
@@ -213,7 +213,7 @@ def _restricted_guard(ctx, opts):
                                              f"limited to {', '.join(ctx.principal.scopes.profiles)}. Nothing was changed.")
 
 
-@reg.tool("cron_create", toolset="cron", access="write", profile_aware=True, core=True,
+@reg.tool("cron_create", toolset="cron", access="write", profile_aware=True,
           description=("Create a scheduled job. `schedule` is '30m', 'every 2h' or a cron expression. The job runs an "
                        "agent prompt (or a script with no_agent) and delivers its output to `deliver` (for example "
                        "telegram), so it can send messages later. Use dry_run to preview."),

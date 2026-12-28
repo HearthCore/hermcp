@@ -1184,7 +1184,7 @@ def chat_run_stop(ctx, run_id):
     return hapi.request(ctx.settings, "POST", f"/v1/runs/{run_id}/stop", profile=ctx.profile, body={}, timeout=15)
 
 
-@reg.tool("chat_run_steer", toolset="chat", access="write", profile_aware=True,
+@reg.tool("chat_run_steer", toolset="chat", access="write", profile_aware=True, core=True,
           description=("Inject a message into a RUNNING run (status running) without starting or queueing a new run: "
                        "the agent reads it at its next step and keeps working on the same run_id (Hermes' native "
                        "/steer). Refused with run_not_running for queued, waiting_for_approval, stopping or finished "
@@ -1203,7 +1203,7 @@ def chat_run_steer(ctx, run_id, message, client_session=None, force=False):
     return {**_steer(ctx, run_id, message, via="chat_run_steer"), **({"forced": forced} if forced else {})}
 
 
-@reg.tool("chat_run_cancel", toolset="chat", access="write", profile_aware=True,
+@reg.tool("chat_run_cancel", toolset="chat", access="write", profile_aware=True, core=True,
           description=("Cancel a run started with chat_send. A queued run is taken out of its session queue at once "
                        "(status cancelled); a running run is interrupted (status stopping, then cancelled; work already "
                        "done stays). A finished run is left alone (applied false). The run watcher reports the end as "

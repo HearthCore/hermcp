@@ -193,7 +193,7 @@ def _origin_input(ctx, run_id: str) -> dict | None:
         return None
 
 
-@reg.tool("clarify_answer", toolset="approvals", access="write", profile_aware=True, requires_approvals=True,
+@reg.tool("clarify_answer", toolset="approvals", access="write", profile_aware=True, core=True, requires_approvals=True,
           description=(
               "Answer the NATIVE Hermes clarification (the built-in `clarify` tool) that a run waits for — an "
               "ANSWER to a question, not an approval of an action: it grants no permission and runs no command. "
