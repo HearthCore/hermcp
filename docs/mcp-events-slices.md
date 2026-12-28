@@ -148,6 +148,9 @@ unsubscribe. The subscription ID remains stable across compaction.
   `eventId` and keep the greatest verified `compression_hops` observed for
   the root. Catch-up covers observations made by this producer. Cursor-based
   replay is unavailable.
+- The lightweight turn emitter's existing central Inbox policy supports exact
+  turn events. Logical projection also requires MCP Events opt-in and a
+  configured native profile store in the emitting process.
 
 ### Native evidence and coverage
 
