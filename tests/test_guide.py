@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 import pytest
+from starlette.testclient import TestClient
 
 from hermcp import guide
 from hermcp.app import build_registry
@@ -111,3 +112,22 @@ def test_tools_list_returns_data_without_warnings():
 
 def test_an_unknown_format_is_kept_as_text():
     assert tools_cfg._parse_listing("something else") is None
+
+
+def test_over_http_prompts_and_guide_work_and_the_guide_is_audited(happ):
+    c = TestClient(happ.app)
+    _, tok = happ.keystore.create("k", Scopes(access="read"))
+
+    def rpc(method, params=None):
+        r = c.post("/mcp", headers={"Authorization": f"Bearer {tok}"},
+                   json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
+        return r.json()["result"]
+
+    assert "prompts" in rpc("initialize", {"protocolVersion": "2025-06-18"})["capabilities"]
+    assert [p["name"] for p in rpc("prompts/list")["prompts"]] == ["watch", "resume", "schedule"]
+    assert "inbox_poll" in rpc("prompts/get", {"name": "watch"})["messages"][0]["content"]["text"]
+    res = rpc("tools/call", {"name": "hermes_guide", "arguments": {"workflow": "watch"}})
+    assert not res["isError"]
+    refused = rpc("tools/call", {"name": "hermes_guide", "arguments": {"workflow": "operate"}})
+    assert refused["isError"] and "forbidden" in refused["content"][0]["text"]
+    assert happ.audit.path.read_text().count('"hermes_guide"') == 2
