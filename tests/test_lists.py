@@ -192,10 +192,11 @@ def test_cron_default_active_plus_failing(rig):
     assert [j["id"] for j in r["jobs"]] == ["s1", "p2"]
     assert "prompt" not in r["jobs"][0] and r["jobs"][0]["schedule"] == "every 1h"
     lst = r["_meta"]["list"]
-    assert (lst["total"], lst["active"], lst["inactive"], lst["hidden_by_default"], lst["failing_last_run"]) == (4, 1, 3, 2, 1)
+    assert (lst["total"], lst["active"], lst["inactive"], lst["hidden_by_default"], lst["failing_last_run"]) == (4, 1, 3, 2, 0)
+    assert lst["failing_last_run_historical"] == 1          # p2 is paused: history, not a current failure (#243)
     assert {j["id"] for j in rig.ok("cron_list", include="all")["jobs"]} == {"s1", "p1", "p2", "c1"}
     s = rig.ok("cron_list", view="summary")
-    assert s["by_state"]["paused"]["total"] == 2 and s["failing"][0]["id"] == "p2" and "jobs" not in s
+    assert s["by_state"]["paused"]["total"] == 2 and s["failing"] == [] and "jobs" not in s
     d = rig.ok("cron_list", include="all", detail=True)
     assert d["jobs"][0]["route"]["pinned"] is False and "prompt" in d["jobs"][0]
     assert rig.ok("cron_list", state="paused", include="all")["total"] == 2
