@@ -11,7 +11,6 @@ from . import annotations as _annotations
 from . import guide as _guide
 from .audit import DECISIONS, AuditLog
 from .client_id import clean_handle
-from .client_profiles import KINDS
 from .ratelimit import RateLimited, RateLimiter
 from .scopes import Scopes
 from .settings import Settings, ignored_profiles
@@ -400,8 +399,7 @@ def install_meta_tools(reg: Registry) -> None:
                           "its required parameters, whether it is listed or runs through hermes_call (then with its "
                           "parameters), and when to stop. Read it before a multi-step job.",
               properties={"workflow": {"type": "string", "enum": list(_guide.WORKFLOWS)},
-                          "client_kind": {"type": "string", "enum": list(KINDS),
-                                          "description": "Your surface; adds a report style, never permissions"}})
+                          "client_kind": _guide.CLIENT_KIND})
     def guide(ctx: CallContext, workflow: str | None = None, client_kind: str | None = None):
         if workflow is None:
             return {"workflows": _guide.index(ctx.registry, ctx.principal.scopes)}

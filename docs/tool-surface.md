@@ -35,9 +35,30 @@ The listed set is fixed and chosen by use (#239): no `admin` tool and no configu
 base; a tool the server instructions name is listed or marked "through `hermes_call`". A key still sees only what
 its scopes allow. `tests/test_guide.py` pins the set.
 
-`hermes_guide` returns a workflow (delegate, kanban, watch, decide, resume, schedule, operate) as ordered steps for
-this key, with the parameters of unlisted tools. `client_kind` changes the report style only. The same workflows are
-MCP prompts (`prompts/list`, `prompts/get`). The source is one table in `guide.py`. Guide calls are audited.
+`hermes_guide` lists the workflows available to the key. Request a workflow to get ordered steps, invocation
+routes and the parameters of unlisted tools. A required step must have an available route. Optional steps
+are included when the key can invoke them and their prerequisites are present. `prompts/list` discovers
+the same workflows, and `prompts/get` renders the steps and required arguments as text. Use the Guide for
+structured parameter details. Both accept the same optional `client_kind` for report style. Guide tool
+calls are audited and follow the existing meta-tool budget policy. MCP prompt discovery and rendering are
+protocol operations. The tool-use recount and hint review are tracked in [#239](https://github.com/HearthCore/hermcp/issues/239).
+
+Refresh the connector's tool and prompt discovery after upgrading. The catalog is filtered to the
+connecting key's access, toolsets, profile rules, opt-ins and explicit denials.
+
+### Inspecting the target's toolsets
+
+`tools_list` defaults to `api_server`, the platform used by `chat_send`. Pass `platform: "cli"`
+for the platform that was the default in v0.2.5. Clients migrating from v0.2.5's text-only
+`listing` should handle these `parse_status` values.
+
+- `complete` returns `toolsets` and `mcp_servers`. Read MCP filter descriptions as reported configuration.
+- `partial` returns parsed rows and a bounded `listing` fallback for inspection. Missing rows have unknown status.
+- `unparsed` returns the bounded `listing` fallback. Treat capabilities as unknown.
+
+The fallback reports counts of malformed and unknown rows and flags clipping or a torn last line as
+`truncated`. Output follows the tool's normal redaction policy. Use `refresh: true` to refresh Hermes's listing
+cache independently of reconnecting the MCP client.
 
 ### Manual Kanban triage
 

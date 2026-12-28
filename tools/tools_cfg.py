@@ -35,6 +35,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # The CLI never runs while the lock is held: a 60 s cold start would otherwise stall every other profile.
 LISTING_TTL = 600.0
 WAIT_S = 120.0                                                 # how long a waiter holds for the run in flight
+LISTING_LIMIT = 15000
 MAX_CACHE = 32                                                 # bounded; a profile x platform matrix is small
 _CACHE: OrderedDict[tuple[str, str], tuple[tuple, float, str]] = OrderedDict()   # key -> (stamp, taken, text)
 _FLIGHT: dict[tuple[str, str], int] = {}                       # key -> token allowed to publish its result
@@ -101,7 +102,7 @@ def _release(key: tuple[str, str]) -> None:
 def _run(profile: str, platform: str) -> str:
     """The CLI call itself. Runs with NO lock held — it can take a minute and must never stall other profiles."""
     return cli_text(["tools", "list", "--platform", platform], None if profile == "default" else profile,
-                    60).strip()[-15000:]
+                    60)[-(LISTING_LIMIT + 1):]
 
 
 def _listing(profile: str, platform: str, refresh: bool) -> tuple[str, float]:
@@ -183,36 +184,79 @@ def _listing(profile: str, platform: str, refresh: bool) -> tuple[str, float]:
             in_flight.set()                          # always wake OUR waiters: even a failure must not strand them
 
 
-_ROW = re.compile(r"^\s*[✓✗]\s+(enabled|disabled)\s+(\S+)\s*(.*?)\s*$")
-_SECTIONS = {"Built-in toolsets": "builtin", "Plugin toolsets": "plugin", "MCP servers": "mcp"}
+_HEADER = re.compile(r"(Built-in toolsets|Plugin toolsets) \([a-z0-9_-]+\):")
+_ROW = re.compile(r" +([✓✗]) (enabled|disabled) {2,}(\S+) {2,}(\S.*)")
+_NOTE = re.compile(r" +⚠ (.+ removed by agent\.disabled_toolsets: .+ \(.*\))")
+_MCP_ROW = re.compile(r" +(\S+) {2,}(all tools enabled|\[(?:include only|excluded): [^\[\]]+\])")
+_SECTIONS = {"Built-in toolsets": "builtin", "Plugin toolsets": "plugin"}
 
 
-def _parse_listing(text: str) -> dict | None:
-    """`hermes tools list` as data. None when nothing is recognised (a changed CLI format): the caller then returns
-    the text, so nothing is silently lost. Lines outside the known sections (interpreter warnings) are dropped."""
+def _parse_listing(text: str) -> dict:
+    """Parse only the native CLI grammar. Preserve the bounded text when rows were omitted."""
+    clipped = len(text) > LISTING_LIMIT
+    listing = text[-LISTING_LIMIT:]
+    clean = _ANSI.sub("", listing)
+    if clipped:
+        clean = clean.partition("\n")[2]  # the first retained row may start in the middle of a line
+    lines = clean.splitlines()
+    torn = bool(lines and not clean.endswith("\n"))
+    if torn:
+        lines.pop()
     toolsets: list[dict] = []
     servers: list[dict] = []
+    sections: set[str] = set()
     section = None
-    for line in _ANSI.sub("", text).splitlines():
-        head = next((kind for title, kind in _SECTIONS.items() if line.startswith(title)), None)
-        if head:
-            section = head
+    previous = None
+    malformed = unknown = 0
+    for line in lines:
+        if not line.strip():
+            previous = None
             continue
-        row = _ROW.match(line)
-        if row and section in ("builtin", "plugin"):
-            toolsets.append({"name": row[2], "label": row[3], "enabled": row[1] == "enabled", "source": section})
-        elif section in ("builtin", "plugin") and toolsets and line.strip().startswith("⚠"):
-            toolsets[-1]["note"] = line.strip().lstrip("⚠ ")
-        elif section == "mcp" and line.startswith(" ") and line.strip():
-            name, _, rest = line.strip().partition("  ")
-            servers.append({"name": name, "tools": rest.strip().strip("[]") or "all tools enabled"})
-    return {"toolsets": toolsets, "mcp_servers": servers} if toolsets else None
+        header = _HEADER.fullmatch(line)
+        if header or line == "MCP servers:":
+            section = _SECTIONS[header[1]] if header else "mcp"
+            if section in sections:
+                malformed += 1
+            sections.add(section)
+            previous = None
+            continue
+        if section == "mcp" and (server := _MCP_ROW.fullmatch(line)):
+            servers.append({"name": server[1], "tools": server[2].strip("[]")})
+            continue
+        if section in ("builtin", "plugin"):
+            if (row := _ROW.fullmatch(line)) and (row[1] == "✓") == (row[2] == "enabled"):
+                previous = {"name": row[3], "label": row[4], "enabled": row[2] == "enabled", "source": section}
+                toolsets.append(previous)
+                continue
+            if previous and previous["enabled"] and (note := _NOTE.fullmatch(line)) and "note" not in previous:
+                previous["note"] = note[1]
+                continue
+        previous = None
+        if section and line.startswith(" "):
+            malformed += 1
+        else:
+            unknown += 1
+            section = None
+    if not sections:
+        status = "unparsed"
+    elif clipped or torn or malformed or unknown or "builtin" not in sections:
+        status = "partial"
+    else:
+        status = "complete"
+    result = {"parse_status": status}
+    if sections:
+        result.update(toolsets=toolsets, mcp_servers=servers)
+    if status != "complete":
+        result.update(listing=listing.strip(), malformed_rows=malformed, unknown_rows=unknown,
+                      truncated=clipped or torn)
+    return result
 
 
 @reg.tool("tools_list", toolset="tools", profile_aware=True, core=True,
           description=("Toolsets and MCP servers of a profile and whether each is enabled for a platform (default "
                        "api_server, the surface chat_send uses; also cli, telegram, discord, ...). Read it before "
-                       "delegating a job that needs certain tools. A repeated call is answered from a cache "
+                       "delegating a job that needs certain tools. parse_status is complete, partial, or unparsed; non-complete "
+                       "results include the native listing fallback. A repeated call is answered from a cache "
                        "(`age_s`) until the profile's config or plugin directories change, and at most 10 minutes; "
                        "that check is coarse (mtime/size of config.yaml, .env and the two plugins directories), not a "
                        "content hash. refresh=true asks Hermes again and supersedes a run already in flight."),
@@ -220,8 +264,7 @@ def _parse_listing(text: str) -> dict | None:
                       "refresh": {"type": "boolean", "default": False}})
 def tools_list(ctx, platform="api_server", refresh=False):
     text, age = _listing(ctx.profile, platform, refresh)
-    parsed = _parse_listing(text)
-    return {"platform": platform, **(parsed or {"listing": text}), "age_s": age}
+    return {"platform": platform, **_parse_listing(text), "age_s": age}
 
 
 @reg.tool("tools_summary", toolset="tools", profile_aware=True,

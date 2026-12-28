@@ -162,7 +162,7 @@ def cron_summary(profile: str) -> dict[str, Any]:
             errors.append({"id": (j.get("id") or "")[:12], "name": (j.get("name") or "")[:60], "state": st,
                            "last_run_at": j.get("last_run_at"), "last_error": (j.get("last_error") or "")[:140] or None,
                            "enabled": j.get("enabled"), "will_run_again": cron_will_run_again(j)})
-    return {"jobs": len(jobs), "by_state": by_state, "active": by_state.get("scheduled", 0),
+    return {"jobs": len(jobs), "by_state": by_state, "active": sum(1 for j in jobs if cron_will_run_again(j)),
             "paused": by_state.get("paused", 0), "last_status_error": errors,
             # Two totals, never one ambiguous number: history stays visible, but only these need action now.
             "failing_current": sum(1 for j in jobs if cron_currently_failing(j)),

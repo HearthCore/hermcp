@@ -59,12 +59,20 @@ class _Sections:
             self.errors[section] = type(exc).__name__
         return None
 
+    def checked(self, section: str, result):
+        if isinstance(result, dict) and (result.get("ok") is False or result.get("error")):
+            self.errors[section] = "source_error"
+            if result.get("ok") is False or section != "health" or "verdict" not in result:
+                return None
+        return result
+
     def call(self, section: str, name: str, profile: str | None = None, **kwargs):
         tool = self.ctx.registry.tools[name]
         sub = replace(self.ctx, tool=tool, profile=profile or "default", args=dict(kwargs))
         call_args = {**kwargs, **({"profile": profile} if profile else {})}
-        return self.guard(section, lambda: redact_result(tool.toolset, name, tool.handler(sub, **kwargs),
-                                                         call_args, tool.access))
+        result = self.guard(section, lambda: redact_result(tool.toolset, name, tool.handler(sub, **kwargs),
+                                                            call_args, tool.access))
+        return self.checked(section, result)
 
 
 def _bot_chats(src: _Sections, profiles: list[str]) -> list[dict]:
@@ -103,11 +111,12 @@ def _cron_failures(src: _Sections, names: list[str]) -> list[dict]:
     rows = []
     for profile in scope_view(src.ctx.principal.scopes, "cron", names).profiles:
         summary = src.guard("failed_cron", lambda: redact_result("cron", "cron_list", OV.cron_summary(profile),
-                                                                 {"profile": profile}, "read")) or {}
+                                                                 {"profile": profile}, "read"))
+        summary = src.checked("failed_cron", summary) or {}
         rows += [{"profile": profile, "job_id": j.get("id"), "name": _cut(j.get("name")), "state": j.get("state"),
                   "last_run_at": j.get("last_run_at"), "error": j.get("last_error")}
                  for j in summary.get("last_status_error") or []
-                 if OV.cron_will_run_again({"enabled": j.get("enabled"), "state": j.get("state")})]
+                 if j.get("will_run_again")]
     return rows[:MAX_FAILURES]
 
 
@@ -228,7 +237,7 @@ def workboard(ctx, board=None):
             src.hidden.append(key)
 
     section("health", "ledger", lambda: {k: v for k, v in (src.call("health", "ledger") or {}).items()
-                                         if k in ("verdict", "profiles", "attention")})
+                                         if k in ("verdict", "profiles", "attention", "plugin_host_evidence")})
     section("failed_cron", "cron_list", lambda: _cron_failures(src, names))   # all profiles, not only the shown six
     section("failed_runs", "inbox_list", lambda: _run_failures(src))
     section("bot_chats", "chat_named_chats", lambda: _bot_chats(src, profiles))

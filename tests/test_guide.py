@@ -1,7 +1,10 @@
 """#239: the listed set, `hermes_guide`, the MCP prompts and the structured `tools_list`."""
 from __future__ import annotations
 
+import json
 import re
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
@@ -107,11 +110,92 @@ def test_tools_list_returns_data_without_warnings():
     assert out["toolsets"][0]["note"].startswith("web_extract removed")
     assert out["mcp_servers"] == [{"name": "vox", "tools": "all tools enabled"},
                                   {"name": "outline", "tools": "excluded: delete_document"}]
-    assert "Warning" not in str(out)
+    assert out["parse_status"] == "partial" and out["unknown_rows"] == 1
+    assert "DeprecationWarning" in out["listing"]
 
 
 def test_an_unknown_format_is_kept_as_text():
-    assert tools_cfg._parse_listing("something else") is None
+    out = tools_cfg._parse_listing("something else\n")
+    assert out["parse_status"] == "unparsed" and out["listing"] == "something else"
+    assert "toolsets" not in out
+
+
+def test_empty_native_listing_is_complete():
+    out = tools_cfg._parse_listing("Built-in toolsets (api_server):\n\nMCP servers:\n")
+    assert out == {"parse_status": "complete", "toolsets": [], "mcp_servers": []}
+
+
+def test_native_tools_listing_through_mcp(happ, monkeypatch):
+    # Byte-identical stdout from `hermes tools list --platform api_server` at upstream
+    # v1.1.2 (d8778557d325ba4ad5c7da02ec9717c7e7b72e66) and main (48627e51697c4b51f07b9d94ad2e0b7c42c1bd24).
+    # Isolated home: web enabled on api_server and four sample MCP configurations covering the filters.
+    text = (Path(__file__).parent / "fixtures" / "hermes-tools-api-server.txt").read_text(encoding="utf-8")
+    calls = []
+
+    def native(argv, profile, timeout):
+        calls.append(argv)
+        return text
+
+    monkeypatch.setattr(tools_cfg, "cli_text", native)
+    _, token = happ.keystore.create("k", READ)
+    client = TestClient(happ.app)
+
+    def call():
+        reply = client.post("/mcp", headers={"Authorization": f"Bearer {token}"}, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "tools_list", "arguments": {"refresh": True}},
+        }).json()
+        return json.loads(reply["result"]["content"][0]["text"])["result"]
+
+    out = call()
+    assert calls == [["tools", "list", "--platform", "api_server"]]
+    assert out["parse_status"] == "complete" and "listing" not in out
+    assert any(r["name"] == "web" and r["enabled"] for r in out["toolsets"])
+    assert {r["name"]: r["tools"] for r in out["mcp_servers"]} == {
+        "sample_all": "all tools enabled", "sample_only": "include only: lookup",
+        "sample_none": "include only: (none)", "sample_exclude": "excluded: delete",
+    }
+
+    text += "  ambiguous\n  broken  [excluded: missing\n  truncated  all tools en"
+    partial = call()
+    assert partial["parse_status"] == "partial" and partial["truncated"]
+    assert partial["malformed_rows"] == 2 and "  ambiguous\n" in partial["listing"]
+    assert partial["mcp_servers"] == out["mcp_servers"]
+
+
+def test_clipped_native_listing_preserves_its_limit():
+    full = ("x" * tools_cfg.LISTING_LIMIT) + "\nMCP servers:\n  sample  all tools enabled\n"
+    out = tools_cfg._parse_listing(full)
+    assert out["parse_status"] == "partial" and out["truncated"]
+    assert len(out["listing"]) <= tools_cfg.LISTING_LIMIT
+    assert out["mcp_servers"] == [{"name": "sample", "tools": "all tools enabled"}]
+
+
+def test_missing_wrapper_and_denied_optional_tools_over_mcp(happ):
+    scopes = replace(FULL, deny_tools=["hermes_call", "approvals_pending", "chat_run_cancel", "cron_runs"])
+    _, token = happ.keystore.create("limited", scopes)
+    client = TestClient(happ.app)
+
+    def rpc(method, params=None):
+        return client.post("/mcp", headers={"Authorization": f"Bearer {token}"}, json={
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params or {},
+        }).json()
+
+    names = {p["name"] for p in rpc("prompts/list")["result"]["prompts"]}
+    assert {"operate", "decide"}.isdisjoint(names) and {"delegate", "schedule"} <= names
+    refused = rpc("tools/call", {"name": "hermes_guide", "arguments": {"workflow": "operate"}})
+    assert refused["result"]["isError"]
+    res = rpc("tools/call", {"name": "hermes_guide", "arguments": {"workflow": "delegate"}})
+    plan = json.loads(res["result"]["content"][0]["text"])["result"]
+    assert all(step["call"] == "direct" for step in plan["steps"])
+    text = rpc("prompts/get", {"name": "delegate"})["result"]["messages"][0]["content"]["text"]
+    assert "chat_send" in text
+    assert not any(word in text for word in ("hermes_call", "approvals_pending", "chat_run_cancel", "workflow `decide`"))
+    schedule = rpc("prompts/get", {"name": "schedule"})["result"]["messages"][0]["content"]["text"]
+    assert "cron_run_output" not in schedule
+    for invalid in (None, [], "", {"client_kind": False}, {"extra": "value"}):
+        out = rpc("prompts/get", {"name": "delegate", "arguments": invalid})
+        assert out["error"]["code"] == -32602
 
 
 def test_over_http_prompts_and_guide_work_and_the_guide_is_audited(happ):

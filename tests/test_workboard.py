@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 from hermcp import workboard_card
 from hermcp.adapters.inbox_store import get_inbox
@@ -57,6 +58,24 @@ def test_a_section_needs_the_tool_behind_it(make):  # noqa: F811
     _, denied = app.key("denied", access="read", deny_tools=["kanban_list"])
     out = board(app, denied)
     assert "kanban" in out["hidden"] and "kanban" not in out
+
+
+def test_a_source_error_does_not_look_like_empty_data(make, monkeypatch):  # noqa: F811
+    app = make()
+    _, token = app.key(access="read")
+    tools = app.hermcp.registry.tools
+    original = tools["inbox_list"]
+    monkeypatch.setitem(tools, "inbox_list", replace(original, handler=lambda *_a, **_kw: {
+        "ok": False, "error": {"code": "unavailable", "message": "source diagnostic"},
+    }))
+    result = board(app, token)
+    assert result["failed_runs"] == [] and result["errors"]["failed_runs"] == "source_error"
+    assert "source diagnostic" not in str(result)
+
+    monkeypatch.setitem(tools, "inbox_list", replace(original, handler=lambda *_a, **_kw: {"events": []}))
+    result = board(app, token)
+    assert result["failed_runs"] == [] and "failed_runs" not in result.get("errors", {})
+
 
 
 def test_only_the_keys_own_workstreams_are_listed(make):  # noqa: F811

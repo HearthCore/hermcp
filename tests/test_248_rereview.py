@@ -34,8 +34,7 @@ def _home(home, *profiles):
 # -- #248-3: a line written during the read is not lost and never half-parsed ---------------------------
 
 def test_f3_a_line_appended_during_the_read_is_picked_up(home, monkeypatch):
-    """The tail is read in resumable snapshots, so a line that lands between the stat and the read is counted
-    rather than silently dropped. Simulated by growing the file from inside the read."""
+    """The open file sets the snapshot boundary, including writes that precede that boundary."""
     log = _home(home, "developer")
     dev = home / "profiles" / "developer"
     log.write_text(_line(dev, 5) + _line(dev, 5))
@@ -63,7 +62,45 @@ def test_f3_a_torn_trailing_line_is_never_half_parsed(home):
     log = _home(home, "developer")
     dev = home / "profiles" / "developer"
     log.write_text(_line(dev, 5) + _line(dev, 5) + _line(dev, 5)[:25])      # third line cut mid-way
-    assert plugin_hosts.crashing(["developer"]) == [], "two whole lines are not a loop; the torn one is ignored"
+    assert plugin_hosts.observe(["developer"]) == {"crashing": [], "evidence": "partial"}
+
+
+def test_tail_has_a_fixed_read_budget_and_discards_torn_first_line(home, monkeypatch):
+    log = _home(home, "developer")
+    dev = home / "profiles" / "developer"
+    false_positive = _line(dev, 4, DIED)
+    remainder = false_positive + _line(dev, 3) * 2
+    # At the read boundary a matching message is actually the suffix of an unrelated long line.
+    log.write_text("x" * plugin_hosts.TAIL_BYTES + remainder + "z" * (plugin_hosts.TAIL_BYTES - len(remainder)))
+    real_open = open
+    reads = []
+
+    class Growing:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+
+        def fileno(self):
+            return self.fh.fileno()
+
+        def seek(self, offset):
+            return self.fh.seek(offset)
+
+        def read(self, size=-1):
+            reads.append(size)
+            assert 0 <= size <= plugin_hosts.TAIL_BYTES
+            with real_open(log, "ab") as writer:
+                writer.write(b"\n" + _line(dev, 1, DIED).encode())
+            return self.fh.read(size)
+
+    monkeypatch.setattr("builtins.open", lambda path, *a, **kw: Growing(real_open(path, *a, **kw)))
+    assert plugin_hosts.observe(["developer"]) == {"crashing": [], "evidence": "partial"}
+    assert reads == [512 * 1024]
 
 
 def test_f3_a_truncated_log_does_not_mix_two_generations(home):
@@ -148,7 +185,8 @@ def test_f6_the_same_predicate_drives_ledger_workboard_and_cron_list(make, home)
         {"id": "a", "name": "live-failed", "state": "scheduled", "enabled": True, "last_status": "error", "last_error": "boom"},
         {"id": "b", "name": "paused-failed", "state": "paused", "enabled": False, "last_status": "error"},
         {"id": "c", "name": "completed-failed", "state": "completed", "enabled": False, "last_status": "error"},
-        {"id": "d", "name": "drift-failed", "state": "running", "enabled": False, "last_status": "error"},
+        {"id": "d", "name": "drift-failed", "state": "scheduled", "enabled": False, "last_status": "error"},
+        {"id": "e", "name": "running", "state": "running", "enabled": True, "last_status": "ok"},
     ]}))
     app = make()
     _, token = app.key(access="read")
@@ -159,6 +197,8 @@ def test_f6_the_same_predicate_drives_ledger_workboard_and_cron_list(make, home)
 
     summary = app.mcp(token, "cron_list", {"view": "summary"})["result"]
     assert [j["name"] for j in summary["failing"]] == ["live-failed"]
+    overview = app.mcp(token, "orchestration_overview", {})["result"]["cron"]["default"]
+    assert overview["active"] == 2 and overview["failing_historical"] == 4
     # history is still visible when asked for it
     every = app.mcp(token, "cron_list", {"include": "all", "view": "list"})["result"]
     names = {r["name"] for r in every.get("jobs", every.get("entries", []))}
@@ -210,6 +250,20 @@ def test_f8_a_failed_cron_summary_is_a_missing_source_not_a_silent_null(make, ho
     assert board.get("errors", {}).get("failed_cron") == "_cron_failures" or "failed_cron" in board.get("errors", {}), \
         f"a failed read must be named, not silently null: errors={board.get('errors')}"
     assert board.get("failed_cron") in (None, [])
+
+
+def test_workboard_reports_returned_errors_and_distinguishes_empty_sources(make, home):  # noqa: F811
+    (home / "cron").mkdir()
+    store = home / "cron" / "jobs.json"
+    store.write_text("not JSON")
+    app = make()
+    _, token = app.key(access="read")
+    failed = app.mcp(token, "workboard", {})["result"]
+    assert failed["failed_cron"] == [] and failed["errors"]["failed_cron"] == "source_error"
+
+    store.write_text('{"jobs": []}')
+    empty = app.mcp(token, "workboard", {})["result"]
+    assert empty["failed_cron"] == [] and "failed_cron" not in empty.get("errors", {})
 
 
 def test_f8_a_profile_restricted_key_never_sees_another_profiles_cron(make, home):  # noqa: F811
