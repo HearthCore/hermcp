@@ -137,6 +137,7 @@ def gateway_head() -> dict[str, Any]:
         return {"gateway_pid": None, "gateway_alive": None, "gateway_state_file": "missing or unreadable"}
     pid = st.get("pid")
     return {"gateway_pid": pid, "gateway_alive": _pid_alive(pid), "gateway_state": st.get("gateway_state"),
+            "gateway_start_time": st.get("start_time"),
             "gateway_code_version": st.get("code_version"), "gateway_state_updated_at": st.get("updated_at")}
 
 

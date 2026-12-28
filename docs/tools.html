@@ -44,7 +44,7 @@ footer{color:var(--dim);font-size:11px;padding:0 26px 40px;max-width:1180px}
 <div class='wrap'>
 <div class='grid'>
 <div class='stat'><b>153</b>tools total</div>
-<div class='stat'><b>48</b>advertised directly</div>
+<div class='stat'><b>46</b>advertised directly</div>
 <div class='stat'><b>79</b>read</div>
 <div class='stat'><b>47</b>write</div>
 <div class='stat'><b>27</b>admin</div>
@@ -3243,10 +3243,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
   ]
 }</pre></details></div>
 <h2>ops <em>(6)</em></h2>
-<div class='card' data-h='dashboard_restart ops admin restart the hermes web dashboard only (not the gateway, not hermcp). mode comes from dashboard_status: systemd restarts exactly the detected unit; a free-standing process is restarted only when its start recipe (command, cwd, environment) is complete, otherwise the answer is a plan with &#x27;manual / config needed&#x27;. needs confirm=true; without it, or with dry_run, only the plan is returned (applied false) with the exact commands and side effects. after a real restart the result is verified (new pid, port, http status, error lines in the log) with one recovery attempt. core'>
+<div class='card' data-h='dashboard_restart ops admin deprecated: only for a standalone `hermes dashboard`; otherwise use gateway_restart. restart the hermes web dashboard only (not the gateway, not hermcp). mode comes from dashboard_status: systemd restarts exactly the detected unit; a free-standing process is restarted only when its start recipe (command, cwd, environment) is complete, otherwise the answer is a plan with &#x27;manual / config needed&#x27;. needs confirm=true; without it, or with dry_run, only the plan is returned (applied false) with the exact commands and side effects. after a real restart the result is verified (new pid, port, http status, error lines in the log) with one recovery attempt. '>
 <div class='name'>dashboard_restart</div>
-<div class='badges'><span class='b' style='color:#da3633;border-color:#da3633'>admin</span><span class='b' style='color:#3fb950;border-color:#3fb950'>core</span></div>
-<p class='desc'>Restart the Hermes web dashboard only (not the gateway, not hermcp). Mode comes from dashboard_status: systemd restarts exactly the detected unit; a free-standing process is restarted only when its start recipe (command, cwd, environment) is complete, otherwise the answer is a plan with &#x27;manual / config needed&#x27;. Needs confirm=true; without it, or with dry_run, only the plan is returned (applied false) with the exact commands and side effects. After a real restart the result is verified (new PID, port, HTTP status, error lines in the log) with one recovery attempt.</p>
+<div class='badges'><span class='b' style='color:#da3633;border-color:#da3633'>admin</span></div>
+<p class='desc'>Deprecated: only for a standalone `hermes dashboard`; otherwise use gateway_restart. Restart the Hermes web dashboard only (not the gateway, not hermcp). Mode comes from dashboard_status: systemd restarts exactly the detected unit; a free-standing process is restarted only when its start recipe (command, cwd, environment) is complete, otherwise the answer is a plan with &#x27;manual / config needed&#x27;. Needs confirm=true; without it, or with dry_run, only the plan is returned (applied false) with the exact commands and side effects. After a real restart the result is verified (new PID, port, HTTP status, error lines in the log) with one recovery attempt.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,
@@ -3270,10 +3270,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
   },
   &quot;additionalProperties&quot;: false
 }</pre></details></div>
-<div class='card' data-h='dashboard_status ops read how the hermes web dashboard runs and whether it is healthy (read-only). detection order, first manager found wins: config override, `hermes dashboard --status`, the unit name hermes itself restarts (hermes-dashboard.service, user then system scope), any other systemd unit that owns a dashboard pid, a free-standing process (argv, cwd, environment names from /proc). returns `stages` (which stage hit and why the others did not), mode (systemd, process, none, ambiguous), unit or pid, port, start command without secrets, http status codes of / and /api/status (no credentials), memory and cpu. `hermes dashboard --status` can take a few seconds. core'>
+<div class='card' data-h='dashboard_status ops read deprecated: current hermes serves the dashboard from the gateway, see `gateway`. how the hermes web dashboard runs and whether it is healthy (read-only). detection order, first manager found wins: config override, `hermes dashboard --status`, the unit name hermes itself restarts (hermes-dashboard.service, user then system scope), any other systemd unit that owns a dashboard pid, a free-standing process (argv, cwd, environment names from /proc), then the gateway&#x27;s own listener (webapp.enabled, mode gateway). returns `stages` (which stage hit and why the others did not), mode (systemd, process, gateway, configured_unverified, none, ambiguous), unit or pid, port, start command without secrets, http status codes of / and /api/status (no credentials), memory and cpu. `hermes dashboard --status` can take a few seconds. '>
 <div class='name'>dashboard_status</div>
-<div class='badges'><span class='b' style='color:#1f6feb;border-color:#1f6feb'>read</span><span class='b' style='color:#3fb950;border-color:#3fb950'>core</span></div>
-<p class='desc'>How the Hermes web dashboard runs and whether it is healthy (read-only). Detection order, first manager found wins: config override, `hermes dashboard --status`, the unit name Hermes itself restarts (hermes-dashboard.service, user then system scope), any other systemd unit that owns a dashboard PID, a free-standing process (argv, cwd, environment names from /proc). Returns `stages` (which stage hit and why the others did not), mode (systemd, process, none, ambiguous), unit or PID, port, start command without secrets, HTTP status codes of / and /api/status (no credentials), memory and CPU. `hermes dashboard --status` can take a few seconds.</p>
+<div class='badges'><span class='b' style='color:#1f6feb;border-color:#1f6feb'>read</span></div>
+<p class='desc'>Deprecated: current Hermes serves the dashboard from the gateway, see `gateway`. How the Hermes web dashboard runs and whether it is healthy (read-only). Detection order, first manager found wins: config override, `hermes dashboard --status`, the unit name Hermes itself restarts (hermes-dashboard.service, user then system scope), any other systemd unit that owns a dashboard PID, a free-standing process (argv, cwd, environment names from /proc), then the gateway&#x27;s own listener (webapp.enabled, mode gateway). Returns `stages` (which stage hit and why the others did not), mode (systemd, process, gateway, configured_unverified, none, ambiguous), unit or PID, port, start command without secrets, HTTP status codes of / and /api/status (no credentials), memory and CPU. `hermes dashboard --status` can take a few seconds.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,
@@ -5013,10 +5013,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
     &quot;names&quot;
   ]
 }</pre></details></div>
-<div class='card' data-h='tools_list tools read show all tools/toolsets and whether each is enabled for a platform (default cli; use api_server or telegram for those surfaces). free text. core'>
+<div class='card' data-h='tools_list tools read show all tools/toolsets and whether each is enabled for a platform (default cli; use api_server or telegram for those surfaces). free text. a repeated call is answered from a cache (`age_s`) until the profile&#x27;s config or plugin directories change, and at most 10 minutes; that check is coarse (mtime/size of config.yaml, .env and the two plugins directories), not a content hash. refresh=true asks hermes again and supersedes a run already in flight. core'>
 <div class='name'>tools_list</div>
 <div class='badges'><span class='b' style='color:#1f6feb;border-color:#1f6feb'>read</span><span class='b' style='color:#3fb950;border-color:#3fb950'>core</span><span class='b'>profile-aware</span></div>
-<p class='desc'>Show all tools/toolsets and whether each is enabled for a platform (default cli; use api_server or telegram for those surfaces). Free text.</p>
+<p class='desc'>Show all tools/toolsets and whether each is enabled for a platform (default cli; use api_server or telegram for those surfaces). Free text. A repeated call is answered from a cache (`age_s`) until the profile&#x27;s config or plugin directories change, and at most 10 minutes; that check is coarse (mtime/size of config.yaml, .env and the two plugins directories), not a content hash. refresh=true asks Hermes again and supersedes a run already in flight.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,
@@ -5026,6 +5026,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
       &quot;pattern&quot;: &quot;^[a-z0-9_-]{1,40}$&quot;,
       &quot;default&quot;: &quot;cli&quot;,
       &quot;description&quot;: &quot;Platform: cli, telegram, discord, api_server, ...&quot;
+    },
+    &quot;refresh&quot;: {
+      &quot;type&quot;: &quot;boolean&quot;,
+      &quot;default&quot;: false
     },
     &quot;profile&quot;: {
       &quot;type&quot;: &quot;string&quot;,

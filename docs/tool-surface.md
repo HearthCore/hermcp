@@ -7,7 +7,7 @@ The tool catalog, the meta tools, the server instructions a client receives, and
 ---
 
 <!-- tool-counts:tool-surface -->
-**153 tools in the catalog — 149 in 18 toolsets plus 4 meta tools — of which 48 are advertised directly** (44 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
+**153 tools in the catalog — 149 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly** (42 core tools plus 4 meta tools; a key sees only what its scopes and opt-in flags allow).
 <!-- /tool-counts:tool-surface --> Models (and especially voice modes) degrade with huge tool
 lists, so the long tail is reachable through meta tools:
 
@@ -321,6 +321,10 @@ path per run and remove the heuristic. This plugin deliberately does not patch H
   as `agents_live`, with `would_interrupt`), and the applied result keeps that snapshot. Note: this runs
   `systemctl restart` and does not have the guard of `hermes gateway restart`, which refuses while sessions are live.
   `hermcp_restart` shows the agent counts in its plan too (they are not touched by it).
+Both tools are **deprecated** and not listed directly (call them through `hermes_call`): current Hermes serves the
+dashboard from the gateway's own listener (`webapp.enabled`). `dashboard_status` reports that as `mode: gateway`; restart
+it with `gateway_restart`. They remain for hosts that still run a standalone `hermes dashboard`.
+
 - `dashboard_status` — read. How the Hermes web dashboard runs: detection stages (which hit, which did not and why),
   mode, unit or PID, port, start command without secrets, HTTP status codes of `/` and `/api/status`, memory and CPU.
 - `dashboard_restart` — admin, needs `confirm=true`. Restarts the dashboard only (never the gateway or H.E.R.MCP); without

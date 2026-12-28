@@ -1,8 +1,12 @@
 """tools toolset: list / enable / disable tools and toolsets per platform (via `hermes tools`)."""
 from __future__ import annotations
 
-from .. import config_policy
-from ..adapters.common import cli_text
+import threading
+import time
+from collections import OrderedDict
+
+from .. import config_policy, meta
+from ..adapters.common import cli_text, profile_home
 from ._cli import run_write
 from . import reg
 
@@ -12,13 +16,179 @@ NAMES = {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_.:
          "description": "Toolset names (e.g. web) or MCP tools as server:tool"}
 
 
+# `hermes tools list` is a cold start of the Hermes CLI and takes many seconds on a host with many plugins. The
+# answer only changes with the profile's config or its installed plugins, so it is kept until one of those changes,
+# and at most LISTING_TTL.
+#
+# What the stamp WATCHES, exactly — nothing more is claimed: mtime and size of `config.yaml`, of `.env`, and of the
+# profile's and the root `plugins` DIRECTORIES. A change nested deeper is caught when that directory's own mtime
+# moves (adding or removing a plugin does) and in any case no later than LISTING_TTL. A coarse invalidation signal,
+# not a content hash.
+#
+# Concurrency: one CLI run per (profile, platform) at a time — a second caller waits for the run in flight instead
+# of starting its own. A result is published only when its flight token is still the newest for the key *and* the
+# stamp is unchanged, so a slow run that started before a config change can never overwrite the newer answer.
+# The CLI never runs while the lock is held: a 60 s cold start would otherwise stall every other profile.
+LISTING_TTL = 600.0
+WAIT_S = 120.0                                                 # how long a waiter holds for the run in flight
+MAX_CACHE = 32                                                 # bounded; a profile x platform matrix is small
+_CACHE: OrderedDict[tuple[str, str], tuple[tuple, float, str]] = OrderedDict()   # key -> (stamp, taken, text)
+_FLIGHT: dict[tuple[str, str], int] = {}                       # key -> token allowed to publish its result
+_RUNNING: dict[tuple[str, str], threading.Event] = {}          # key -> set when the run in flight finishes
+_NEXT_TOKEN = 0                                               # monotonic, never reset: tokens are never recycled
+_LOCK = threading.Lock()
+
+
+def _stamp(profile: str) -> tuple:
+    """(mtime_ns, size) of the watched paths, fixed order; `None` marks an absent path so its later arrival counts."""
+    home = profile_home(profile)
+    out = []
+    for path in (home / "config.yaml", home / ".env", home / "plugins", profile_home("default") / "plugins"):
+        try:
+            st = path.stat()
+            out.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def _fresh(hit, stamp: tuple) -> bool:
+    return hit is not None and hit[0] == stamp and time.monotonic() - hit[1] < LISTING_TTL
+
+
+def _store(key: tuple[str, str], stamp: tuple, text: str, token: int) -> None:
+    """Publish only when `token` still is the newest flight for the key; otherwise discard instead of clobbering."""
+    with _LOCK:                                                # short critical section: no I/O under the lock
+        if _FLIGHT.get(key) != token:
+            meta.note_source("cache_discarded")
+            return
+        _CACHE[key] = (stamp, time.monotonic(), text)
+        _CACHE.move_to_end(key)
+        while len(_CACHE) > MAX_CACHE:                          # evict least recently used
+            _CACHE.popitem(last=False)
+
+
+def _begin(key: tuple[str, str]) -> tuple[int, threading.Event]:
+    """Start a flight for `key` under a fresh, unique token. Caller holds `_LOCK`.
+
+    Tokens come from a monotonic global counter that is never reset or recycled, so a token can never be reissued to
+    a later flight (no ABA): a flight that lost the race is discarded by number. `_FLIGHT` holds only live flights,
+    so it shrinks back to nothing as flights finish — no separate pruning needed.
+    """
+    global _NEXT_TOKEN
+    _NEXT_TOKEN += 1
+    token = _NEXT_TOKEN
+    event = threading.Event()
+    displaced = _RUNNING.get(key)
+    _RUNNING[key] = event
+    _FLIGHT[key] = token
+    if displaced is not None:
+        # Taking the key from a live flight retires it: its own cleanup is now owner-aware and will never signal
+        # this event, so the wake-up is owed here — otherwise its waiters would sit out the whole timeout.
+        displaced.set()
+    return token, event
+
+
+def _release(key: tuple[str, str]) -> None:
+    """Drop the publishing right for `key`. Caller holds the lock."""
+    _FLIGHT.pop(key, None)
+
+
+def _run(profile: str, platform: str) -> str:
+    """The CLI call itself. Runs with NO lock held — it can take a minute and must never stall other profiles."""
+    return cli_text(["tools", "list", "--platform", platform], None if profile == "default" else profile,
+                    60).strip()[-15000:]
+
+
+def _listing(profile: str, platform: str, refresh: bool) -> tuple[str, float]:
+    """(listing text, age in seconds). One CLI run per profile and platform while nothing changed.
+
+    Rules, in order:
+      1. a fresh cache hit is returned without touching the CLI;
+      2. otherwise this caller owns a flight (unique token) and runs the CLI *outside* the lock;
+      3. a caller that finds a flight in progress waits for it, then re-validates the entry against the *current*
+         stamp — a cache hit is never returned merely because the wait ended, and a caller that still has no fresh
+         answer runs for itself. Every flight releases its key and wakes its waiters in a `finally`, error or not.
+    """
+    key = (str(profile_home(profile)), platform)
+    try:
+        stamp = _stamp(profile)
+    except OSError:
+        # Cannot even establish the stamp: no flight to hand to anyone, and nothing may wait on a key we never
+        # registered. Run directly; the error surfaces to this caller as it should.
+        return _run(profile, platform), 0.0
+    with _LOCK:
+        hit = _CACHE.get(key)
+        if hit is not None and not refresh and _fresh(hit, stamp):
+            _CACHE.move_to_end(key)
+            age = round(time.monotonic() - hit[1], 1)
+            meta.note_source("cache")
+            return hit[2], age
+        in_flight = None if refresh else _RUNNING.get(key)
+        if in_flight is not None:
+            token = None
+        else:
+            token, in_flight = _begin(key)
+
+    if token is None:
+        finished = in_flight.wait(timeout=WAIT_S)
+        if not finished:
+            meta.note_source("cache_waiter_timeout")
+        with _LOCK:
+            hit = _CACHE.get(key)
+        try:
+            now_stamp = _stamp(profile)
+        except OSError:
+            return _run(profile, platform), 0.0
+        if finished and hit is not None and _fresh(hit, now_stamp):
+            return hit[2], round(time.monotonic() - hit[1], 1)
+        with _LOCK:
+            if key in _RUNNING:                      # someone else took over: run unjoined, never loop
+                own = None
+            else:
+                own, in_flight = _begin(key)
+        if own is None:
+            return _run(profile, platform), 0.0
+        token = own
+
+    # Own the flight from here. The CLI runs with no lock held.
+    try:
+        text = _run(profile, platform)
+        try:
+            after = _stamp(profile)
+        except OSError:
+            after = None
+        if after is not None and after == stamp:
+            _store(key, stamp, text, token)
+        else:
+            with _LOCK:
+                if _FLIGHT.get(key) == token:
+                    _release(key)                # the answer is already stale: nothing may publish it
+        return text, 0.0
+    finally:
+        # Cleanup is owner-aware: a superseded flight must not be able to pop or signal the flight that replaced
+        # it — doing so would remove B's event, strand B's waiters for the whole timeout and let a third caller
+        # start while B is still live. Only our own event is ever popped and only our own event is ever set.
+        with _LOCK:
+            mine = _RUNNING.get(key) is in_flight
+            if mine:
+                _RUNNING.pop(key, None)
+            if _FLIGHT.get(key) == token:
+                _release(key)
+        if mine:
+            in_flight.set()                          # always wake OUR waiters: even a failure must not strand them
+
+
 @reg.tool("tools_list", toolset="tools", profile_aware=True, core=True,
           description=("Show all tools/toolsets and whether each is enabled for a platform (default cli; use api_server "
-                       "or telegram for those surfaces). Free text."),
-          properties={"platform": PLATFORM})
-def tools_list(ctx, platform="cli"):
-    p = None if ctx.profile == "default" else ctx.profile
-    return {"platform": platform, "listing": cli_text(["tools", "list", "--platform", platform], p, 60).strip()[-15000:]}
+                       "or telegram for those surfaces). Free text. A repeated call is answered from a cache "
+                       "(`age_s`) until the profile's config or plugin directories change, and at most 10 minutes; "
+                       "that check is coarse (mtime/size of config.yaml, .env and the two plugins directories), not a "
+                       "content hash. refresh=true asks Hermes again and supersedes a run already in flight."),
+          properties={"platform": PLATFORM, "refresh": {"type": "boolean", "default": False}})
+def tools_list(ctx, platform="cli", refresh=False):
+    text, age = _listing(ctx.profile, platform, refresh)
+    return {"platform": platform, "listing": text, "age_s": age}
 
 
 @reg.tool("tools_summary", toolset="tools", profile_aware=True,

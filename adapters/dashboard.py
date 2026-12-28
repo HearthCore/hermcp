@@ -8,6 +8,8 @@ Detection order (native ways first, custom afterwards; the first stage that iden
                 first, then system scope: the order of Hermes' `_restart_managed_dashboard_service`
   3. custom_unit any other systemd service that provably owns a live dashboard PID (cgroup + MainPID)
   4. process    free-standing process: argv, cwd and environment NAMES are read from /proc -> start recipe
+  5. gateway    no standalone dashboard runs: the gateway serves it on its own listener when `webapp.enabled`
+                is set in config.yaml (read-only; restarting it means restarting the gateway)
 
 Everything that touches the host goes through an `Env` object, so tests drive every stage with canned
 systemctl / `hermes dashboard --status` / /proc data. Secrets: environment VALUES are never returned (only names),
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import ipaddress
 import json
 import os
 import re
@@ -24,6 +27,7 @@ import shlex
 import signal
 import socket
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,7 +39,8 @@ from ..settings import data_dir
 
 KNOWN_UNIT = "hermes-dashboard.service"      # Hermes: hermes_cli/main_dashboard.py::_DASHBOARD_SYSTEMD_UNIT
 DEFAULT_PORT = 9119                           # Hermes: `hermes dashboard --port` default
-STAGES = ("config", "hermes", "known_unit", "custom_unit", "process")
+STAGES = ("config", "hermes", "known_unit", "custom_unit", "process", "gateway")
+WEBAPP_DEFAULT_PORT = 9120                    # Hermes: config_defaults.py webapp.port
 MODES = ("auto", "systemd", "process")
 SCOPES = ("system", "user")
 UNIT_RE = re.compile(r"^[A-Za-z0-9@._-]{1,80}\.service$")
@@ -98,6 +103,19 @@ class Env:
         except PermissionError:
             return True
 
+    def proc_start_time(self, pid: int) -> int | None:
+        """Field 22 of /proc/<pid>/stat: start time in clock ticks since boot. Identifies this exact process, so a
+        recycled pid cannot be mistaken for the one a state file recorded. None when unreadable."""
+        raw = self.proc_file(pid, "stat")
+        if not raw:
+            return None
+        try:
+            text = raw.decode("utf-8", "replace")
+            tail = text[text.rindex(")") + 2:].split()      # comm may contain spaces and parens
+            return int(tail[19])                            # field 22 overall = index 19 after comm/state
+        except (ValueError, IndexError):
+            return None
+
     def kill(self, pid: int, sig: int) -> None:
         os.kill(pid, sig)
 
@@ -129,6 +147,159 @@ class Env:
             return code
         except (OSError, http.client.HTTPException):
             return None
+
+    def gateway_webapp(self) -> dict[str, Any] | None:
+        """`host`, `port`, `pid` and the **verified** config block of a Webapp the running gateway is configured to
+        serve, else None.
+
+        `enabled` accepts any truthy value the config may carry (a YAML `yes`, `on`, `"true"`, `1`), `port` any
+        integer in 1..65535 — an out-of-range or non-integer port is "not configured", not a crash. Only a local
+        host is ever returned: a Webapp bound to a non-local interface is not something this process can probe and
+        is never turned into a connection attempt.
+        """
+        from .. import _yaml as yaml
+        from ..settings import hermes_home
+        head = meta.gateway_head()
+        pid = head.get("gateway_pid")
+        if not isinstance(pid, int) or not head.get("gateway_alive"):
+            return None
+        try:
+            doc = yaml.safe_load((hermes_home() / "config.yaml").read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - an unreadable config means "not known", never an error of the status call
+            return None
+        block = doc.get("webapp") if isinstance(doc, dict) else None
+        if not isinstance(block, dict):
+            return None
+        enabled = block.get("enabled")
+        if not (enabled is True or (isinstance(enabled, str) and enabled.strip().lower() in ("1", "true", "yes", "on"))
+                or (isinstance(enabled, int) and not isinstance(enabled, bool) and enabled == 1)):
+            return None
+        try:
+            port = int(block.get("port", WEBAPP_DEFAULT_PORT))
+        except (TypeError, ValueError):
+            return None
+        if not 1 <= port <= 65535:
+            return None
+        host = str(block.get("host") or "127.0.0.1")
+        if not _local_host(host):
+            return None
+        return {"pid": pid, "host": host, "port": port, "start_time": head.get("gateway_start_time"),
+                "state": head.get("gateway_state")}
+
+    def gateway_identity_strict(self) -> tuple[int, float] | None:
+        """The gateway's verified `(pid, start fingerprint)` from Hermes' own strict verifier, or None.
+
+        `gateway.status.get_running_pid_identity_strict` requires a held runtime lock *and* a PID file that agree on
+        the pid, a live process, and an exact start fingerprint that matches both records; it raises on anything
+        ambiguous. Any failure — import, malformed runtime state, disagreement — is `None`, i.e. "not verified".
+        """
+        try:
+            # The Hermes installation must be importable: `gateway.status` pulls in its sibling modules by bare name.
+            root = str(self.hermes_root())
+            if root and root not in sys.path:
+                sys.path.insert(0, root)
+            from gateway.status import get_running_pid_identity_strict
+        except Exception:  # noqa: BLE001 - no Hermes runtime to ask: not verified
+            return None
+        try:
+            ident = get_running_pid_identity_strict(self.pid_path())
+        except Exception:  # noqa: BLE001 - ambiguous runtime state is "not verified", never an error of the status call
+            return None
+        if not _strict_start(ident):
+            return None                                  # malformed identity is not verified, never coerced
+        return int(ident[0]), float(ident[1])
+
+    def hermes_root(self) -> Path:
+        """Where Hermes itself is installed: derived from the binary, so it follows whatever profile binary runs."""
+        import shutil
+        bin_path = shutil.which(self.hermes_bin()) or ""
+        # <root>/venv/bin/hermes -> <root>, or <root>/bin/hermes -> <root>
+        p = Path(bin_path).resolve() if bin_path else Path("")
+        for cand in (p.parent.parent, p.parent.parent.parent):
+            if (cand / "gateway" / "status.py").is_file():
+                return cand
+        return p.parent.parent if bin_path else Path("")
+
+    def pid_path(self) -> Path:
+        """The gateway PID file this profile's runtime uses."""
+        from ..settings import hermes_home
+        return hermes_home() / "gateway.pid"
+
+    def listener_owner(self, host: str, port: int) -> set[int] | None:
+        """The PIDs that hold a LISTEN socket on the **actual configured endpoint** `host:port`.
+
+        The address is part of the answer: a gateway listening on another address, or only on the wildcard when a
+        specific address was configured, is not the endpoint the Webapp claims. `/proc/net/tcp{,6}` carries the bind
+        address hex-encoded in network order, so it is decoded and compared against the configured address; a
+        wildcard listener counts only when the configured host is itself the wildcard.
+
+        Fails closed on every unreadable source: a table that exists but cannot be read is *not* "no listeners",
+        and returning `None` means "not verified". Only a genuinely absent IPv6 table is treated as empty.
+        """
+        want = _endpoint_addresses(host)
+        if want is None:
+            return None                              # the configured host is not an address we can match
+        inodes: set[str] = set()
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(table, encoding="ascii", errors="replace") as fh:
+                    next(fh, None)                       # header
+                    for row in fh:
+                        cols = row.split()
+                        if len(cols) < 10 or cols[3] != "0A":       # 0A = LISTEN
+                            continue
+                        try:
+                            addr_hex, port_hex = cols[1].rsplit(":", 1)
+                            if int(port_hex, 16) != port:
+                                continue
+                            if _addr_matches(addr_hex, want) is not True:
+                                continue
+                        except (IndexError, ValueError):
+                            continue
+                        inodes.add(cols[9])
+            except FileNotFoundError:
+                continue                             # genuinely absent table (this kernel has no IPv6): empty
+            except OSError:
+                return None                          # exists but unreadable: fail closed, never "nothing there"
+        if not inodes:
+            return None
+        # Every matching inode must be attributed and every process's fds must be readable: a half-answer (some
+        # fds unreadable, usually another user's process) could hide the real owner, so it is reported as unknown
+        # rather than as a confident, incomplete set.
+        owners: set[int] = set()
+        matched: set[str] = set()
+        inaccessible = 0
+        incomplete = False
+        for pid in self.proc_pids():
+            fd_dir = f"/proc/{pid}/fd"
+            try:
+                fds = os.listdir(fd_dir)
+            except OSError:
+                inaccessible += 1                  # this pid's sockets cannot be seen at all
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(f"{fd_dir}/{fd}")
+                except PermissionError:
+                    incomplete = True              # cannot read this fd at all: the evidence is not complete
+                    continue
+                except FileNotFoundError:
+                    continue                       # the fd closed between listing and reading: a real race, benign
+                except OSError:
+                    incomplete = True              # any other failure is not a disappearance either: fail closed
+                    continue
+                if target.startswith("socket:["):
+                    inode = target[len("socket:["):-1]
+                    if inode in inodes:
+                        matched.add(inode)
+                        owners.add(pid)
+        if not owners:
+            return None
+        if incomplete or inaccessible or matched != inodes:
+            # Not every listening inode could be attributed (or some fd could not be read): the answer is
+            # incomplete, and an incomplete owner set must never be read as "this pid owns it alone".
+            return None
+        return owners
 
     def euid(self) -> int:
         return os.geteuid()
@@ -336,6 +507,152 @@ def _port_host(args: list[str], default_port: int = DEFAULT_PORT) -> tuple[int, 
 def probe_host(host: str) -> str:
     h = (host or "127.0.0.1").strip().strip("[]")
     return "127.0.0.1" if h in ("", "0.0.0.0", "::") else h
+
+
+def _local_host(host: str) -> bool:
+    """True only for a literally parsed loopback address, the wildcard, or the name `localhost`.
+
+    A *hostname* is never trusted because it merely begins with `127.` — `127.0.0.1.nip.io` and friends resolve to
+    something entirely different, and a probe must only ever reach this machine. So the address is parsed with
+    `ipaddress` and must actually be loopback.
+    """
+    h = (host or "").strip().strip("[]").lower()
+    if h in ("", "localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return False                     # a name, not an address: never a probe target
+    return addr.is_loopback or addr.is_unspecified
+
+
+def _endpoint_addresses(host: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, bool] | None:
+    """The address to match in `/proc/net/tcp{,6}`, plus whether a wildcard listener also counts.
+
+    (`localhost` and the empty host are resolved to loopback the same way `probe_host` does; the wildcard is only
+    accepted as a match when the configured host is itself the wildcard.)
+    """
+    h = (host or "").strip().strip("[]").lower()
+    if h in ("", "localhost"):
+        h = "127.0.0.1"
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return None
+    return addr, bool(addr.is_unspecified)
+
+
+def _addr_matches(addr_hex: str, want: tuple) -> bool | None:
+    """Does one `/proc` local_address match the configured endpoint? None when it cannot be decoded."""
+    target, wildcard_ok = want
+    try:
+        raw = bytes.fromhex(addr_hex)
+    except ValueError:
+        return None
+    if len(raw) not in (4, 16):
+        return None
+    # /proc prints the address as little-endian u32 words, so each 4-byte group is reversed once.
+    net = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
+    try:
+        addr = ipaddress.ip_address(net)
+    except ValueError:
+        return None
+    if addr.version != target.version:
+        # an IPv4 target is also served by an IPv4-mapped IPv6 listener (::ffff:a.b.c.d)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped == target:
+            return True
+        if isinstance(target, ipaddress.IPv6Address) and target.ipv4_mapped is not None \
+                and target.ipv4_mapped == addr:
+            return True
+        return False
+    if addr == target:
+        return True
+    if wildcard_ok and addr.is_unspecified:
+        return True
+    return False
+
+
+def _verify_gateway_webapp(env: Env, web: dict[str, Any]) -> dict[str, Any]:
+    """Is the configured Webapp really served by the gateway that is really running?
+
+    Two separate questions, both answered from evidence rather than from a successful connect:
+
+    * `coherent` — Hermes' own strict verifier (`gateway.status.get_running_pid_identity_strict`, #195) confirms the
+      runtime lock and the PID file agree on one live pid and an exact start fingerprint, that pid is the one the
+      Webapp block was read for, and the recorded fingerprint matches. No argv, no heuristic, no missing field
+      accepted.
+    * `verified` — every LISTEN inode on the configured port (`/proc/net/tcp{,6}`) is attributed to that pid and no
+      other (`/proc/<pid>/fd`), with every fd readable. An incomplete attribution — unreadable `/proc`, an
+      unattributed inode — is not verified.
+
+    A port that merely accepts a connection fails `verified`; an unrelated listener fails it; a stale or
+    non-strict identity fails `coherent`. Nothing here echoes a process command line.
+    """
+    pid = web.get("pid")
+    out: dict[str, Any] = {"coherent": False, "verified": False, "owners": set(), "why": ""}
+    if not isinstance(pid, int) or pid <= 0:
+        out["why"] = "the gateway state file names no pid"
+        return out
+    # Identity comes from Hermes' own strict verifier (#195): live lock + PID file must agree on the pid, the process
+    # must exist, and the exact start fingerprint must match both records. No argv heuristic, no accepting a missing
+    # field — anything less is `configured_unverified`.
+    ident = env.gateway_identity_strict()
+    if ident is None:
+        out["why"] = "the gateway's own PID identity is not strict (lock and PID file do not agree, or are unreadable)"
+        return out
+    if not _strict_start(ident):
+        out["why"] = "the verified gateway start fingerprint is malformed (not a positive whole number)"
+        return out
+    ident_pid, ident_start = ident
+    if ident_pid != pid:
+        out["why"] = f"the state file names pid {pid}, the verified gateway identity is pid {ident_pid}"
+        return out
+    # The recorded fingerprint must be as strict as the verified one: a bool, a fraction or a string that merely
+    # parses is malformed, and a malformed fingerprint can never be "verified".
+    recorded = web.get("start_time")
+    if not _strict_start((pid, recorded)) or float(recorded) != float(ident_start):
+        out["why"] = ("the start fingerprint recorded for this Webapp is malformed or does not match the verified "
+                      "gateway fingerprint")
+        return out
+    out["coherent"] = True
+    endpoint = f"{web['host']}:{web['port']}"
+    owners = env.listener_owner(web["host"], web["port"])
+    out["owners"] = owners or set()
+    if not owners:
+        out["why"] = (f"no LISTEN socket on {endpoint} could be attributed to a pid "
+                      "(not listening there, ownership unreadable, or the bind address differs)")
+        return out
+    if pid not in owners:
+        out["why"] = (f"{endpoint} is held by pid(s) {sorted(owners)}, not by the gateway pid {pid}: "
+                      "the listener belongs to another process")
+        return out
+    if owners - {pid}:
+        out["why"] = f"{endpoint} is shared by pid(s) {sorted(owners - {pid})} besides the gateway {pid}"
+        return out
+    # Revalidate after the socket scan: the process can be replaced between reading the identity and the fds, and a
+    # pid that has been re-used would otherwise inherit the previous gateway's verification.
+    again = env.gateway_identity_strict()
+    if again is None or not _strict_start(again) or int(again[0]) != pid or float(again[1]) != float(ident_start):
+        out["why"] = "the gateway identity changed while the listener was being verified"
+        return out
+    out["verified"] = True
+    out["why"] = f"the gateway pid holds the LISTEN socket on {endpoint}"
+    return out
+
+
+def _strict_start(ident: tuple[Any, Any] | None) -> bool:
+    """Is a `(pid, start)` pair a well-formed identity? A start time must be a positive whole number — a bool (which
+    is an `int` subclass), a fraction, a string or a NaN is malformed, and malformed is never "verified"."""
+    if not ident or len(ident) != 2:
+        return False
+    pid, start = ident
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if isinstance(start, bool) or not isinstance(start, (int, float)):
+        return False
+    if isinstance(start, float) and not start.is_integer():
+        return False
+    return float(start) > 0
 
 
 def scrub_argv(argv: list[str]) -> list[str]:
@@ -707,6 +1024,45 @@ def detect(env: Env, cfg: DashboardConfig | None = None, profile: str = "default
         cands.append({"kind": "process", "stage": "config" if cfg.mode == "process" else "process", "proc": p})
     det["candidates"] = len(cands)
 
+    # stage 5: the gateway's own listener. Only when no standalone dashboard runs and nothing was configured:
+    # a stopped unit left over from before the gateway took over must not hide the dashboard that is running.
+    s5: dict[str, Any] = {"stage": "gateway", "name": "dashboard served by the gateway (webapp.enabled)", "hit": False}
+    stages.append(s5)
+    web = None if cfg.explicit() else env.gateway_webapp()
+    idle = not free and all(u.get("state") != "active" for u in units)
+    # Coherent identity, then ownership of the listener. An open TCP port and *some* live PID prove nothing: the
+    # port could belong to an unrelated service and the state file's PID could be a leftover. Only when the kernel
+    # says this very PID holds the LISTEN socket does the answer count; otherwise it is `configured_unverified`.
+    verify = _verify_gateway_webapp(env, web) if web is not None else {}
+    if cfg.explicit():
+        s5["reason"] = f"skipped (mode={cfg.mode} override)"
+    elif web is None:
+        s5["reason"] = "no running gateway with webapp.enabled"
+    elif not verify["coherent"]:
+        s5["reason"] = verify["why"]
+        s5["configured"] = True
+    elif not idle:
+        s5["reason"] = "the gateway serves a Webapp too; the standalone dashboard above is reported"
+    elif not verify["verified"]:
+        s5["reason"] = verify["why"]
+        s5["configured"] = True
+    else:
+        s5["hit"] = True
+        det.update(mode="gateway", stage="gateway", detected=True, pid=web["pid"], port=web["port"], host=web["host"],
+                   verified=True, listener_pids=sorted(verify["owners"]),
+                   note="the gateway serves the dashboard; there is no separate dashboard process. "
+                        "To restart it, restart the gateway (gateway_restart).")
+        return det
+
+    if web is not None and not verify.get("verified") and not cands:
+        # A Webapp is configured, nothing standalone runs, and the gateway's claim could not be established:
+        # report that conservatively, never as detected. A real standalone dashboard is never masked by this.
+        det.update(mode="configured_unverified", stage="gateway", detected=False, port=web.get("port"),
+                   host=web.get("host"), pid=web.get("pid"),
+                   note=f"webapp.enabled is set, but the running dashboard could not be verified: {verify.get('why')}. "
+                        "No dashboard is reported as detected; check config.yaml, the gateway pid and the port.")
+        return det
+
     if not cands:
         det["mode"] = "none"
         det["note"] = ("no dashboard found: nothing running and no dashboard unit installed"
@@ -846,7 +1202,7 @@ def public(det: dict[str, Any]) -> dict[str, Any]:
 def status(env: Env, profile: str = "default", cfg: DashboardConfig | None = None, cfg_error: str = "") -> dict[str, Any]:
     det = detect(env, cfg, profile, cfg_error)
     out = public(det)
-    if det["mode"] in ("systemd", "process"):
+    if det["mode"] in ("systemd", "process", "gateway"):
         out["http"] = http_checks(env, det)
         out["resources"] = resources(env, det)
         pid = det.get("pid")
@@ -871,6 +1227,9 @@ def plan(env: Env, det: dict[str, Any]) -> dict[str, Any]:
     p: dict[str, Any] = {"mode": mode, "stage": det.get("stage"), "executable": False, "commands": [], "side_effects": []}
     if mode == "none":
         p["blocked"] = "no dashboard found: nothing to restart. Start it manually or set the override in the hermcp config."
+        return p
+    if mode == "gateway":
+        p["blocked"] = "the gateway serves the dashboard: use gateway_restart, which also restarts the Webapp."
         return p
     if mode == "ambiguous":
         p["blocked"] = "ambiguous: several dashboards/managers found; manual action or an explicit override (mode=systemd|process) needed"

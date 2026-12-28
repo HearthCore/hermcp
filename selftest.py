@@ -582,7 +582,7 @@ def check_dashboard(rep: Report, rig: Rig) -> None:
     from .scopes import Scopes
     st = rig.call("dashboard_status")
     rep.add("dashboard_status stages", PASS if [x["stage"] for x in st["stages"]] ==
-            ["config", "hermes", "known_unit", "custom_unit", "process"] else FAIL,
+            ["config", "hermes", "known_unit", "custom_unit", "process", "gateway"] else FAIL,
             f"mode={st['mode']} stage={st.get('stage')} pid={st.get('pid')} port={st.get('port')}")
     if st["mode"] == "systemd":
         u = st["unit"]

@@ -1,5 +1,7 @@
 # Dashboard control
 
+Both tools are deprecated and not listed directly: current Hermes serves the dashboard from the gateway.
+
 How `dashboard_status` and `dashboard_restart` find out which manager runs the Hermes dashboard and restart exactly that.
 
 [← README](../README.md) · [docs index](../README.md#documentation)
@@ -16,6 +18,7 @@ that, nothing else. Detection order, the first stage that identifies a manager w
 | 2 | `known_unit` | `hermes-dashboard.service`, user scope first, then system scope. This is the unit name Hermes itself restarts after `hermes update`; Hermes ships no installer for it |
 | 3 | `custom_unit` | any other service unit that owns a dashboard PID (cgroup and `MainPID` must match) |
 | 4 | `process` | free-standing process: argv, cwd and environment **names** from `/proc` give the start recipe |
+| 5 | `gateway` | no standalone dashboard is running and `webapp.enabled` is set in the gateway's `config.yaml`. It counts only with **verified** identity: Hermes' own strict verifier (`gateway.status.get_running_pid_identity_strict`) confirms the runtime lock and PID file agree on one live pid with an exact start fingerprint, that pid is the one the `webapp` block was read for, and the recorded fingerprint matches; and every LISTEN inode on the configured port (`/proc/net/tcp{,6}`) is attributed to that pid and no other (`/proc/<pid>/fd`), with every fd readable. Then `mode: gateway` (restart with `gateway_restart`). A port that merely accepts connections, an unrelated listener, a stale pid, a non-strict identity or a partly attributable one is **not** a hit: the answer is `mode: configured_unverified` with the reason and `detected: false`. No process command line is ever read for this or echoed in the answer. A `host` must parse as a loopback address (or be `localhost`): a name that merely begins with `127.` is never probed |
 
 Mode in the answer: `systemd`, `process`, `none` (nothing found) or `ambiguous` (several managers or processes; H.E.R.MCP never
 picks one). `dashboard_restart` for a free-standing process only runs when the recipe is complete (absolute executable,

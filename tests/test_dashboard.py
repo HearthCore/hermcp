@@ -42,7 +42,8 @@ class FakeEnv(D.Env):
     """Scripted host. `units` maps (scope, name) -> `systemctl show` text; `procs` maps pid -> /proc facts."""
 
     def __init__(self, *, units=None, procs=None, status_rc=0, status_out=None, http=None, listen=True, euid=0,
-                 selfp=(1, 2), journal="", restart_pid=None):
+                 selfp=(1, 2), journal="", restart_pid=None, webapp=None):
+        self.webapp = webapp
         self.units = dict(units or {})
         self.procs = dict(procs or {})
         self.status_rc, self.status_out = status_rc, status_out
@@ -129,6 +130,9 @@ class FakeEnv(D.Env):
         self.procs[pid] = {"argv": argv, "cwd": cwd, "environ": env, "listed": True}
         return pid
 
+    def gateway_webapp(self):
+        return self.webapp
+
     def listening(self, host, port):
         return self.listen
 
@@ -203,7 +207,7 @@ def test_known_unit_system_scope():
     assert det["unit"]["unit"] == "hermes-dashboard.service" and det["unit"]["scope"] == "system"
     assert det["pid"] == 4242 and det["port"] == 9119
     assert det["start_command"] == UNIT_ARGV
-    assert [s["stage"] for s in det["stages"]] == ["config", "hermes", "known_unit", "custom_unit", "process"]
+    assert [s["stage"] for s in det["stages"]] == ["config", "hermes", "known_unit", "custom_unit", "process", "gateway"]
     assert stage(det, "hermes")["hit"] and stage(det, "known_unit")["hit"]
     assert not stage(det, "custom_unit")["hit"] and "known unit" in stage(det, "custom_unit")["reason"]
     assert not stage(det, "process")["hit"]
@@ -571,8 +575,9 @@ def test_restart_process_failed_start_is_retried_once(happ, monkeypatch):
 def test_registration_matches_gateway_restart(happ):
     t = happ.registry.tools
     g, d, s = t["gateway_restart"], t["dashboard_restart"], t["dashboard_status"]
-    assert (d.toolset, d.access, d.core) == (g.toolset, g.access, g.core) == ("ops", "admin", True)
+    assert (d.toolset, d.access) == (g.toolset, g.access) == ("ops", "admin")
     assert (s.toolset, s.access) == ("ops", "read")
+    assert not d.core and not s.core and "Deprecated" in d.description and "Deprecated" in s.description
     assert "dry_run" in d.input_schema()["properties"] and "confirm" in d.input_schema()["properties"]
 
 
@@ -587,3 +592,8 @@ def test_audit_entry_is_written(tmp_path, happ, monkeypatch):
     rows = audit.tail(10)
     assert [r["tool"] for r in rows] == ["dashboard_restart", "dashboard_restart", "dashboard_status"]
     assert all(r["status"] == "ok" and r["key_name"] == "claude" for r in rows)
+
+
+# ---- dashboard served by the gateway -------------------------------------------------------------------------
+# ---- dashboard served by the gateway: moved to test_dashboard_gateway.py (#249-10) ---------------------------
+
