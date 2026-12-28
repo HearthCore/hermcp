@@ -11,6 +11,7 @@ coverage is kept and now tests the scoped truth, including the negative case it 
 """
 from __future__ import annotations
 
+import html
 import re
 import secrets
 import time
@@ -67,6 +68,15 @@ def _csrf(html_text: str) -> str:
     return match.group(1)
 
 
+def provider_url(started):
+    """The sign-in form is answered by a page that navigates on; a redirect would be blocked."""
+    assert "location" not in started.headers
+    policy = started.headers["content-security-policy"]
+    assert "default-src 'none'" in policy and "form-action 'self'" in policy
+    assert "script-src" not in policy and "connect-src" not in policy
+    return html.unescape(re.search(r'content="0;url=([^"]+)"', started.text).group(1))
+
+
 def sign_in(client, code="good"):
     """Sign in on the APPROVALS surface and come back on ITS OWN callback path.
 
@@ -78,8 +88,8 @@ def sign_in(client, code="good"):
     token = _csrf(entry.text)
     start = client.post("/approvals/auth/login", data={"csrf": token, "next": PAGE},
                         headers={"origin": ORIGIN})
-    assert start.status_code == 303, start.text[:600]
-    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+    assert start.status_code == 200, start.text[:600]
+    state = parse_qs(urlsplit(provider_url(start)).query)["state"][0]
     return client.get("/approvals/auth/callback", params={"state": state, "code": code})
 
 
