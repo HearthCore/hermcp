@@ -595,41 +595,5 @@ def test_audit_entry_is_written(tmp_path, happ, monkeypatch):
 
 
 # ---- dashboard served by the gateway -------------------------------------------------------------------------
-WEB = {"pid": 48464, "host": "127.0.0.1", "port": 9120}
+# ---- dashboard served by the gateway: moved to test_dashboard_gateway.py (#249-10) ---------------------------
 
-
-def test_gateway_served_dashboard_is_found():
-    env = FakeEnv(webapp=WEB)
-    st = D.status(env)
-    assert st["mode"] == "gateway" and st["detected"] and st["stage"] == "gateway"
-    assert st["pid"] == 48464 and st["port"] == 9120 and st["http"]["/api/status"] == 200
-    pl = D.plan(env, D.detect(env))
-    assert not pl["executable"] and "gateway_restart" in pl["blocked"]
-    assert D.restart(env, D.detect(env))["applied"] is False and not env.kills and not env.spawned
-
-
-def test_gateway_webapp_beats_a_stopped_unit_left_behind():
-    env = FakeEnv(units={("system", "hermes-dashboard.service"): show(active="inactive", pid=0)}, webapp=WEB)
-    assert D.detect(env)["mode"] == "gateway"
-
-
-def test_standalone_dashboard_wins_over_gateway_webapp():
-    assert D.detect(native_unit_env(webapp=WEB))["mode"] == "systemd"
-
-
-def test_configured_webapp_that_does_not_listen_is_not_reported():
-    det = D.detect(FakeEnv(webapp=WEB, listen=False))
-    assert det["mode"] == "none" and "nothing accepts" in det["stages"][-1]["reason"]
-
-
-@pytest.mark.parametrize("text, expected", [
-    ("webapp:\n  enabled: true\n", {"host": "127.0.0.1", "port": 9120}),
-    ("webapp:\n  enabled: true\n  port: 9300\n", {"host": "127.0.0.1", "port": 9300}),
-    ("webapp:\n  enabled: false\n", None),
-    ("model: {}\n", None),
-])
-def test_gateway_webapp_reads_config(tmp_path, monkeypatch, text, expected):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    (tmp_path / "config.yaml").write_text(text)
-    monkeypatch.setattr(D.meta, "gateway_head", lambda: {"gateway_pid": 7, "gateway_alive": True})
-    assert D.Env().gateway_webapp() == (None if expected is None else {"pid": 7, **expected})

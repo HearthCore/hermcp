@@ -14,11 +14,20 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ### Fixed
 
-- `dashboard_status` reports a dashboard that the gateway serves (`mode: gateway`) instead of `none`
-  ([#239](https://github.com/HearthCore/hermcp/issues/239)).
-- `tools_list` no longer starts the Hermes CLI for every call: a listing is reused until the profile's config or plugins
-  change, for at most 10 minutes (`refresh: true` asks again). The first call is as slow as before
-  ([#239](https://github.com/HearthCore/hermcp/issues/239)).
+- `dashboard_status` reports a dashboard that the gateway serves (`mode: gateway`) instead of `none`, and only on
+  verified evidence ([#239](https://github.com/HearthCore/hermcp/issues/239)): the state file's pid is alive, its
+  start time matches `/proc` (so a recycled pid is caught), its command line is the gateway's, and that pid holds
+  the kernel's LISTEN socket on the configured port (`/proc/net/tcp` inode → `/proc/<pid>/fd`). An open port, an
+  unrelated listener, a stale or shared pid is **not** a hit: the answer is `mode: configured_unverified` with the
+  reason and `detected: false`. Any truthy `webapp.enabled` and any port in 1–65535 are accepted; a non-local host is
+  never probed.
+- `tools_list` no longer starts the Hermes CLI for every call ([#239](https://github.com/HearthCore/hermcp/issues/239)):
+  a listing is reused until the profile's config or plugin directories change, for at most 10 minutes
+  (`refresh: true` asks again). That check is coarse — mtime/size of `config.yaml`, `.env` and the two `plugins`
+  directories, not a content hash — so a change nested deeper is seen when the directory moves or at the TTL. One
+  CLI run per profile and platform at a time: a concurrent caller waits for it instead of starting its own, a result
+  is published only when its stamp is unchanged before *and* after the run, and a newer run supersedes an older one,
+  so a slow stale answer cannot overwrite a fresh one. The cache is bounded (32 entries, LRU).
 - **Ledger sign-in page no longer calls an unconfigured SSO "temporarily unavailable":** it now says
   whether single sign-on is not switched on, not fully set up, or could not be started at the identity
   provider. The missing setting is named in the server log and in `hermes hermcp doctor`, not on the page.

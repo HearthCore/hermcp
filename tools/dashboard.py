@@ -25,7 +25,7 @@ def get_env() -> D.Env:          # replaced in tests
                        "(hermes-dashboard.service, user then system scope), any other systemd unit that owns a dashboard PID, "
                        "a free-standing process (argv, cwd, environment names from /proc), then the gateway's own listener "
                        "(webapp.enabled, mode gateway). Returns `stages` (which stage hit "
-                       "and why the others did not), mode (systemd, process, gateway, none, ambiguous), unit or PID, port, start command "
+                       "and why the others did not), mode (systemd, process, gateway, configured_unverified, none, ambiguous), unit or PID, port, start command "
                        "without secrets, HTTP status codes of / and /api/status (no credentials), memory and CPU. "
                        "`hermes dashboard --status` can take a few seconds."),
           properties={"profile": PROFILE})

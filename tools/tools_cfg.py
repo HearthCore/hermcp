@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 
 from .. import config_policy, meta
 from ..adapters.common import cli_text, profile_home
@@ -16,14 +17,27 @@ NAMES = {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_.:
 
 
 # `hermes tools list` is a cold start of the Hermes CLI and takes many seconds on a host with many plugins. The
-# answer only changes with the profile's config or its installed plugins, so it is kept until one of those
-# changes, and at most LISTING_TTL (bundled plugins change with a Hermes update, which no stamp here sees).
+# answer only changes with the profile's config or its installed plugins, so it is kept until one of those changes,
+# and at most LISTING_TTL.
+#
+# What the stamp WATCHES, exactly — nothing more is claimed: mtime and size of `config.yaml`, of `.env`, and of the
+# profile's and the root `plugins` DIRECTORIES. A change nested deeper is caught when that directory's own mtime
+# moves (adding or removing a plugin does) and in any case no later than LISTING_TTL. A coarse invalidation signal,
+# not a content hash.
+#
+# Concurrency: one CLI run per (profile, platform) at a time — a second caller waits for the run in flight instead
+# of starting its own. A result is published only when its generation is still the newest for the key *and* the
+# stamp is unchanged, so a slow run that started before a config change can never overwrite the newer answer.
 LISTING_TTL = 600.0
-_listings: dict[tuple[str, str], tuple[tuple, float, str]] = {}
-_listing_lock = threading.Lock()
+MAX_CACHE = 32                                                 # bounded; a profile x platform matrix is small
+_CACHE: OrderedDict[tuple[str, str], tuple[tuple, float, str]] = OrderedDict()   # key -> (stamp, taken, text)
+_GEN: dict[tuple[str, str], int] = {}                          # key -> generation allowed to publish
+_RUNNING: dict[tuple[str, str], threading.Event] = {}          # key -> set when the run in flight finishes
+_LOCK = threading.Lock()
 
 
 def _stamp(profile: str) -> tuple:
+    """(mtime_ns, size) of the watched paths, fixed order; `None` marks an absent path so its later arrival counts."""
     home = profile_home(profile)
     out = []
     for path in (home / "config.yaml", home / ".env", home / "plugins", profile_home("default") / "plugins"):
@@ -35,25 +49,74 @@ def _stamp(profile: str) -> tuple:
     return tuple(out)
 
 
+def _fresh(hit, stamp: tuple) -> bool:
+    return hit is not None and hit[0] == stamp and time.monotonic() - hit[1] < LISTING_TTL
+
+
+def _store(key: tuple[str, str], stamp: tuple, text: str, generation: int) -> None:
+    """Publish only when this still is the newest run for the key; otherwise discard instead of clobbering."""
+    with _LOCK:
+        if _GEN.get(key) != generation:
+            meta.note_source("cache_discarded")
+            return
+        _CACHE[key] = (stamp, time.monotonic(), text)
+        _CACHE.move_to_end(key)
+        while len(_CACHE) > MAX_CACHE:                          # evict least recently used
+            _CACHE.popitem(last=False)
+
+
 def _listing(profile: str, platform: str, refresh: bool) -> tuple[str, float]:
     """(listing text, age in seconds). One CLI run per profile and platform while nothing changed."""
-    key, stamp = (str(profile_home(profile)), platform), _stamp(profile)
-    with _listing_lock:
-        hit = _listings.get(key)
-    if hit and not refresh and hit[0] == stamp and time.monotonic() - hit[1] < LISTING_TTL:
-        meta.note_source("cache")
-        return hit[2], round(time.monotonic() - hit[1], 1)
-    text = cli_text(["tools", "list", "--platform", platform], None if profile == "default" else profile,
-                    60).strip()[-15000:]
-    with _listing_lock:
-        _listings[key] = (stamp, time.monotonic(), text)
-    return text, 0.0
+    key = (str(profile_home(profile)), platform)
+    stamp = _stamp(profile)
+    with _LOCK:
+        hit = _CACHE.get(key)
+        if hit is not None and not refresh and _fresh(hit, stamp):
+            _CACHE.move_to_end(key)
+            age = round(time.monotonic() - hit[1], 1)
+            meta.note_source("cache")
+            return hit[2], age
+        running = _RUNNING.get(key)
+        if running is not None and not refresh:
+            mine = False                                       # join the run in flight
+        else:
+            mine = True
+            _GEN[key] = _GEN.get(key, 0) + 1                   # a new run supersedes any older one
+            generation = _GEN[key]
+            running = _RUNNING[key] = threading.Event()
+    if not mine:
+        running.wait(timeout=120.0)
+        with _LOCK:
+            hit = _CACHE.get(key)
+        if hit is not None:
+            return hit[2], round(time.monotonic() - hit[1], 1)
+        return _listing(profile, platform, False)              # the run published nothing: read for ourselves
+
+    try:
+        text = cli_text(["tools", "list", "--platform", platform], None if profile == "default" else profile,
+                        60).strip()[-15000:]
+        # Stamp AFTER the run too: if config changed while the CLI ran, its answer describes the old state and must
+        # not be cached under the new stamp (it would then look fresh until the next change).
+        if _stamp(profile) == stamp:
+            _store(key, stamp, text, generation)
+        else:
+            with _LOCK:
+                if _GEN.get(key) == generation:
+                    _GEN[key] = generation + 1                 # already stale: nothing may publish it
+        return text, 0.0
+    finally:
+        with _LOCK:
+            if _RUNNING.get(key) is running:
+                del _RUNNING[key]
+        running.set()
 
 
 @reg.tool("tools_list", toolset="tools", profile_aware=True, core=True,
           description=("Show all tools/toolsets and whether each is enabled for a platform (default cli; use api_server "
                        "or telegram for those surfaces). Free text. A repeated call is answered from a cache "
-                       "(`age_s`) until config or plugins change; refresh=true asks Hermes again."),
+                       "(`age_s`) until the profile's config or plugin directories change, and at most 10 minutes; "
+                       "that check is coarse (mtime/size of config.yaml, .env and the two plugins directories), not a "
+                       "content hash. refresh=true asks Hermes again and supersedes a run already in flight."),
           properties={"platform": PLATFORM, "refresh": {"type": "boolean", "default": False}})
 def tools_list(ctx, platform="cli", refresh=False):
     text, age = _listing(ctx.profile, platform, refresh)

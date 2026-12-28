@@ -101,6 +101,36 @@ class Env:
         except PermissionError:
             return True
 
+    def proc_argv(self, pid: int) -> list[str]:
+        """argv of a pid from /proc/<pid>/cmdline, empty when it cannot be read."""
+        raw = self.proc_file(pid, "cmdline") or b""
+        return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+    def proc_start_time(self, pid: int) -> int | None:
+        """Field 22 of /proc/<pid>/stat: start time in clock ticks since boot. Identifies this exact process, so a
+        recycled pid cannot be mistaken for the one a state file recorded. None when unreadable."""
+        raw = self.proc_file(pid, "stat")
+        if not raw:
+            return None
+        try:
+            text = raw.decode("utf-8", "replace")
+            tail = text[text.rindex(")") + 2:].split()      # comm may contain spaces and parens
+            return int(tail[19])                            # field 22 overall = index 19 after comm/state
+        except (ValueError, IndexError):
+            return None
+
+    def pid_is_gateway(self, pid: int, head: dict[str, Any] | None = None) -> bool:
+        """Does this pid run the Hermes gateway? Checked against the recorded argv of the state file when there is
+        one, else against the live command line: the launcher may exec `python -I -c '<bootstrap>' gateway run`, so
+        the `gateway` subcommand plus a hermes entry point is what counts, not an exact path."""
+        argv = [a.lower() for a in self.proc_argv(pid)]
+        if not argv:
+            return False
+        joined = " ".join(argv)
+        if "gateway" not in argv and "gateway" not in joined:
+            return False
+        return any("hermes" in a or a.endswith("main.py") or "-c" == a for a in argv)
+
     def kill(self, pid: int, sig: int) -> None:
         os.kill(pid, sig)
 
@@ -134,24 +164,86 @@ class Env:
             return None
 
     def gateway_webapp(self) -> dict[str, Any] | None:
-        """host, port and pid of the Webapp the running gateway is configured to serve, else None."""
+        """`host`, `port`, `pid` and the **verified** config block of a Webapp the running gateway is configured to
+        serve, else None.
+
+        `enabled` accepts any truthy value the config may carry (a YAML `yes`, `on`, `"true"`, `1`), `port` any
+        integer in 1..65535 — an out-of-range or non-integer port is "not configured", not a crash. Only a local
+        host is ever returned: a Webapp bound to a non-local interface is not something this process can probe and
+        is never turned into a connection attempt.
+        """
         from .. import _yaml as yaml
         from ..settings import hermes_home
-        pid = meta.gateway_head().get("gateway_pid")
-        if not isinstance(pid, int) or not meta.gateway_head().get("gateway_alive"):
+        head = meta.gateway_head()
+        pid = head.get("gateway_pid")
+        if not isinstance(pid, int) or not head.get("gateway_alive"):
             return None
         try:
             doc = yaml.safe_load((hermes_home() / "config.yaml").read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001 - an unreadable config means "not known", never an error of the status call
             return None
         block = doc.get("webapp") if isinstance(doc, dict) else None
-        if not isinstance(block, dict) or block.get("enabled") is not True:
+        if not isinstance(block, dict):
+            return None
+        enabled = block.get("enabled")
+        if not (enabled is True or (isinstance(enabled, str) and enabled.strip().lower() in ("1", "true", "yes", "on"))
+                or (isinstance(enabled, int) and not isinstance(enabled, bool) and enabled == 1)):
             return None
         try:
             port = int(block.get("port", WEBAPP_DEFAULT_PORT))
         except (TypeError, ValueError):
             return None
-        return {"pid": pid, "host": str(block.get("host") or "127.0.0.1"), "port": port}
+        if not 1 <= port <= 65535:
+            return None
+        host = str(block.get("host") or "127.0.0.1")
+        if not _local_host(host):
+            return None
+        return {"pid": pid, "host": host, "port": port, "start_time": head.get("gateway_start_time"),
+                "state": head.get("gateway_state")}
+
+    def listener_owner(self, port: int) -> set[int] | None:
+        """The PIDs that hold a LISTEN socket on `port`, read from the kernel's own tables.
+
+        `/proc/net/tcp{,6}` maps the listening endpoint to a socket inode; `/proc/<pid>/fd/*` links that inode to a
+        process. Returns the set of PIDs, or `None` when the answer cannot be established (no permission, unreadable
+        tables) — `None` is "not verified", never "verified as anyone".
+        """
+        inodes: set[str] = set()
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(table, encoding="ascii", errors="replace") as fh:
+                    next(fh, None)                       # header
+                    for row in fh:
+                        cols = row.split()
+                        if len(cols) < 10 or cols[3] != "0A":       # 0A = LISTEN
+                            continue
+                        try:
+                            if int(cols[1].rsplit(":", 1)[1], 16) != port:
+                                continue
+                        except (IndexError, ValueError):
+                            continue
+                        inodes.add(cols[9])
+            except OSError:
+                continue
+        if not inodes:
+            return None
+        owners: set[int] = set()
+        for pid in self.proc_pids():
+            fd_dir = f"/proc/{pid}/fd"
+            try:
+                for fd in os.listdir(fd_dir):
+                    try:
+                        target = os.readlink(f"{fd_dir}/{fd}")
+                    except OSError:
+                        continue
+                    if target.startswith("socket:["):
+                        inode = target[len("socket:["):-1]
+                        if inode in inodes:
+                            owners.add(pid)
+                            break
+            except OSError:
+                continue
+        return owners or None
 
     def euid(self) -> int:
         return os.geteuid()
@@ -359,6 +451,77 @@ def _port_host(args: list[str], default_port: int = DEFAULT_PORT) -> tuple[int, 
 def probe_host(host: str) -> str:
     h = (host or "127.0.0.1").strip().strip("[]")
     return "127.0.0.1" if h in ("", "0.0.0.0", "::") else h
+
+
+def _local_host(host: str) -> bool:
+    """True only for an address this process may connect to: loopback, or the wildcard (which means loopback to us).
+    A remote or unresolvable name is never turned into a probe — the check is local by construction."""
+    h = (host or "").strip().strip("[]").lower()
+    if h in ("", "localhost", "0.0.0.0", "::", "::1", "127.0.0.1"):
+        return True
+    return h.startswith("127.")
+
+
+def _verify_gateway_webapp(env: Env, web: dict[str, Any]) -> dict[str, Any]:
+    """Is the configured Webapp really served by the gateway that is really running?
+
+    Two separate questions, both answered from evidence rather than from a successful connect:
+
+    * `coherent` — the state file's pid is alive, `/proc/<pid>` is a `hermes … gateway` process, and the pid that
+      the gateway state file names is the same one `/proc` describes (not a recycled pid: start time compared).
+    * `verified` — the kernel's LISTEN socket on the configured port is held by exactly that pid
+      (`/proc/net/tcp` inode → `/proc/<pid>/fd`), and nothing else owns it.
+
+    A port that merely accepts a connection fails `verified`; an unrelated listener fails it too; a stale pid
+    fails `coherent`. Anything that cannot be established is reported as not verified, never as verified.
+    """
+    pid = web.get("pid")
+    out: dict[str, Any] = {"coherent": False, "verified": False, "owners": set(), "why": ""}
+    if not isinstance(pid, int) or pid <= 0:
+        out["why"] = "the gateway state file names no pid"
+        return out
+    if not env.pid_alive(pid):
+        out["why"] = f"the gateway pid {pid} from the state file is not running (stale pid)"
+        return out
+    # The state the same read of the state file already reported, and what the kernel says about that pid now.
+    state = web.get("state")
+    if state is not None and str(state) not in ("running", "starting"):
+        out["why"] = f"the gateway state file says {state!r}, not a running gateway"
+        return out
+    # A recycled pid: the state file recorded the process start time; /proc must agree, or this pid is another
+    # process that happened to get the same number.
+    recorded = web.get("start_time")
+    actual = env.proc_start_time(pid)
+    if recorded is not None and actual is not None and int(recorded) != int(actual):
+        out["why"] = (f"pid {pid} is not the gateway the state file recorded: its start time is {actual}, "
+                      f"the file says {recorded} (the pid was reused)")
+        return out
+    if not env.pid_is_gateway(pid):
+        out["why"] = f"pid {pid} is running but is not the hermes gateway (command line: {_safe_argv(env.proc_argv(pid))})"
+        return out
+    out["coherent"] = True
+    owners = env.listener_owner(web["port"])
+    out["owners"] = owners or set()
+    if not owners:
+        out["why"] = (f"nothing holds a LISTEN socket on port {web['port']} that could be attributed to a pid "
+                      "(not listening, or ownership not readable)")
+        return out
+    if pid not in owners:
+        out["why"] = (f"port {web['port']} is held by pid(s) {sorted(owners)}, not by the gateway pid {pid}: "
+                      "the listener belongs to another process")
+        return out
+    if owners - {pid}:
+        out["why"] = f"port {web['port']} is shared by pid(s) {sorted(owners - {pid})} besides the gateway {pid}"
+        return out
+    out["verified"] = True
+    out["why"] = "the gateway pid holds the LISTEN socket on the configured port"
+    return out
+
+
+def _safe_argv(argv: list[str]) -> str:
+    """Enough of argv to identify a process, never a value that looks like a secret."""
+    keep = [a for a in argv if not any(s in a.lower() for s in ("key", "token", "secret", "password"))]
+    return " ".join(keep[:6]) or "(empty)"
 
 
 def scrub_argv(argv: list[str]) -> list[str]:
@@ -736,19 +899,37 @@ def detect(env: Env, cfg: DashboardConfig | None = None, profile: str = "default
     stages.append(s5)
     web = None if cfg.explicit() else env.gateway_webapp()
     idle = not free and all(u.get("state") != "active" for u in units)
+    # Coherent identity, then ownership of the listener. An open TCP port and *some* live PID prove nothing: the
+    # port could belong to an unrelated service and the state file's PID could be a leftover. Only when the kernel
+    # says this very PID holds the LISTEN socket does the answer count; otherwise it is `configured_unverified`.
+    verify = _verify_gateway_webapp(env, web) if web is not None else {}
     if cfg.explicit():
         s5["reason"] = f"skipped (mode={cfg.mode} override)"
     elif web is None:
-        s5["reason"] = "no running gateway with webapp.enabled: true"
-    elif not env.listening(probe_host(web["host"]), web["port"]):
-        s5["reason"] = f"webapp.enabled, but nothing accepts connections on {web['host']}:{web['port']}"
+        s5["reason"] = "no running gateway with webapp.enabled"
+    elif not verify["coherent"]:
+        s5["reason"] = verify["why"]
+        s5["configured"] = True
     elif not idle:
         s5["reason"] = "the gateway serves a Webapp too; the standalone dashboard above is reported"
+    elif not verify["verified"]:
+        s5["reason"] = verify["why"]
+        s5["configured"] = True
     else:
         s5["hit"] = True
         det.update(mode="gateway", stage="gateway", detected=True, pid=web["pid"], port=web["port"], host=web["host"],
+                   verified=True, listener_pids=sorted(verify["owners"]),
                    note="the gateway serves the dashboard; there is no separate dashboard process. "
                         "To restart it, restart the gateway (gateway_restart).")
+        return det
+
+    if web is not None and not verify.get("verified") and not cands:
+        # A Webapp is configured, nothing standalone runs, and the gateway's claim could not be established:
+        # report that conservatively, never as detected. A real standalone dashboard is never masked by this.
+        det.update(mode="configured_unverified", stage="gateway", detected=False, port=web.get("port"),
+                   host=web.get("host"), pid=web.get("pid"),
+                   note=f"webapp.enabled is set, but the running dashboard could not be verified: {verify.get('why')}. "
+                        "No dashboard is reported as detected; check config.yaml, the gateway pid and the port.")
         return det
 
     if not cands:
