@@ -1,6 +1,6 @@
 {
   "name": "hermcp",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Add a compact, read-only H.E.R.MCP Ledger summary to the session context.",
   "author": {
     "name": "HearthCore"

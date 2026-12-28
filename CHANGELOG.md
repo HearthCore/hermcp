@@ -6,6 +6,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.2.6]
+
 ### Added
 
 - **`hermes_guide` and MCP prompts** ([#239](https://github.com/HearthCore/hermcp/issues/239), [`727d908`](https://github.com/HearthCore/hermcp/commit/727d908), [#253](https://github.com/HearthCore/hermcp/pull/253), [#256](https://github.com/HearthCore/hermcp/pull/256)): ordered steps per
