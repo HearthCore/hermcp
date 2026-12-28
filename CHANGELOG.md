@@ -41,7 +41,7 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 - **Reliable discovery and status** ([#259](https://github.com/HearthCore/hermcp/issues/259), [`0e6e161`](https://github.com/HearthCore/hermcp/commit/0e6e1611aa24bc6f06a2252e5afc89c6a833e2de), [#260](https://github.com/HearthCore/hermcp/pull/260)): malformed or clipped tool listings retain fallback text and only report recognized MCP tool filters. Guides and
   prompts omit steps with unavailable routes or prerequisites. Prompts reject invalid arguments. Gateway and opt-in Ledger metadata
   report partial or unknown plugin-host evidence from one read of up to 512 KiB. Workboard marks failed sources
-  separately from successful empty sources, including unreadable or malformed cron stores.
+  separately from successful empty sources, including unreadable cron and session stores or malformed cron data.
 - **Paused, disabled, completed and drifted entries no longer count as failed or active** ([#243](https://github.com/HearthCore/hermcp/issues/243),
   [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [`3b58299`](https://github.com/HearthCore/hermcp/commit/3b58299), [#248](https://github.com/HearthCore/hermcp/pull/248), [#256](https://github.com/HearthCore/hermcp/pull/256)): `ledger` `failed_cron`,
   `cron_list view=summary`, `orchestration_overview`, and Workboard use the same

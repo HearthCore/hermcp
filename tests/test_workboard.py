@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
+
+import pytest
 
 from hermcp import workboard_card
 from hermcp.adapters.inbox_store import get_inbox
@@ -118,6 +121,41 @@ def test_real_stores_bot_chat_sessions_and_the_link_to_a_workstream(rig):  # noq
     assert [(s["profile"], s["title"]) for s in out["sessions"]] == [("researcher", "Release Notes")]
     assert "errors" not in out or set(out["errors"]) <= {"live"}, out.get("errors")
     assert "hello" not in json.dumps(out)                       # titles only, never message text
+
+
+@pytest.mark.parametrize("store_state", ["missing", "permission_denied", "nonregular"])
+def test_session_store_status_preserves_other_profiles(rig, monkeypatch, store_state):  # noqa: F811
+    from persistence.conversation.messages import NewMessage
+
+    _mk(rig.home, "researcher", "local-aaaaaaaaaaaaaaaa", "Bot Chat", hidden=True)
+    _mk(rig.home, "researcher", "local-bbbbbbbbbbbbbbbb", "Notes")
+    with _store(rig.home, "researcher") as store:
+        store.messages.append("local-bbbbbbbbbbbbbbbb", NewMessage(role="user", content="hello"))
+
+    path = rig.home / "state.db"
+    assert not path.exists()
+    if store_state == "nonregular":
+        path.mkdir()
+    elif store_state == "permission_denied":
+        original = Path.stat
+
+        def denied(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError("session store permission denied")
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", denied)
+
+    token = rig.tok("agent", access="read", toolsets=["status", "chat", "sessions"])
+    ok, out = rig.call(token, "workboard")
+    assert ok, out
+    assert [(row["profile"], row["title"]) for row in out["bot_chats"]] == [("researcher", "Bot Chat")]
+    assert [(row["profile"], row["title"]) for row in out["sessions"]] == [("researcher", "Notes")]
+    for section in ("bot_chats", "sessions"):
+        if store_state == "missing":
+            assert section not in out.get("errors", {})
+        else:
+            assert out["errors"][section] == "source_error"
 
 
 def test_every_section_answers_for_a_full_key(make, monkeypatch):  # noqa: F811
