@@ -10,8 +10,8 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 - **`hermes_guide` and MCP prompts** ([#239](https://github.com/HearthCore/hermcp/issues/239), [`727d908`](https://github.com/HearthCore/hermcp/commit/727d908), [#253](https://github.com/HearthCore/hermcp/pull/253), [#256](https://github.com/HearthCore/hermcp/pull/256)): ordered steps per
   workflow (delegate, kanban, watch, decide, resume, schedule, operate), filtered to what the key may run, with the
-  parameters of unlisted tools so `hermes_call` needs no search first. The same workflows are offered as prompts
-  (`prompts/list`, `prompts/get`). Guide calls are audited. The guide grants nothing.
+  parameters of unlisted tools when the key can use `hermes_call`. MCP prompts (`prompts/list`, `prompts/get`)
+  offer the same runnable workflows as text. Guide tool calls are audited.
 - **Crashing plugin hosts are reported** ([#242](https://github.com/HearthCore/hermcp/issues/242), [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [`3b58299`](https://github.com/HearthCore/hermcp/commit/3b58299),
   [`d1a5546`](https://github.com/HearthCore/hermcp/commit/d1a5546), [#248](https://github.com/HearthCore/hermcp/pull/248), [#256](https://github.com/HearthCore/hermcp/pull/256)): when a profile's plugin host exits three times or more within 10 minutes (read from Hermes'
   `errors.log`), `gateway.plugin_hosts.crashing` names the profiles in the key's scope and `ledger.attention` counts
@@ -30,26 +30,29 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
   `keys_list`, `memory_status`, `models_set`, `provider_auth_start`, `providers_add`, `providers_list`. No admin
   tool is listed. Refresh the client's tool discovery after upgrading; key scopes are unchanged.
 - **`tools_list` answers with data and defaults to `api_server`** (was `cli`) ([`727d908`](https://github.com/HearthCore/hermcp/commit/727d908),
-  [#253](https://github.com/HearthCore/hermcp/pull/253), [#256](https://github.com/HearthCore/hermcp/pull/256)): `toolsets` (name, label, enabled, source) and `mcp_servers` instead of the CLI's text. The text
-  is returned only when it cannot be parsed.
+  [#253](https://github.com/HearthCore/hermcp/pull/253), [#256](https://github.com/HearthCore/hermcp/pull/256)): `toolsets` (name, label, enabled, source) and `mcp_servers`. Check `parse_status` before using the data. Partial output includes parsed rows and bounded native
+  text in `listing`; unparsed output uses `listing`. Pass `platform: "cli"` to inspect the CLI platform.
 - **Connector sign-in pages use the GDev login look** ([`3e288e9`](https://github.com/HearthCore/hermcp/commit/3e288e9), [#241](https://github.com/HearthCore/hermcp/pull/241), [#256](https://github.com/HearthCore/hermcp/pull/256)): the OAuth consent
   page with its OIDC button, the OIDC consent step and its error page were unstyled browser HTML. Forms, checks and
   permissions are unchanged; the CSP of the OIDC pages now also allows the inline stylesheet.
 
 ### Fixed
 
+- **Reliable discovery and status** ([#259](https://github.com/HearthCore/hermcp/issues/259), [`0e6e161`](https://github.com/HearthCore/hermcp/commit/0e6e1611aa24bc6f06a2252e5afc89c6a833e2de), [#260](https://github.com/HearthCore/hermcp/pull/260)): malformed or clipped tool listings retain fallback text and only report recognized MCP tool filters. Guides and
+  prompts omit steps with unavailable routes or prerequisites. Prompts reject invalid arguments. Gateway and opt-in Ledger metadata
+  report partial or unknown plugin-host evidence from one read of up to 512 KiB. Workboard marks failed sources
+  separately from successful empty sources, including unreadable cron and session stores or malformed cron data.
 - **Paused, disabled, completed and drifted entries no longer count as failed or active** ([#243](https://github.com/HearthCore/hermcp/issues/243),
   [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [`3b58299`](https://github.com/HearthCore/hermcp/commit/3b58299), [#248](https://github.com/HearthCore/hermcp/pull/248), [#256](https://github.com/HearthCore/hermcp/pull/256)): `ledger` `failed_cron`,
-  `cron_list view=summary` and `plugins_list view=summary`, all through one rule (enabled **and** a state that still
-  schedules). A job whose last run failed stays visible and is counted as `failing_last_run_historical` when it will
-  not run again.
+  `cron_list view=summary`, `orchestration_overview`, and Workboard use the same
+  cron rule (enabled **and** a state that still schedules). `plugins_list view=summary` excludes disabled plugin errors.
+  Last-run errors remain visible in history and count toward `failing_last_run_historical`.
 - **`last_used` of a key stays current** ([#245](https://github.com/HearthCore/hermcp/issues/245), [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [#248](https://github.com/HearthCore/hermcp/pull/248), [#256](https://github.com/HearthCore/hermcp/pull/256)): OAuth access
   tokens update it, and the write throttle is per key.
 
 ### Documentation
 
-- Ledger, tool surface, key and extended README pages cover the changes above and the single sign-on fixes released
-  in 0.2.5 ([#250](https://github.com/HearthCore/hermcp/pull/250), [#252](https://github.com/HearthCore/hermcp/pull/252)).
+- The tool surface and status docs describe the client-visible changes since the [v0.2.5 tag](https://github.com/HearthCore/hermcp/tree/v0.2.5).
 
 ## [0.2.5]
 
@@ -88,28 +91,6 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 - **Ledger sign-in page no longer calls an unconfigured SSO "temporarily unavailable":** it now says
   whether single sign-on is not switched on, not fully set up, or could not be started at the identity
   provider. The missing setting is named in the server log and in `hermes hermcp doctor`, not on the page.
-- **Health reports crashing plugin hosts
-  ([#242](https://github.com/HearthCore/hermcp/issues/242)):** when a profile's plugin host exits
-  three times or more within the last 10 minutes (read from Hermes' `errors.log`), `gateway.plugin_hosts.crashing`
-  names the profiles in the key's scope and `ledger.attention` counts them as `plugin_host_crash`. The signal is
-  reported **beside** `health`, never folded into it: a crash loop cannot move `health` or the verdict in either
-  direction, so a gateway that is `down` stays `down`. The tail read resumes past lines appended while it reads,
-  never parses a half-written line, restarts when the log is truncated, and enforces `[now-10min, now]` on both
-  ends.
-- **Paused, disabled, completed and drifted entries are no longer counted as failed or active
-  ([#243](https://github.com/HearthCore/hermcp/issues/243)):** `ledger` `failed_cron`,
-  `cron_list view=summary` and `plugins_list view=summary`, all through one predicate — enabled **and** a state
-  that still schedules, so `enabled: false` with `state: running` does not count either. A job whose last run
-  failed stays visible (and is counted as `failing_last_run_historical`) even when it will not run again.
-- **`last_used` of a key stays current
-  ([#245](https://github.com/HearthCore/hermcp/issues/245)):** OAuth access tokens update it, and
-  the write throttle is per key.
-
-### Added
-
-- **Workboard ([#244](https://github.com/HearthCore/hermcp/issues/244)):** a health line, a list of
-  failed cron jobs and runs, rows that open for details, and a note naming the profiles the view
-  leaves out.
 
 ## [0.2.4] - 2026-12-27
 

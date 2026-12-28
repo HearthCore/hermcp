@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -146,13 +147,28 @@ def cron_currently_failing(j: dict[str, Any]) -> bool:
 
 def cron_summary(profile: str) -> dict[str, Any]:
     p = profile_home(profile) / "cron" / "jobs.json"
-    if not p.is_file():
+    unreadable = {"jobs": None, "error": "jobs.json unreadable"}
+    try:
+        mode = p.stat().st_mode
+    except FileNotFoundError:
         return {"jobs": 0}
+    except OSError:
+        return unreadable
+    if not stat.S_ISREG(mode):
+        return unreadable
+
     try:
         data = json.loads(meta.read_text(p))
     except (OSError, ValueError):
-        return {"jobs": None, "error": "jobs.json unreadable"}
-    jobs = data["jobs"] if isinstance(data, dict) else data
+        return unreadable
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    if not isinstance(jobs, list) or any(
+        not isinstance(job, dict)
+        or any(job.get(key) is not None and not isinstance(job[key], str)
+               for key in ("state", "id", "name", "last_error"))
+        for job in jobs
+    ):
+        return {"jobs": None, "error": "jobs.json malformed"}
     by_state: dict[str, int] = {}
     errors = []
     for j in jobs:
@@ -162,7 +178,7 @@ def cron_summary(profile: str) -> dict[str, Any]:
             errors.append({"id": (j.get("id") or "")[:12], "name": (j.get("name") or "")[:60], "state": st,
                            "last_run_at": j.get("last_run_at"), "last_error": (j.get("last_error") or "")[:140] or None,
                            "enabled": j.get("enabled"), "will_run_again": cron_will_run_again(j)})
-    return {"jobs": len(jobs), "by_state": by_state, "active": by_state.get("scheduled", 0),
+    return {"jobs": len(jobs), "by_state": by_state, "active": sum(1 for j in jobs if cron_will_run_again(j)),
             "paused": by_state.get("paused", 0), "last_status_error": errors,
             # Two totals, never one ambiguous number: history stays visible, but only these need action now.
             "failing_current": sum(1 for j in jobs if cron_currently_failing(j)),

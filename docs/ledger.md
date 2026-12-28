@@ -4,6 +4,12 @@ One page that answers "what is going on right now" for this Hermes install, serv
 itself on the same port. It is **opt-in and off by default**: without `HERMCP_LEDGER=1` the routes
 do not exist (they 404).
 
+The MCP `gateway` tool uses complete lines from one snapshot of up to 512 KiB of Hermes's
+`errors.log` in the ten minutes ending when the read starts. It marks plugin-host evidence
+`partial` when the tail was clipped, appended to, or ended mid-line, and `unknown` when the file
+could not be read consistently. Request `_meta: true` on `ledger` for the `plugin_host_evidence` note.
+Confirmed crash loops degrade an otherwise healthy gateway and Ledger verdict. A down verdict stays down.
+
 Five pages share one shell and one stylesheet:
 
 | Route | What it is |

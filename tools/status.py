@@ -103,7 +103,7 @@ def gateway(ctx, detail=False, debug=False):
                    **({"not_reachable": sorted(set(names) - set(reach))} if set(names) - set(reach) else {})},
         "update": _version_facts(gw.get("code_version")),
     }
-    if gw.get("plugin_hosts", {}).get("crashing"):
+    if "plugin_hosts" in gw:
         out["plugin_hosts"] = gw["plugin_hosts"]
     if detail or debug:
         out["platforms"]["state"] = {n: _platform_state(n, gw) for n in plats}
@@ -249,11 +249,11 @@ def scope_gateway(gw: dict, ctx, debug: bool = False) -> dict:
     out = _scoped_adapters(gw, ctx, debug)
     if not isinstance(out, dict):
         return out
-    broken = plugin_hosts.crashing([n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)])
-    if broken:
-        out = {**out, "plugin_hosts": {"crashing": broken}}
-        if out.get("health") == "ok":
-            out["health"] = "degraded"
+    observation = plugin_hosts.observe([n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)])
+    if observation["crashing"] or observation["evidence"] != "complete":
+        out = {**out, "plugin_hosts": observation}
+    if observation["crashing"] and out.get("health") == "ok":
+        out["health"] = "degraded"
     return out
 
 

@@ -6,14 +6,15 @@ no tool of its own: only the key's own ones, their runs behind `runs_active`, th
 """
 from __future__ import annotations
 
+import stat
 import time
 from dataclasses import replace
 from typing import Any
 
 from .. import workboard_card
-from ..adapters import hsessions, named_chats
+from ..adapters import named_chats
 from ..adapters import overview as OV
-from ..adapters.common import list_profile_names
+from ..adapters.common import list_profile_names, profile_home
 from ..adapters.inbox_store import FAILURE_KINDS, get_inbox
 from ..adapters.served import served_info
 from ..redact import redact_result
@@ -59,17 +60,42 @@ class _Sections:
             self.errors[section] = type(exc).__name__
         return None
 
+    def session_store_available(self, section: str, profile: str) -> bool:
+        def check() -> bool:
+            path = profile_home(profile) / "state.db"
+            try:
+                mode = path.stat().st_mode
+            except FileNotFoundError:
+                return False
+            except OSError:
+                raise ToolError("source_error", "session store is unreadable") from None
+            if not stat.S_ISREG(mode):
+                raise ToolError("source_error", "session store is not a regular file")
+            return True
+
+        return self.guard(section, check) is True
+
+    def checked(self, section: str, result):
+        if isinstance(result, dict) and (result.get("ok") is False or result.get("error")):
+            self.errors[section] = "source_error"
+            if result.get("ok") is False or section != "health" or "verdict" not in result:
+                return None
+        return result
+
     def call(self, section: str, name: str, profile: str | None = None, **kwargs):
         tool = self.ctx.registry.tools[name]
         sub = replace(self.ctx, tool=tool, profile=profile or "default", args=dict(kwargs))
         call_args = {**kwargs, **({"profile": profile} if profile else {})}
-        return self.guard(section, lambda: redact_result(tool.toolset, name, tool.handler(sub, **kwargs),
-                                                         call_args, tool.access))
+        result = self.guard(section, lambda: redact_result(tool.toolset, name, tool.handler(sub, **kwargs),
+                                                            call_args, tool.access))
+        return self.checked(section, result)
 
 
 def _bot_chats(src: _Sections, profiles: list[str]) -> list[dict]:
     rows = []
     for profile in profiles:
+        if not src.session_store_available("bot_chats", profile):
+            continue
         chat = src.guard("bot_chats", lambda: named_chats.find(profile, named_chats.CANONICAL_LABEL))
         if chat and not chat["archived"]:
             rows.append({"session_id": chat["session_id"], "profile": profile, "title": chat["label"],
@@ -79,7 +105,9 @@ def _bot_chats(src: _Sections, profiles: list[str]) -> list[dict]:
 
 def _sessions(src: _Sections, profiles: list[str], skip: set) -> list[dict]:
     rows = []
-    for profile in filter(hsessions.has_store, profiles):        # a new profile has no database yet
+    for profile in profiles:
+        if not src.session_store_available("sessions", profile):
+            continue
         res = src.call("sessions", "sessions_list", profile, limit=PER_PROFILE, min_messages=1)
         for s in (res or {}).get("sessions", []):
             if (profile, s.get("session_id")) not in skip:
@@ -103,11 +131,12 @@ def _cron_failures(src: _Sections, names: list[str]) -> list[dict]:
     rows = []
     for profile in scope_view(src.ctx.principal.scopes, "cron", names).profiles:
         summary = src.guard("failed_cron", lambda: redact_result("cron", "cron_list", OV.cron_summary(profile),
-                                                                 {"profile": profile}, "read")) or {}
+                                                                 {"profile": profile}, "read"))
+        summary = src.checked("failed_cron", summary) or {}
         rows += [{"profile": profile, "job_id": j.get("id"), "name": _cut(j.get("name")), "state": j.get("state"),
                   "last_run_at": j.get("last_run_at"), "error": j.get("last_error")}
                  for j in summary.get("last_status_error") or []
-                 if OV.cron_will_run_again({"enabled": j.get("enabled"), "state": j.get("state")})]
+                 if j.get("will_run_again")]
     return rows[:MAX_FAILURES]
 
 

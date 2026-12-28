@@ -37,6 +37,9 @@ Each delegated tool enforces its own scope too (`kanban_list` forces `--assignee
 
 `_meta.profile` is `null` for this tool, deliberately: there is no single profile a Workboard answer belongs to. That is not a permission signal — the scope is enforced in the handler and is visible through `hermes_whoami` (`profile_restricted`, `bound_profile`).
 
+Workboard puts unreadable sources in `errors`, including sources that return an error result.
+An empty section with no corresponding error means the source returned no rows.
+
 ## Where it opens
 
 | Client | In a conversation | Beside the chat | Without a prompt | Status |

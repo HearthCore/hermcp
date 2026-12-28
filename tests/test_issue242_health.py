@@ -44,14 +44,17 @@ def test_a_crash_loop_degrades_health_within_the_key_scope(make, home):  # noqa:
         {"gateway_state": "running", "pid": __import__("os").getpid(), "platforms": {}, "served_profiles": ["default", "other"]}))
     app = make()
     _, admin = app.key("boss", access="admin")
-    assert app.mcp(admin, "ledger", {})["result"]["verdict"] == "ok"
+    initial = app.mcp(admin, "ledger", {})["result"]
+    assert initial["verdict"] == "ok" and "plugin_host_evidence" not in initial
+    with_meta = app.mcp(admin, "ledger", {"_meta": True})["result"]
+    assert with_meta["_meta"]["notes"]["plugin_host_evidence"] == "unknown"
 
     _log(home, *[(home / "profiles" / "other", 2, EXIT)] * 3)
     digest = app.mcp(admin, "ledger", {})["result"]
     assert {"kind": "plugin_host_crash", "count": 1} in digest["attention"]
     gw = app.mcp(admin, "gateway", {})["result"]
     assert gw["health"] == "degraded" and digest["verdict"] == "degraded"
-    assert gw["plugin_hosts"] == {"crashing": ["other"]}
+    assert gw["plugin_hosts"] == {"crashing": ["other"], "evidence": "complete"}
 
     _, mine = app.key("mine", access="read", profiles=["default"])
     assert app.mcp(mine, "ledger", {})["result"]["verdict"] == "ok"
