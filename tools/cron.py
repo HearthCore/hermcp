@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 
 from ..adapters import cron_ledger as CL
+from ..adapters import overview as OV
 from ..adapters import cronroute as R
 from ..adapters import listing as L
 from ..adapters.common import call_inproc, cli_text, ensure_hermes_importable, hermes_scope, profile_home, run_hermes
@@ -41,7 +42,9 @@ def _job_rows(profile, include_prompt):
 
 
 def _is_active(r):
-    return bool(r.get("enabled")) and r.get("state") not in ("paused", "completed")
+    """Canonical "will run again" (#243): enabled AND a state that still schedules. Both fields are required, so
+    drift (`enabled: false` with `state: running`) does not count. See `OV.cron_will_run_again`."""
+    return OV.cron_will_run_again(r)
 
 
 def _compact(r):
@@ -81,13 +84,21 @@ def cron_list(ctx, include_disabled=True, view="list", include="active", query=N
                                 or (not r["_job"].get("no_agent") and source == "agent"))
             and (not state or r.get("state") == state) and L.matches(query, r.get("name"), r.get("id"))]
     active = [r for r in rows if _is_active(r)]
-    failing = [r for r in rows if r.get("last_status") == "error"]
+    # `failing` counts only what needs action now; the entries whose last run failed but will not run again stay
+    # visible through `include=all` and in `_meta.list.failing_last_run_historical` (history is not erased).
+    failing = [r for r in rows if OV.cron_currently_failing(r)]
+    # History stays visible: a job whose last run failed is still shown by default even when it will not run
+    # again — it is just not counted as currently failing.
+    failed_ever = [r for r in rows if r.get("last_status") == "error"]
     relevant = [r for r in rows if _is_active(r) or r.get("last_status") == "error"]
     shown = rows if include == "all" else relevant
     L.note(tool="cron_list", include=include, view=view, total=len(rows), active=len(active), disabled=len(rows) - len(active),
            shown=len(shown), hidden_by_default=len(rows) - len(relevant), labels=("active", "inactive"),
-           extra={"failing_last_run": len(failing), "profiles": names,
-                  "active_means": "enabled and state not paused / completed; failing jobs are always shown by default"})
+           extra={"failing_last_run": len(failing), "failing_last_run_historical": len(failed_ever),
+                  "profiles": names,
+                  "active_means": "enabled AND state still schedules (paused, disabled, completed and drift "
+                                  "with enabled=false do not count); `failing_last_run` counts only jobs that will "
+                                  "run again, `failing_last_run_historical` every job whose last run failed"})
     if view == "summary":
         return {"profiles": names, "matching": len(rows), "active": len(active),
                 "by_state": L.tally([{"state": r.get("state"), "active": _is_active(r)} for r in rows], "state"),

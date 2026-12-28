@@ -106,7 +106,8 @@ def _cron_failures(src: _Sections, names: list[str]) -> list[dict]:
                                                                  {"profile": profile}, "read")) or {}
         rows += [{"profile": profile, "job_id": j.get("id"), "name": _cut(j.get("name")), "state": j.get("state"),
                   "last_run_at": j.get("last_run_at"), "error": j.get("last_error")}
-                 for j in summary.get("last_status_error") or [] if j.get("state") not in ("paused", "disabled")]
+                 for j in summary.get("last_status_error") or []
+                 if OV.cron_will_run_again({"enabled": j.get("enabled"), "state": j.get("state")})]
     return rows[:MAX_FAILURES]
 
 

@@ -173,7 +173,7 @@ def orchestration_overview(ctx, skills=True, plugins_exact=False, debug=False):
                       "code_version": gw.get("code_version"), "attention": gw.get("attention"),
                       "served_profiles": gw.get("served_profiles"), "parked_profiles": gw.get("parked_profiles"),
                       **{k: gw[k] for k in ("hidden_profiles", "ignored_profiles", "stale_platforms_hidden",
-                                            "plugin_hosts_crashing") if k in gw},
+                                            "plugin_hosts") if k in gw},
                       "served_source": {"status": info["status"], "reason": info["reason"]},
                       "platforms": {**{k: {"state": v["state"], "updated_at": v["updated_at"],
                                            "writer_pid": v["writer_pid"], "stale": False,
@@ -298,8 +298,8 @@ def ledger(ctx, _meta=False):
     out["verdict"] = verdict
     if verdict != "ok":
         hint("gateway")
-    if gw.get("plugin_hosts_crashing"):
-        attention.append({"kind": "plugin_host_crash", "count": len(gw["plugin_hosts_crashing"])})
+    if gw.get("plugin_hosts", {}).get("crashing"):
+        attention.append({"kind": "plugin_host_crash", "count": len(gw["plugin_hosts"]["crashing"])})
     # The served profiles behind the verdict: two integers, plus the names that are not reachable —
     # the same datum `profiles_list` and the Ledger page read, never another toolset's content.
     info = served_info()
@@ -378,13 +378,15 @@ def ledger(ctx, _meta=False):
 
 
 def _failed_cron(names: list[str]) -> int:
-    """Jobs whose last run failed and that will run again, over the key's profiles — one read of each jobs.json.
-    A paused job cannot clear its last error, so it would be counted forever (#243)."""
+    """Jobs that failed last time AND will run again, over the key's profiles (#243): one read of each jobs.json,
+    classified by the one canonical predicate `OV.cron_currently_failing` so this counter cannot disagree with
+    `cron_list` or the workboard. A paused, disabled, completed or drifted job keeps its error in the store but is
+    not counted here."""
     total = 0
     for n in names:
         try:
-            total += sum(1 for j in OV.cron_summary(n).get("last_status_error") or []
-                         if j.get("state") not in ("paused", "disabled"))
+            summary = OV.cron_summary(n)
+            total += int(summary.get("failing_current") or 0)
         except Exception:  # noqa: BLE001 - an unreadable jobs.json counts nothing
             continue
     return total
