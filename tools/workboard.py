@@ -237,7 +237,7 @@ def workboard(ctx, board=None):
             src.hidden.append(key)
 
     section("health", "ledger", lambda: {k: v for k, v in (src.call("health", "ledger") or {}).items()
-                                         if k in ("verdict", "profiles", "attention", "plugin_host_evidence")})
+                                         if k in ("verdict", "profiles", "attention")})
     section("failed_cron", "cron_list", lambda: _cron_failures(src, names))   # all profiles, not only the shown six
     section("failed_runs", "inbox_list", lambda: _run_failures(src))
     section("bot_chats", "chat_named_chats", lambda: _bot_chats(src, profiles))

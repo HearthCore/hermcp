@@ -299,7 +299,7 @@ def ledger(ctx, _meta=False):
     if verdict != "ok":
         hint("gateway")
     if "plugin_hosts" in gw:
-        out["plugin_host_evidence"] = gw["plugin_hosts"]["evidence"]
+        meta.note("plugin_host_evidence", gw["plugin_hosts"]["evidence"])
     if gw.get("plugin_hosts", {}).get("crashing"):
         attention.append({"kind": "plugin_host_crash", "count": len(gw["plugin_hosts"]["crashing"])})
     # The served profiles behind the verdict: two integers, plus the names that are not reachable —

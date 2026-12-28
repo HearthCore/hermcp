@@ -45,7 +45,9 @@ def test_a_crash_loop_degrades_health_within_the_key_scope(make, home):  # noqa:
     app = make()
     _, admin = app.key("boss", access="admin")
     initial = app.mcp(admin, "ledger", {})["result"]
-    assert initial["verdict"] == "ok" and initial["plugin_host_evidence"] == "unknown"
+    assert initial["verdict"] == "ok" and "plugin_host_evidence" not in initial
+    with_meta = app.mcp(admin, "ledger", {"_meta": True})["result"]
+    assert with_meta["_meta"]["notes"]["plugin_host_evidence"] == "unknown"
 
     _log(home, *[(home / "profiles" / "other", 2, EXIT)] * 3)
     digest = app.mcp(admin, "ledger", {})["result"]
