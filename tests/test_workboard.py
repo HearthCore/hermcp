@@ -50,8 +50,9 @@ def test_a_section_needs_the_tool_behind_it(make):  # noqa: F811
     app = make()
     _, token = app.key(access="read", toolsets=["status"])
     out = board(app, token)
-    assert set(out["hidden"]) == {"bot_chats", "sessions", "kanban", "workstreams"}
-    assert not {"bot_chats", "sessions", "kanban"} & set(out) and out["workstreams"] == []
+    assert set(out["hidden"]) == {"failed_cron", "failed_runs", "bot_chats", "sessions", "kanban", "workstreams"}
+    assert not {"failed_cron", "failed_runs", "bot_chats", "sessions", "kanban"} & set(out) and out["workstreams"] == []
+    assert out["health"]["verdict"]
 
     _, denied = app.key("denied", access="read", deny_tools=["kanban_list"])
     out = board(app, denied)
@@ -205,8 +206,10 @@ def test_a_pinned_key_never_sees_a_foreign_card(make, monkeypatch):  # noqa: F81
 def test_an_unassigned_card_is_dropped_for_a_restricted_key(make, monkeypatch):  # noqa: F811
     app, _ = _kanban_rig(make, monkeypatch, [MINE, NONE])
     _, token = app.key("pinned", access="read", profiles=["researcher"])
-    body = json.dumps(board(app, token))
-    assert [c["card_id"] for c in json.loads(body)["kanban"]["cards"]] == ["t_mine"]
+    out = board(app, token)
+    out.pop("_meta", None)                                 # file paths there carry this test's own tmp dir name
+    body = json.dumps(out)
+    assert [c["card_id"] for c in out["kanban"]["cards"]] == ["t_mine"]
     assert "t_nobody" not in body and "unassigned" not in body
 
 

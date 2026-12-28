@@ -85,7 +85,7 @@ class KeyStore:
         self._lock = threading.RLock()
         self._keys: dict[str, KeyRecord] = {}
         self._sig: tuple | None = None
-        self._last_flush = 0.0
+        self._flushed: dict[str, float] = {}      # key id -> when its last_used was last persisted
         self._load()
 
     # -- persistence --------------------------------------------------------------------
@@ -189,12 +189,24 @@ class KeyStore:
                 return None
             if rec.disabled or rec.expired():
                 return None
-            now = time.time()
-            rec.last_used = now
-            if now - self._last_flush >= LAST_USED_WRITE_INTERVAL:
-                self._last_flush = now
-                self._flush_last_used(kid, now)
+            self._touch(rec)
             return rec
+
+    def touch(self, kid: str) -> None:
+        """Record a use of a key that was verified another way (an OAuth access token bound to it, #245)."""
+        with self._lock:
+            self._load()
+            rec = self._keys.get(kid)
+            if rec is not None:
+                self._touch(rec)
+
+    def _touch(self, rec: KeyRecord) -> None:
+        now = time.time()
+        rec.last_used = now
+        # Throttled per key: one shared timestamp let a busy key take every write window of the others.
+        if now - self._flushed.get(rec.id, 0.0) >= LAST_USED_WRITE_INTERVAL:
+            self._flushed[rec.id] = now
+            self._flush_last_used(rec.id, now)
 
     def _flush_last_used(self, kid: str, when: float) -> None:
         """Persist `last_used` as a merge: re-read the file under the write lock and touch only that

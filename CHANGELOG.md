@@ -45,6 +45,28 @@ Nothing yet.
 - **Ledger sign-in page no longer calls an unconfigured SSO "temporarily unavailable":** it now says
   whether single sign-on is not switched on, not fully set up, or could not be started at the identity
   provider. The missing setting is named in the server log and in `hermes hermcp doctor`, not on the page.
+- **Health reports crashing plugin hosts
+  ([#242](https://github.com/HearthCore/hermcp/issues/242)):** when a profile's plugin host exits
+  three times or more within the last 10 minutes (read from Hermes' `errors.log`), `gateway.plugin_hosts.crashing`
+  names the profiles in the key's scope and `ledger.attention` counts them as `plugin_host_crash`. The signal is
+  reported **beside** `health`, never folded into it: a crash loop cannot move `health` or the verdict in either
+  direction, so a gateway that is `down` stays `down`. The tail read resumes past lines appended while it reads,
+  never parses a half-written line, restarts when the log is truncated, and enforces `[now-10min, now]` on both
+  ends.
+- **Paused, disabled, completed and drifted entries are no longer counted as failed or active
+  ([#243](https://github.com/HearthCore/hermcp/issues/243)):** `ledger` `failed_cron`,
+  `cron_list view=summary` and `plugins_list view=summary`, all through one predicate — enabled **and** a state
+  that still schedules, so `enabled: false` with `state: running` does not count either. A job whose last run
+  failed stays visible (and is counted as `failing_last_run_historical`) even when it will not run again.
+- **`last_used` of a key stays current
+  ([#245](https://github.com/HearthCore/hermcp/issues/245)):** OAuth access tokens update it, and
+  the write throttle is per key.
+
+### Added
+
+- **Workboard ([#244](https://github.com/HearthCore/hermcp/issues/244)):** a health line, a list of
+  failed cron jobs and runs, rows that open for details, and a note naming the profiles the view
+  leaves out.
 
 ## [0.2.4] - 2026-12-27
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .. import meta
 from ..adapters import overview as OV
+from ..adapters import plugin_hosts
 from ..adapters.common import cli_text, hermes_scope, list_profile_names, profile_home  # noqa: F401
 from ..adapters.served import served_info, split_profiles
 from ..scopes import ACCESS_LEVELS
@@ -66,7 +67,9 @@ def _version_facts(code_version=None) -> dict:
                        "running gateway reports; leftovers of dead processes never count), `platforms` "
                        "{connected, total} with `attention` naming only the platforms that need action, `served` "
                        "{reachable, total} profiles (all names when some are not reachable), and `update` "
-                       "{version, code_version, available, command}. detail=true adds per-platform state and "
+                       "{version, code_version, available, command}. `plugin_hosts.crashing` names profiles whose plugin "
+                       "host keeps exiting (from errors.log, last 10 minutes) — reported BESIDE `health`, never folded "
+                       "into it: it cannot change `health` in either direction. detail=true adds per-platform state and "
                        "updated_at and `profiles`: model, fallback chain, toolsets, platform_toolsets and "
                        "served/parked per profile (no MCP set, no skill counts — those are their toolsets). "
                        "debug=true (admin) adds PIDs, writer PIDs, stale platform leftovers and the sources with "
@@ -100,6 +103,8 @@ def gateway(ctx, detail=False, debug=False):
                    **({"not_reachable": sorted(set(names) - set(reach))} if set(names) - set(reach) else {})},
         "update": _version_facts(gw.get("code_version")),
     }
+    if gw.get("plugin_hosts", {}).get("crashing"):
+        out["plugin_hosts"] = gw["plugin_hosts"]
     if detail or debug:
         out["platforms"]["state"] = {n: _platform_state(n, gw) for n in plats}
         # How many leftovers of dead gateway processes were hidden: a count, not raw process data, and the
@@ -238,6 +243,21 @@ def hide_stale(gw: dict, debug: bool = False) -> dict:
 
 
 def scope_gateway(gw: dict, ctx, debug: bool = False) -> dict:
+    """`_scoped_adapters`, plus the key's crashing plugin hosts reported *beside* `health` — never folded into it.
+
+    `health` is the gateway's own state and something already `down` or worse stays exactly as it is; a crash loop
+    is an additional, separate fact (`plugin_hosts.crashing`), so it can never upgrade or downgrade that field.
+    """
+    out = _scoped_adapters(gw, ctx, debug)
+    if not isinstance(out, dict):
+        return out
+    broken = plugin_hosts.crashing([n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)])
+    if broken:
+        out = {**out, "plugin_hosts": {"crashing": broken}}
+    return out
+
+
+def _scoped_adapters(gw: dict, ctx, debug: bool = False) -> dict:
     """Profile-restricted keys see only the adapters / served entries of their own profile(s).
     Profiles on the host ignore list are left out of served/parked unless debug=True; stale platform
     entries of dead gateway processes are hidden unless debug=True (restricted keys only count their own)."""

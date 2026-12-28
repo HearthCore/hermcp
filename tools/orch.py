@@ -172,7 +172,8 @@ def orchestration_overview(ctx, skills=True, plugins_exact=False, debug=False):
                       "health": gw.get("health"), "active_agents": gw.get("active_agents"),
                       "code_version": gw.get("code_version"), "attention": gw.get("attention"),
                       "served_profiles": gw.get("served_profiles"), "parked_profiles": gw.get("parked_profiles"),
-                      **{k: gw[k] for k in ("hidden_profiles", "ignored_profiles", "stale_platforms_hidden") if k in gw},
+                      **{k: gw[k] for k in ("hidden_profiles", "ignored_profiles", "stale_platforms_hidden",
+                                            "plugin_hosts") if k in gw},
                       "served_source": {"status": info["status"], "reason": info["reason"]},
                       "platforms": {**{k: {"state": v["state"], "updated_at": v["updated_at"],
                                            "writer_pid": v["writer_pid"], "stale": False,
@@ -264,7 +265,7 @@ def _agents_visible(ctx, seen_runs: set[str]) -> dict:
               "profiles in scope, not only your own; `waiting_for_approval` beneath); "
               "`agents_running` (live units the gateway reports that your key may see: chats, Kanban workers, cron "
               "jobs, API runs; an API run in `running` counts once; `agents_no_detail` = units without detail); "
-              "`attention` (counts and ids only, never text: `failed_runs_24h`, `approvals`, `failed_cron`); `next` "
+              "`attention` (counts and ids only, never text: `failed_runs_24h`, `approvals`, `failed_cron` — paused jobs excluded —, `plugin_host_crash`); `next` "
               "(the tool to open per item, only tools your key may call). A section whose toolset you lack is left "
               "out completely. Details: `runs_active`, `agents_live`, `approvals_pending`, `cron_list`. Replaces "
               "`hermes_status`, gone with no alias. `_meta=true` adds the provenance block."),
@@ -297,6 +298,8 @@ def ledger(ctx, _meta=False):
     out["verdict"] = verdict
     if verdict != "ok":
         hint("gateway")
+    if gw.get("plugin_hosts", {}).get("crashing"):
+        attention.append({"kind": "plugin_host_crash", "count": len(gw["plugin_hosts"]["crashing"])})
     # The served profiles behind the verdict: two integers, plus the names that are not reachable —
     # the same datum `profiles_list` and the Ledger page read, never another toolset's content.
     info = served_info()
@@ -375,11 +378,15 @@ def ledger(ctx, _meta=False):
 
 
 def _failed_cron(names: list[str]) -> int:
-    """Jobs whose last run failed, over the key's profiles — one read of each jobs.json, nothing else."""
+    """Jobs that failed last time AND will run again, over the key's profiles (#243): one read of each jobs.json,
+    classified by the one canonical predicate `OV.cron_currently_failing` so this counter cannot disagree with
+    `cron_list` or the workboard. A paused, disabled, completed or drifted job keeps its error in the store but is
+    not counted here."""
     total = 0
     for n in names:
         try:
-            total += len(OV.cron_summary(n).get("last_status_error") or [])
+            summary = OV.cron_summary(n)
+            total += int(summary.get("failing_current") or 0)
         except Exception:  # noqa: BLE001 - an unreadable jobs.json counts nothing
             continue
     return total

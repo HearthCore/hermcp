@@ -503,6 +503,7 @@ class HermcpOAuthProvider:
         rec = self._key_ok(a["key_id"], a["key_fp"])
         if rec is None:
             return None
+        self.keys.touch(rec.id)
         from .adapters.subscriptions import owner_fingerprint
         return Principal(rec.id, f"{rec.name} (oauth)", rec.scopes, key_fingerprint=owner_fingerprint(rec.hash))
 
