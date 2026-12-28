@@ -109,6 +109,82 @@ Verification scope: `tests/test_workstream_lineage.py` (nested chains, decomposi
 
 Preserve all #125 authorization, key-generation/revocation, expiry, retry/admission, signature, SSRF/pinned-transport and privacy invariants. `hermes.run.settled` is unchanged. For all three slices, verify exact selector/filter rejection, nonmatching-event exclusion, delivery-time authorization/revocation, unsubscribe/expiry, stable retry identity, no duplicate emission and absence of forbidden text. Session tests cover automatic Kanban-return turns. Approval events are notifications only and never approve/execute. Kanban tests cover only exact card transitions/comments, with no board-wide stream, and the call site's own tests cover the ingestion: every new kernel row reaching the producer once, the landed/prior status facts (including a row that did not move the card), the comment-id resolution, a failing row retried and stepped over after its budget, a second pass appending nothing, and the existing Run Watcher tick being what drives it. Full acceptance, independent QA and any live-client smoke test remain per issues #130–#132 and their downstream review; this document is not evidence that slices or live behavior exist.
 
+## Logical session return channel (#263)
+
+`hermes.session.updated` is an opt-in webhook event. Subscribe once with
+`{profile, session_id}` for the exact logical session, or with
+`{profile, workflow_session_id}` for the same root plus direct worker controls.
+The typed selector kinds are `logical_session` and `workflow_session`. Use the
+original native ID of the compression chain for either form and for refresh and
+unsubscribe. The subscription ID remains stable across compaction.
+
+- Root events include approval and clarification lifecycle transitions, settled
+  turns, and terminal or lost runs with an exact owned watch and proven native
+  session binding. A loss reports `watch_expired` or
+  `gateway_status_unavailable`. Approval decisions use the existing enum.
+- The subscribe result includes `session` with `root_session_id`,
+  `current_session_id` and `compression_hops`. Each event has the same
+  fields as of observation, plus `source_session_id`, `source_event`,
+  `status`, `relationship` and the relevant request, turn or run ID.
+  The next observed event or a subscription refresh exposes a newly verified
+  tip. A session with no observed events during rotation emits no idle notification.
+- The profile's native SQLite lineage must prove each compression hop and the
+  immediate worker relationship. Unreadable state, competing continuations,
+  branches, resets, and unproven relationships stop forwarding to that root.
+  A Named Bot Chat can be a root through its native session ID. Its verified
+  spawned workers can send Approval and Clarify through the workflow selector.
+  Chat-to-chat traffic, chat-adopted worker transcripts, nested workers, and
+  ordinary worker Turn and Run completion stay outside that route.
+- The callback requires current Inbox, Sessions and profile access. Approval and
+  Clarify callbacks each require their respective current scope. A run callback
+  also requires the same key's exact watch. Current lineage and permissions are
+  checked again at delivery. Event data carries identifiers and fixed states.
+  Use the existing control and read tools for details and decisions.
+- The existing Ledger and outbox provide signed at-least-once delivery with stable
+  event IDs. A new endpoint subscription queues its newest 200 retained projections.
+  Initial attempts follow persistent Ledger order and retries can arrive later.
+  Refresh and restart reuse delivery state. Retention and key or callback
+  rotation follow the existing outbox policies. Clients deduplicate by
+  `eventId` and keep the greatest verified `compression_hops` observed for
+  the root. Catch-up covers observations made by this producer. Cursor-based
+  replay is unavailable.
+- The lightweight turn emitter supplies exact turn events and can project them
+  to the logical root. The live central Inbox policy must advertise MCP Events
+  opt-in, and the emitter's current profile home must match the native profile
+  store derived from that same installation. The emitter uses its existing
+  roster, ignore-list and full-plugin checks. A legacy policy without the opt-in
+  continues to supply exact turn events.
+
+### Native evidence and coverage
+
+The merged #169/#172 path binds explicit workstream members and projects their
+events. The merged #177 S6b path persists gateway-proven run session bindings.
+S6c membership and continuity projection were excluded from merged PR #196.
+This channel reuses the S6 native reader and the existing per-event producers
+and retains verified run-to-session evidence on ordinary owned watches as well.
+Issue #222 tracks friendly worker-label resolution separately. [S6b PR](https://github.com/HearthCore/hermcp/pull/196)
+· [Named Bot Chat lookup issue](https://github.com/HearthCore/hermcp/issues/222)
+
+At Hermes commit `d946607cac6e7b23ddd1e4d1103f359b5ca72ecc`, subagent
+reservation persists `_delegate_from` and the matching parent session ID.
+The gateway's terminal subagent notice uses progress outcome data. The REST
+run projection exposes the admission run and its pending controls. Neither
+of those surfaces identifies a worker failure as blocking a particular parent
+return. The workflow channel forwards a worker interaction when a source
+producer supplies the exact worker session. A child prompt that Hermes exposes
+only under its parent appears on that parent's existing route. Native
+`delegate_task` workers have the `clarify` tool excluded. The route covers
+exact worker clarification events if a supported producer supplies them. The
+approval producer also requires a native request ID, which some hook paths lack.
+[Subagent reservation](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/agent/subagents/child_run.py)
+· [Subagent toolsets](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/agent/subagents/toolsets.py)
+· [Gateway progress](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/gateway/run_turn_progress.py)
+· [REST run projection](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/gateway/platforms/api_server_authority_runs.py)
+
+Kanban retains the existing exact card status and comment lifecycle. The board
+review approval advances card status, and the sources checked did not expose a
+verified link between an agent control request and its card. [Board lifecycle](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/hermes_cli/kanban_db.py)
+
 ## Local lifecycle subscriptions (#191, #194)
 
 Two event families describe observations of the installation exposed by this endpoint. Both require an unrestricted administrative key with `status` and `inbox` access; the existing signed durable outbox, expiry, retry, revocation and callback challenge remain unchanged. No raw PID, boot identifier, command arguments, update logs or credentials are delivered.

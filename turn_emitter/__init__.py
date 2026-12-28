@@ -102,6 +102,15 @@ def _eligible_policy(profile: str, home: Path):
         raise _Refused("profile is not served by the central gateway")
     if _full_plugin_enabled(home):
         raise _Refused("this profile also loads full hermcp")
+    if policy.mcp_events:
+        from hermcp.adapters.context_telemetry import session_db_path
+
+        # Only the current profile's native database in the central installation can prove this route.
+        path = session_db_path(policy, profile)
+        try:
+            policy.mcp_events = path is not None and live.resolve() == path.parent
+        except (OSError, RuntimeError):
+            policy.mcp_events = False
     return policy
 
 

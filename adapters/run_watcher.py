@@ -139,7 +139,8 @@ class RunWatcher:
                 self._nf[rid] = (n, first)
                 if n >= LOST_AFTER_404S and now - first >= LOST_MIN_SPAN:
                     emitted += self._emit(box, w, "run_lost", "Run is no longer known to the gateway "
-                                          "(status expired or the gateway lost it).", "run_lost", "warning")
+                                          "(status expired or the gateway lost it).", "run_lost", "warning",
+                                          session_return_status=True)
                     self._close_approvals(box, w, "expired", "the run was lost by the gateway")
                     self._finish(box, w, "lost")
                 else:
@@ -177,6 +178,14 @@ class RunWatcher:
             log.debug("session observation failed", exc_info=True)
 
         self._note_activity(box, w["run_id"], status, st)
+        report_session = False
+        if self.settings.mcp_events:
+            try:
+                from . import session_return
+
+                report_session = session_return.observe_watch(box, w, st)
+            except Exception:  # noqa: BLE001 - optional session proof must not stop the watcher
+                log.debug("watched session proof unavailable")
         try:
             # Clarifications (#205): requested on first sight, terminal when the prompt leaves the
             # run's pending_controls (answered natively, skipped, timed out, run ended). Ids only.
@@ -212,7 +221,8 @@ class RunWatcher:
             out = st.get("output")
             n = len(out) if isinstance(out, str) else 0
             e = self._emit(box, w, "run_finished", f"Run finished ({n} characters of output). "
-                           "Read it with chat_run_status.", "run_finished", "info", session_id=sid, context_snapshot=context_snapshot)
+                           "Read it with chat_run_status.", "run_finished", "info", session_id=sid,
+                           context_snapshot=context_snapshot, session_return_status=report_session)
             self._close_approvals(box, w, "expired", "the run finished without the approval being answered")
             self._finish(box, w, status)
             return e
@@ -224,7 +234,7 @@ class RunWatcher:
             produced = len(out) if isinstance(out, str) else 0
             if status == "cancelled":
                 e = self._emit(box, w, "run_cancelled", f"Run was cancelled{why}.", "run_cancelled", "info",
-                               session_id=sid, context_snapshot=context_snapshot)
+                               session_id=sid, context_snapshot=context_snapshot, session_return_status=report_session)
             elif status == "interrupted" and produced:
                 # Its own class, not a real failure: the gateway only marks a run `interrupted` when it was
                 # stopped by a gateway/process shutdown, and this one had already produced output. It stays
@@ -232,7 +242,7 @@ class RunWatcher:
                 e = self._emit(box, w, "run_interrupted",
                                f"Run was interrupted by a restart{why} after producing {produced} characters of "
                                "output — read it with chat_run_status.", "run_interrupted", "warning",
-                               session_id=sid, context_snapshot=context_snapshot)
+                               session_id=sid, context_snapshot=context_snapshot, session_return_status=report_session)
             else:
                 head = "Run was interrupted" if status == "interrupted" else "Run failed"
                 if status == "interrupted":
@@ -240,7 +250,7 @@ class RunWatcher:
                 # keep the whole summary within the documented error budget (prefix + 200 chars)
                 err = err[:MAX_ERROR - max(0, len(head) - len("Run failed"))]
                 e = self._emit(box, w, "run_failed", f"{head}: {err}" if err else f"{head}.", "run_failed", "error",
-                               session_id=sid, context_snapshot=context_snapshot)
+                               session_id=sid, context_snapshot=context_snapshot, session_return_status=report_session)
             self._close_approvals(box, w, "expired", f"the run ended ({status}) without the approval being answered")
             self._finish(box, w, status)
             return e

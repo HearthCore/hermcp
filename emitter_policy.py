@@ -21,6 +21,7 @@ from types import SimpleNamespace
 SCHEMA = 1
 FILE_NAME = "turn_emitter_policy.json"
 _TOP_KEYS = frozenset({"schema", "service_pid", "service_starttime", "inbox_path", "settings", "profiles_ignore"})
+_MCP_EVENTS_KEY = "mcp_events"
 _SETTING_KEYS = {  # name -> (type, is_float); mirrors the Settings fields that Inbox is built from
     "inbox_max_events": (int, False),
     "inbox_retention_days": (float, True),
@@ -69,6 +70,8 @@ def publish(settings, *, pid: int | None = None) -> Path:
         "settings": {name: getattr(settings, name) for name in _SETTING_KEYS},
         "profiles_ignore": sorted(str(p) for p in settings.profiles_ignore),
     }
+    if settings.mcp_events and settings.inbox_watcher:
+        body[_MCP_EVENTS_KEY] = True
     target = data / FILE_NAME
     tmp = data / f".{FILE_NAME}.{pid}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -111,18 +114,26 @@ def read_authoritative(data_dir: Path) -> SimpleNamespace:
         raise PolicyError("central policy missing") from exc
     except (OSError, ValueError) as exc:
         raise PolicyError("central policy unreadable") from exc
-    if not isinstance(raw, dict) or set(raw) != _TOP_KEYS or raw.get("schema") != SCHEMA:
+    if (not isinstance(raw, dict) or not _TOP_KEYS <= raw.keys() <= _TOP_KEYS | {_MCP_EVENTS_KEY}
+            or raw.get("schema") != SCHEMA):
         raise PolicyError("central policy shape invalid")
+    mcp_events = raw.get(_MCP_EVENTS_KEY, False)
+    if type(mcp_events) is not bool:
+        raise PolicyError("central MCP Events opt-in invalid")
     pid, started = raw["service_pid"], raw["service_starttime"]
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         raise PolicyError("central policy pid invalid")
     if isinstance(started, bool) or not isinstance(started, int) or process_starttime(pid) != started:
         raise PolicyError("central service not alive or pid reused")
-    expected = Path(data_dir).absolute() / "inbox.db"
+    data = Path(data_dir).absolute()
+    expected = data / "inbox.db"
     if not isinstance(raw["inbox_path"], str) or Path(raw["inbox_path"]) != expected:
         raise PolicyError("central policy inbox path differs")
     ignore = raw["profiles_ignore"]
     if not isinstance(ignore, list) or not all(isinstance(p, str) for p in ignore):
         raise PolicyError("central policy ignore list invalid")
     values = _settings_from(raw["settings"])
-    return SimpleNamespace(data=Path(data_dir), profiles_ignore=frozenset(ignore), **values)
+    # Derive the lookup root from the already-checked central Inbox. The policy carries no path override.
+    native_root = data.parent.parent if data.parts[-2:] == ("plugin-data", "hermcp") else None
+    return SimpleNamespace(data=Path(data_dir), profiles_ignore=frozenset(ignore),
+                           mcp_events=mcp_events and native_root is not None, hermes_home=native_root, **values)

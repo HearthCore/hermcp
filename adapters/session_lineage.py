@@ -63,6 +63,7 @@ class SessionRow:
     started_at: float
     markers: dict = field(default_factory=dict)
     config_ok: bool = True
+    chat_adopted: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,37 +77,37 @@ class Lineage:
     detail: str = ""
 
 
-def open_readonly(db_path: "str | Path") -> Optional[sqlite3.Connection]:
+def open_readonly(db_path: "str | Path", *, timeout: float = 5) -> Optional[sqlite3.Connection]:
     """A read-only connection to one profile's state.db, or None when it cannot be opened (fail closed)."""
     path = Path(db_path)
     if not path.is_file():
         return None
     try:
-        con = sqlite3.connect(f"file:{quote(str(path.resolve()))}?mode=ro", uri=True, timeout=5)
+        con = sqlite3.connect(f"file:{quote(str(path.resolve()))}?mode=ro", uri=True, timeout=timeout)
     except sqlite3.Error:
         return None
     con.row_factory = sqlite3.Row
     return con
 
 
-def _markers(raw) -> tuple[dict, bool]:
+def _markers(raw) -> tuple[dict, bool, bool]:
     if raw is None or raw == "":
-        return {}, True
+        return {}, True, False
     try:
         config = json.loads(raw)
     except (TypeError, ValueError):
-        return {}, False
+        return {}, False, False
     if not isinstance(config, dict):
-        return {}, False
+        return {}, False, False
     out = {}
     for key in MARKERS:
         value = config.get(key)
         if key not in config:
             continue
         if not isinstance(value, str) or not value or value != value.strip():
-            return {}, False
+            return {}, False, False
         out[key] = value
-    return out, True
+    return out, True, bool(config.get("_chat_adopted"))
 
 
 def read_row(con: sqlite3.Connection, session_id: str) -> Optional[SessionRow]:
@@ -117,7 +118,7 @@ def read_row(con: sqlite3.Connection, session_id: str) -> Optional[SessionRow]:
     ).fetchone()
     if row is None:
         return None
-    markers, config_ok = _markers(row["model_config"])
+    markers, config_ok, chat_adopted = _markers(row["model_config"])
     parent = row["parent_session_id"]
     return SessionRow(
         session_id=row["id"],
@@ -127,6 +128,7 @@ def read_row(con: sqlite3.Connection, session_id: str) -> Optional[SessionRow]:
         started_at=float(row["started_at"] or 0.0),
         markers=markers,
         config_ok=config_ok,
+        chat_adopted=chat_adopted,
     )
 
 
@@ -226,6 +228,73 @@ def _resolve(con: sqlite3.Connection, member: str) -> Lineage:
             return Lineage(UNREADABLE, member, detail="child model_config unreadable")
         delegates.extend(k.session_id for k in kids if is_delegate_child(k, segment))
     return Lineage(OK, member, tuple(segments), tuple(delegates))
+
+
+def _logical_session(con: sqlite3.Connection, session_id: str) -> Lineage | None:
+    """Find the start of this compression chain, then prove it is unique forwards."""
+    row = read_row(con, session_id)
+    seen = set()
+    while row and row.config_ok and row.session_id not in seen and len(seen) < MAX_HOPS:
+        seen.add(row.session_id)
+        if row.source == "tool":
+            return None
+        if not row.parent_session_id or row.parent_session_id in row.markers.values():
+            break
+        parent = read_row(con, row.parent_session_id)
+        if parent is None or not parent.config_ok:
+            return None
+        if not is_compression_child(row, parent):
+            # A contradictory marker on a compression edge is ambiguous, not a new root.
+            if parent.end_reason == "compression":
+                return None
+            break
+        row = parent
+    else:
+        return None
+    lineage = _resolve(con, row.session_id)
+    if lineage.status != OK or session_id not in lineage.segments:
+        return None
+    # Native rotation can end the predecessor before publishing its successor.
+    # An ended compression segment is not a verified current session.
+    tip = read_row(con, lineage.segments[-1])
+    return lineage if tip.end_reason != "compression" else None
+
+
+def resolve_return(db_path: Path, session_id: str, *, include_parent: bool = False
+                   ) -> tuple[Lineage | None, Lineage | None]:
+    """Resolve the source's logical session and optionally its one proven direct delegator.
+
+    Both proofs come from the same native snapshot. Never walk delegation recursively.
+    """
+    con = open_readonly(db_path, timeout=0.1)
+    if con is None:
+        return None, None
+    try:
+        con.execute("BEGIN")
+        leaf = _logical_session(con, session_id)
+        if leaf is None or not include_parent:
+            return leaf, None
+        row = read_row(con, leaf.member)
+        parent_id = row.parent_session_id
+        if not parent_id or not is_delegate_child(row, parent_id):
+            return leaf, None
+        # A user can adopt a worker transcript as a chat while its original lineage marker remains.
+        if any(read_row(con, sid).chat_adopted for sid in leaf.segments):
+            return leaf, None
+        parent = _logical_session(con, parent_id)
+        if (parent is None or leaf.member not in parent.delegates or set(leaf.segments) & set(parent.segments)):
+            return leaf, None
+        # The workflow root must own the conversation. A delegated parent handles its own children.
+        # This also rejects delegate cycles without following another delegate edge.
+        parent_root, parent_segment = read_row(con, parent.member), read_row(con, parent_id)
+        if ("_delegate_from" in parent_root.markers
+                and not (parent_root.chat_adopted or parent_segment.chat_adopted)):
+            return leaf, None
+        return leaf, parent
+    except (sqlite3.Error, TypeError, ValueError, OverflowError):
+        return None, None
+    finally:
+        con.close()
 
 
 # -- run-to-member association (S6b) ---------------------------------------------------------------------------
