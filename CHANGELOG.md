@@ -8,21 +8,21 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ### Added
 
-- **`hermes_guide` and MCP prompts** ([#239](https://github.com/HearthCore/hermcp/issues/239), [`727d908`](https://github.com/HearthCore/hermcp/commit/727d908), [#253](https://github.com/HearthCore/hermcp/pull/253)): ordered steps per
+- **`hermes_guide` and MCP prompts** ([#239](https://github.com/HearthCore/hermcp/issues/239), [`727d908`](https://github.com/HearthCore/hermcp/commit/727d908), [#253](https://github.com/HearthCore/hermcp/pull/253), [#256](https://github.com/HearthCore/hermcp/pull/256)): ordered steps per
   workflow (delegate, kanban, watch, decide, resume, schedule, operate), filtered to what the key may run, with the
   parameters of unlisted tools so `hermes_call` needs no search first. The same workflows are offered as prompts
   (`prompts/list`, `prompts/get`). Guide calls are audited. The guide grants nothing.
 - **Crashing plugin hosts are reported** ([#242](https://github.com/HearthCore/hermcp/issues/242), [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [`3b58299`](https://github.com/HearthCore/hermcp/commit/3b58299),
-  [#248](https://github.com/HearthCore/hermcp/pull/248)): when a profile's plugin host exits three times or more within 10 minutes (read from Hermes'
+  [`d1a5546`](https://github.com/HearthCore/hermcp/commit/d1a5546), [#248](https://github.com/HearthCore/hermcp/pull/248), [#256](https://github.com/HearthCore/hermcp/pull/256)): when a profile's plugin host exits three times or more within 10 minutes (read from Hermes'
   `errors.log`), `gateway.plugin_hosts.crashing` names the profiles in the key's scope and `ledger.attention` counts
   them as `plugin_host_crash`. Such a loop turns an `ok` `health`, and with it the `ledger` verdict, into `degraded`;
   a `down` verdict stays `down`.
-- **Workboard: health and failures** ([#244](https://github.com/HearthCore/hermcp/issues/244), [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [#248](https://github.com/HearthCore/hermcp/pull/248)): a health line, failed
+- **Workboard: health and failures** ([#244](https://github.com/HearthCore/hermcp/issues/244), [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [#248](https://github.com/HearthCore/hermcp/pull/248), [#256](https://github.com/HearthCore/hermcp/pull/256)): a health line, failed
   cron jobs and runs, rows that open for details, and a note naming the profiles the view leaves out.
 
 ### Changed
 
-- **The directly listed tools are chosen by use** ([#239](https://github.com/HearthCore/hermcp/issues/239), [`727d908`](https://github.com/HearthCore/hermcp/commit/727d908), [#253](https://github.com/HearthCore/hermcp/pull/253)): 48
+- **The directly listed tools are chosen by use** ([#239](https://github.com/HearthCore/hermcp/issues/239), [`727d908`](https://github.com/HearthCore/hermcp/commit/727d908), [#253](https://github.com/HearthCore/hermcp/pull/253), [#256](https://github.com/HearthCore/hermcp/pull/256)): 48
   including `hermes_guide`. Newly listed: `chat_run_cancel`, `chat_run_steer`, `clarify_answer`, `clients_overview`,
   `cron_run_output`, `cron_runs`, `kanban_comment`, `kanban_log`, `kanban_show`, `kanban_unblock`,
   `session_card_set`, `session_cards_list`, `sessions_get`. No longer listed, still callable through `hermes_call`
@@ -30,20 +30,20 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
   `keys_list`, `memory_status`, `models_set`, `provider_auth_start`, `providers_add`, `providers_list`. No admin
   tool is listed. Refresh the client's tool discovery after upgrading; key scopes are unchanged.
 - **`tools_list` answers with data and defaults to `api_server`** (was `cli`) ([`727d908`](https://github.com/HearthCore/hermcp/commit/727d908),
-  [#253](https://github.com/HearthCore/hermcp/pull/253)): `toolsets` (name, label, enabled, source) and `mcp_servers` instead of the CLI's text. The text
+  [#253](https://github.com/HearthCore/hermcp/pull/253), [#256](https://github.com/HearthCore/hermcp/pull/256)): `toolsets` (name, label, enabled, source) and `mcp_servers` instead of the CLI's text. The text
   is returned only when it cannot be parsed.
-- **Connector sign-in pages use the GDev login look** ([`3e288e9`](https://github.com/HearthCore/hermcp/commit/3e288e9), [#241](https://github.com/HearthCore/hermcp/pull/241)): the OAuth consent
+- **Connector sign-in pages use the GDev login look** ([`3e288e9`](https://github.com/HearthCore/hermcp/commit/3e288e9), [#241](https://github.com/HearthCore/hermcp/pull/241), [#256](https://github.com/HearthCore/hermcp/pull/256)): the OAuth consent
   page with its OIDC button, the OIDC consent step and its error page were unstyled browser HTML. Forms, checks and
   permissions are unchanged; the CSP of the OIDC pages now also allows the inline stylesheet.
 
 ### Fixed
 
 - **Paused, disabled, completed and drifted entries no longer count as failed or active** ([#243](https://github.com/HearthCore/hermcp/issues/243),
-  [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [`3b58299`](https://github.com/HearthCore/hermcp/commit/3b58299), [#248](https://github.com/HearthCore/hermcp/pull/248)): `ledger` `failed_cron`,
+  [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [`3b58299`](https://github.com/HearthCore/hermcp/commit/3b58299), [#248](https://github.com/HearthCore/hermcp/pull/248), [#256](https://github.com/HearthCore/hermcp/pull/256)): `ledger` `failed_cron`,
   `cron_list view=summary` and `plugins_list view=summary`, all through one rule (enabled **and** a state that still
   schedules). A job whose last run failed stays visible and is counted as `failing_last_run_historical` when it will
   not run again.
-- **`last_used` of a key stays current** ([#245](https://github.com/HearthCore/hermcp/issues/245), [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [#248](https://github.com/HearthCore/hermcp/pull/248)): OAuth access
+- **`last_used` of a key stays current** ([#245](https://github.com/HearthCore/hermcp/issues/245), [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [#248](https://github.com/HearthCore/hermcp/pull/248), [#256](https://github.com/HearthCore/hermcp/pull/256)): OAuth access
   tokens update it, and the write throttle is per key.
 
 ### Documentation
