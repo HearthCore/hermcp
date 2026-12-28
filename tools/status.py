@@ -64,12 +64,12 @@ def _version_facts(code_version=None) -> dict:
 
 @reg.tool("gateway", toolset="status", core=True, profile_aware=True, suppress_meta=True,
           description=("The Hermes gateway in one call: `state` and `health` (ok or degraded, from the platforms the "
-                       "running gateway reports; leftovers of dead processes never count), `platforms` "
+                       "running gateway reports and from plugin host crash loops; leftovers of dead processes never count), `platforms` "
                        "{connected, total} with `attention` naming only the platforms that need action, `served` "
                        "{reachable, total} profiles (all names when some are not reachable), and `update` "
                        "{version, code_version, available, command}. `plugin_hosts.crashing` names profiles whose plugin "
-                       "host keeps exiting (from errors.log, last 10 minutes) — reported BESIDE `health`, never folded "
-                       "into it: it cannot change `health` in either direction. detail=true adds per-platform state and "
+                       "host keeps exiting (from errors.log, last 10 minutes); such a loop turns an `ok` `health` into "
+                       "`degraded`. detail=true adds per-platform state and "
                        "updated_at and `profiles`: model, fallback chain, toolsets, platform_toolsets and "
                        "served/parked per profile (no MCP set, no skill counts — those are their toolsets). "
                        "debug=true (admin) adds PIDs, writer PIDs, stale platform leftovers and the sources with "
@@ -243,10 +243,8 @@ def hide_stale(gw: dict, debug: bool = False) -> dict:
 
 
 def scope_gateway(gw: dict, ctx, debug: bool = False) -> dict:
-    """`_scoped_adapters`, plus the key's crashing plugin hosts reported *beside* `health` — never folded into it.
-
-    `health` is the gateway's own state and something already `down` or worse stays exactly as it is; a crash loop
-    is an additional, separate fact (`plugin_hosts.crashing`), so it can never upgrade or downgrade that field.
+    """`_scoped_adapters`, plus the key's crashing plugin hosts: named in `plugin_hosts.crashing`, and an `ok`
+    `health` becomes `degraded` (#242). Only `ok` is rewritten, so anything already worse stays as it is.
     """
     out = _scoped_adapters(gw, ctx, debug)
     if not isinstance(out, dict):
@@ -254,6 +252,8 @@ def scope_gateway(gw: dict, ctx, debug: bool = False) -> dict:
     broken = plugin_hosts.crashing([n for n in list_profile_names() if ctx.principal.scopes.profile_allowed(n)])
     if broken:
         out = {**out, "plugin_hosts": {"crashing": broken}}
+        if out.get("health") == "ok":
+            out["health"] = "degraded"
     return out
 
 

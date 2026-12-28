@@ -79,7 +79,8 @@ flagged `config_disabled`, never as a problem. The file is read-only for H.E.R.M
 
 A plugin host that keeps exiting leaves no trace in that file, so it is read from the tail of Hermes' `logs/errors.log`:
 three or more exits of one profile's host within 10 minutes put the profile into `gateway.plugin_hosts.crashing` and
-count as `plugin_host_crash` in `ledger.attention`, both limited to the key's profiles. Only profile names and counts
+count as `plugin_host_crash` in `ledger.attention`, both limited to the key's profiles. Such a loop also turns an `ok`
+`health` (and the `ledger` verdict) into `degraded`; a `down` verdict stays `down`. Only profile names and counts
 are returned, never log text.
 
 `profiles_list` separates profiles by what the running gateway actually serves (`served_profiles` in

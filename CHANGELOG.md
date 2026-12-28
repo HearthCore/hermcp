@@ -15,7 +15,8 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 - **Crashing plugin hosts are reported** ([#242](https://github.com/HearthCore/hermcp/issues/242), [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [`3b58299`](https://github.com/HearthCore/hermcp/commit/3b58299),
   [#248](https://github.com/HearthCore/hermcp/pull/248)): when a profile's plugin host exits three times or more within 10 minutes (read from Hermes'
   `errors.log`), `gateway.plugin_hosts.crashing` names the profiles in the key's scope and `ledger.attention` counts
-  them as `plugin_host_crash`. The signal is reported beside `health` and does not change it.
+  them as `plugin_host_crash`. Such a loop turns an `ok` `health`, and with it the `ledger` verdict, into `degraded`;
+  a `down` verdict stays `down`.
 - **Workboard: health and failures** ([#244](https://github.com/HearthCore/hermcp/issues/244), [`bb2151e`](https://github.com/HearthCore/hermcp/commit/bb2151e), [#248](https://github.com/HearthCore/hermcp/pull/248)): a health line, failed
   cron jobs and runs, rows that open for details, and a note naming the profiles the view leaves out.
 

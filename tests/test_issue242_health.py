@@ -37,8 +37,8 @@ def test_no_log_reports_nothing(home):
     assert plugin_hosts.crashing(["default"]) == []
 
 
-def test_a_crash_loop_is_reported_beside_health_not_inside_it(make, home):  # noqa: F811
-    """#242 with #248-1/#248-2: the crash signal is its own field, beside `health`, which it never rewrites."""
+def test_a_crash_loop_degrades_health_within_the_key_scope(make, home):  # noqa: F811
+    """#242: a crash loop names the profile and degrades health and the verdict, only for keys that see it."""
     (home / "profiles" / "other").mkdir(parents=True)
     (home / "gateway_state.json").write_text(json.dumps(
         {"gateway_state": "running", "pid": __import__("os").getpid(), "platforms": {}, "served_profiles": ["default", "other"]}))
@@ -50,7 +50,7 @@ def test_a_crash_loop_is_reported_beside_health_not_inside_it(make, home):  # no
     digest = app.mcp(admin, "ledger", {})["result"]
     assert {"kind": "plugin_host_crash", "count": 1} in digest["attention"]
     gw = app.mcp(admin, "gateway", {})["result"]
-    assert gw["health"] == "ok", "a crash loop must not rewrite the gateway's own health"
+    assert gw["health"] == "degraded" and digest["verdict"] == "degraded"
     assert gw["plugin_hosts"] == {"crashing": ["other"]}
 
     _, mine = app.key("mine", access="read", profiles=["default"])
