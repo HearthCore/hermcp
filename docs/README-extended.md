@@ -53,8 +53,8 @@ Hermes install from there — including from a phone, including OAuth logins for
 > **Status: 0.1.0.** All four build phases are implemented and covered by tests.
 >
 > <!-- tool-counts:readme-status -->
-> Today's catalog is **150 tools** — 146 in 18 toolsets plus 4 meta tools — of which
-> **46 are advertised in `tools/list`** (a key sees only what its scopes and opt-in flags allow);
+> Today's catalog is **154 tools** — 149 in 18 toolsets plus 5 meta tools — of which
+> **48 are advertised in `tools/list`** (a key sees only what its scopes and opt-in flags allow);
 > the rest is reachable through `hermes_search_tools` → `hermes_describe_tool` → `hermes_call`.
 > <!-- /tool-counts:readme-status -->
 >
@@ -77,7 +77,7 @@ selftest` against a live install. Each row links to the section that documents i
 
 | Feature | What you get | Where |
 |---|---|---|
-| <!-- tool-counts:readme-features-tools -->150 tools, 18 toolsets<!-- /tool-counts:readme-features-tools --> | Full Hermes control surface behind one `/mcp` endpoint; <!-- tool-counts:readme-features-advertised -->46 advertised<!-- /tool-counts:readme-features-advertised -->, the rest through `hermes_search_tools` | [Tool surface](../docs/tool-surface.md) |
+| <!-- tool-counts:readme-features-tools -->154 tools, 18 toolsets<!-- /tool-counts:readme-features-tools --> | Full Hermes control surface behind one `/mcp` endpoint; <!-- tool-counts:readme-features-advertised -->48 advertised<!-- /tool-counts:readme-features-advertised -->, the rest through `hermes_search_tools` | [Tool surface](../docs/tool-surface.md) |
 | Trusted proxies | `HERMCP_TRUSTED_PROXIES`: forwarding headers (`X-Forwarded-For`/`Forwarded`/`X-Real-IP`/`-Proto`/`-Host`) are believed only from a configured proxy, read right to left; otherwise ignored entirely | [Reverse proxy](../docs/deployment.md#trusted-proxies--the-only-place-forwarding-headers-are-believed) |
 | Per-key scopes | `access` + `toolsets` + `profiles` + explicit flags (`approvals`, `secrets_write`, `dangerous`, `inbox_push`, `approvals_always`); hidden tools never appear in `tools/list` | [Keys and scopes](../docs/keys-and-scopes.md) |
 | Profile-bound keys | A key limited to one profile; global/admin tools and every indirect path (kanban, sessions, cron, skills, logs, approvals, inbox) closed | [Profile-bound keys](../docs/profile-bound-keys.md) |
@@ -94,7 +94,7 @@ selftest` against a live install. Each row links to the section that documents i
 | Per-profile api_server keys | `profile-keys status / setup / rotate`, never printing a key | [Per-profile api_server keys](../docs/profile-keys.md) |
 | Output redaction | Every result and audit line redacted centrally; write tools return changes, never values | [Output redaction](../docs/tool-surface.md#output-redaction) |
 | Single instance + lifecycle | `flock`-guarded single server, `status`, `stop`, `install-service`, self-restart, auto-restart after a Hermes update | [Single instance](../docs/install.md#single-instance) |
-| Dashboard control | `dashboard_status` / `dashboard_restart` find and restart exactly the running dashboard | [Dashboard control](../docs/dashboard-control.md) |
+| Dashboard control | `dashboard_status` / `dashboard_restart` (deprecated, reachable through `hermes_call`) for hosts that still run a standalone dashboard | [Dashboard control](../docs/dashboard-control.md) |
 | Ledger page (opt-in) | Read-only situation page on hermcp's own port, terminal-styled and with a real navigation: `~/attention` (KPI strip, open approvals, open failures, gateway), `~/sessions`, `~/runs` (incl. settled failures and the approval history with its decision protocol), `~/cron`, `~/gateway`, and `/ledger/session/<id>` for one session wide; the attention panel collapses to a single `✓ zero active interruptions` line when nothing is open, and every entry offers "✦ Ask Claude" — a plain link that opens Claude with a prepared question (ids only, details read via the tools). The view lives in the URL (`?peek=kind:id`, filters, page, expanded lists), so every state is a shareable link and back/forward works. Every row opens a small detail pop-up; no write path anywhere, deep links into the Desktop/Web app, own stylesheet and fonts (no external request). Growing lists on the start page show a server-side window (default 10, `HERMCP_LEDGER_*_LIMIT`) with “Mehr anzeigen” | [Ledger](../docs/ledger.md) |
 | Audit | Append-only JSONL with key id, tool, profile, duration, outcome | [Keys and scopes](../docs/keys-and-scopes.md) |
 
@@ -170,7 +170,7 @@ Everything else — `serve`, `status`, `stop`, `install-service`, `selftest`, `d
 ## Tool surface
 
 <!-- tool-counts:readme-surface -->
-**150 tools — 146 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly.**
+**154 tools — 149 in 18 toolsets plus 5 meta tools — of which 48 are advertised directly.**
 <!-- /tool-counts:readme-surface --> Models (and especially voice modes) degrade
 with huge tool lists, so the long tail is reachable through three meta tools:
 
@@ -225,7 +225,7 @@ keys, and rotate them.
 
 For current priorities see the [main README roadmap](../README.md#roadmap).
 
-- [x] Key store, scopes, audit, meta tools, <!-- tool-counts:readme-roadmap -->146 tools across 18 toolsets<!-- /tool-counts:readme-roadmap -->
+- [x] Key store, scopes, audit, meta tools, <!-- tool-counts:readme-roadmap -->149 tools across 18 toolsets<!-- /tool-counts:readme-roadmap -->
 - [x] Single-instance lock, systemd migration path, status/stop/install-service
 - [x] Remote provider OAuth (device code / paste-back), write-only secrets
 - [x] OAuth 2.1 authorization server for Claude.ai custom connectors (persistent hashed tokens)

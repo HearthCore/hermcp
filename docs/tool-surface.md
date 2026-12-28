@@ -57,7 +57,7 @@ the same task; check `kanban_show` before retrying an uncertain outcome.
 `ledger` is the level-0 entry point (it replaced `hermes_status` in issue #152; no alias): one call,
 well under 1 KB with `verdict`, `running` (the runs still going that the key may see — every key's runs
 on the profiles in scope, not only its own; `runs_active own_only=true` narrows), `attention` (counts and ids only:
-failed runs of the last 24 h, approvals waiting, failed cron jobs) and a `next` list that names the
+failed runs of the last 24 h, approvals waiting, failed cron jobs that will run again, crashing plugin hosts) and a `next` list that names the
 tool to open. A section whose toolset the key does not hold is left out completely — `running`
 included without `inbox` — and `next` only names tools the key can really call. `_meta` is opt-in on
 this tool (`_meta=true`). Information is layered: `ledger` → lists (`inbox_poll`, `runs_active`,
@@ -76,6 +76,11 @@ leftovers are neither listed nor counted as `adapters_stale`. The views carry on
 `stale_reason`, `updated_at`) and per profile under `adapters_stale`. Platforms disabled in config
 (`gateway.platforms.<n>.enabled: false` or `<n>`, `<n>-platform`, `platforms/<n>` in `plugins.disabled`) are
 flagged `config_disabled`, never as a problem. The file is read-only for H.E.R.MCP.
+
+A plugin host that keeps exiting leaves no trace in that file, so it is read from the tail of Hermes' `logs/errors.log`:
+three or more exits of one profile's host within 10 minutes put the profile into `gateway.plugin_hosts.crashing` and
+count as `plugin_host_crash` in `ledger.attention`, both limited to the key's profiles. Only profile names and counts
+are returned, never log text.
 
 `profiles_list` separates profiles by what the running gateway actually serves (`served_profiles` in
 `gateway_state.json`, read-only, trusted only while the gateway pid is alive). Each profile has
