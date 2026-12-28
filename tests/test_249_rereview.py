@@ -36,7 +36,7 @@ class FakeEnv(D.Env):
     def pid_is_gateway(self, pid, head=None):
         return D.Env.pid_is_gateway(self, pid, head)
 
-    def listener_owner(self, port):
+    def listener_owner(self, host, port):
         return self._owners
 
     def listening(self, host, port):

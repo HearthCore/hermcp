@@ -46,7 +46,7 @@ class GatewayEnv(D.Env):
         return self._ident
 
     # -- what the socket tables say about the port
-    def listener_owner(self, port):
+    def listener_owner(self, host, port):
         if self._owners == "auto":
             return {(self._web or {}).get("pid")} if (self._web and self._listening) else None
         return self._owners
@@ -198,7 +198,7 @@ def test_listener_owner_needs_every_inode_attributed(monkeypatch):
         raise FileNotFoundError(p)
     monkeypatch.setattr("os.readlink", readlink)
     monkeypatch.setattr("os.listdir", lambda d: ["3"] if d == "/proc/4242/fd" else [])
-    assert env.listener_owner(9120) is None, "an unattributed inode means the owner set is not proven"
+    assert env.listener_owner("127.0.0.1", 9120) is None, "an unattributed inode means the owner set is not proven"
 
 
 def test_an_inaccessible_proc_space_is_unverified():
@@ -208,4 +208,92 @@ def test_an_inaccessible_proc_space_is_unverified():
     def boom(pid):
         raise PermissionError("denied")
     env.proc_pids = lambda: []          # no pids at all -> nothing to attribute -> None, never a guess
-    assert env.listener_owner(9120) is None
+    assert env.listener_owner("127.0.0.1", 9120) is None
+
+
+# -- #249-A: the listener check is about the configured ENDPOINT, and fails closed ----------------------
+
+def _fake_proc(tmp_path, monkeypatch, *, tcp=None, tcp6=None, fds=None, pids=(4242,)):
+    """A stand-in /proc: `tcp`/`tcp6` are file contents (None = absent, "ERR" = unreadable), `fds` maps pid -> inodes."""
+    import io
+    env = D.Env()
+
+    def opener(path, *a, **k):
+        name = str(path)
+        if name == "/proc/net/tcp":
+            if tcp == "ERR":
+                raise PermissionError("denied")
+            return io.StringIO(tcp or "hdr\n")
+        if name == "/proc/net/tcp6":
+            if tcp6 == "ERR":
+                raise PermissionError("denied")
+            if tcp6 is None:
+                raise FileNotFoundError(name)
+            return io.StringIO(tcp6)
+        raise FileNotFoundError(name)
+
+    monkeypatch.setattr("builtins.open", opener)
+    monkeypatch.setattr(env, "proc_pids", lambda: list(pids))
+    monkeypatch.setattr("os.listdir", lambda d: [f"fd{i}" for i, _ in enumerate(fds.get(int(d.split("/")[2]), []))])
+    monkeypatch.setattr("os.readlink", lambda p: (f"socket:[{fds[int(p.split('/')[2])][int(p.rsplit('/',1)[1][2:])]}]"
+                                                  if fds.get(int(p.split("/")[2])) else "/dev/null"))
+    return env
+
+
+HDR = "  sl  local_address rem_address   st\n"
+ROW = "   0: {addr}:{port} 00000000:0000 0A 00:00000000 00:00000000 00000000     0        0 {inode} 1\n"
+
+
+def test_a_listening_on_a_different_address_is_not_the_configured_endpoint(tmp_path, monkeypatch):
+    """127.0.0.2:9120 is open, but the Webapp is configured for 127.0.0.1 — that must not verify."""
+    tcp = HDR + ROW.format(addr="0200007F", port="23A0", inode="900")     # 127.0.0.2:9120
+    env = _fake_proc(tmp_path, monkeypatch, tcp=tcp, fds={4242: ["900"]})
+    assert env.listener_owner("127.0.0.1", 9120) is None
+    assert env.listener_owner("127.0.0.2", 9120) == {4242}
+
+
+def test_a_wildcard_listener_does_not_answer_a_specific_address(tmp_path, monkeypatch):
+    tcp = HDR + ROW.format(addr="00000000", port="23A0", inode="900")     # 0.0.0.0:9120
+    env = _fake_proc(tmp_path, monkeypatch, tcp=tcp, fds={4242: ["900"]})
+    assert env.listener_owner("127.0.0.1", 9120) is None, "a specific address is not served by a wildcard listener"
+    assert env.listener_owner("0.0.0.0", 9120) == {4242}, "but the wildcard itself matches the wildcard"
+
+
+def test_an_unreadable_table_fails_closed_but_an_absent_one_is_empty(tmp_path, monkeypatch):
+    tcp = HDR + ROW.format(addr="0100007F", port="23A0", inode="900")
+    ok = _fake_proc(tmp_path, monkeypatch, tcp=tcp, tcp6=None, fds={4242: ["900"]})
+    assert ok.listener_owner("127.0.0.1", 9120) == {4242}, "an ABSENT ipv6 table is simply empty"
+    bad = _fake_proc(tmp_path, monkeypatch, tcp=tcp, tcp6="ERR", fds={4242: ["900"]})
+    assert bad.listener_owner("127.0.0.1", 9120) is None, "an unreadable table must not read as 'nothing there'"
+
+
+def test_a_malformed_start_fingerprint_is_never_verified():
+    """A bool, a fraction or a string is not a start time; malformed must not be coerced into a valid one."""
+    from hermcp.adapters.dashboard import _strict_start
+    assert _strict_start((10, 5)) is True
+    assert _strict_start((10, 5.0)) is True
+    assert _strict_start((True, 5)) is False
+    assert _strict_start((10, True)) is False
+    assert _strict_start((10, 5.5)) is False
+    assert _strict_start((10, "5")) is False
+    assert _strict_start((10, None)) is False
+    assert _strict_start((0, 5)) is False
+    assert _strict_start(None) is False
+
+
+def test_a_gateway_replaced_during_the_socket_scan_is_not_verified():
+    """Identity is re-checked after the scan: a pid reused between the two reads must invalidate the answer."""
+    class Swapping(GatewayEnv):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.calls = 0
+
+        def gateway_identity_strict(self):
+            self.calls += 1
+            if self.calls == 1:
+                return (48464, 99.0)
+            return (48464, 100.0)              # same pid, different process
+
+    det = D.detect(Swapping())
+    assert det["detected"] is False
+    assert "changed" in det["note"]

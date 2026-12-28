@@ -20,7 +20,7 @@ def _fake(monkeypatch, delay=0.0):
             time.sleep(delay)
         return f"run {len(calls)}"
 
-    for name, value in (("_CACHE", tools_cfg.OrderedDict()), ("_GEN", {}), ("_RUNNING", {})):
+    for name, value in (("_CACHE", tools_cfg.OrderedDict()), ("_FLIGHT", {}), ("_RUNNING", {})):
         monkeypatch.setattr(tools_cfg, name, value)
     monkeypatch.setattr(tools_cfg, "cli_text", cli_text)
     return calls
@@ -80,13 +80,16 @@ def test_a_late_stale_run_cannot_overwrite_a_newer_answer(home, monkeypatch):
     monkeypatch.setattr(tools_cfg, "cli_text", cli_text)
     key = (str(tools_cfg.profile_home("default")), "cli")
 
-    # Simulate: a slow run started, then a newer run published, then the slow one finishes and tries to store.
+    # Simulate: a slow flight started, then a newer flight took the key, then the slow one finishes and tries to
+    # publish. Tokens are monotonic, so "older" is a plain comparison and can never collide with a later flight.
     with tools_cfg._LOCK:
-        tools_cfg._GEN[key] = 2                # generation 2 owns the key
-    tools_cfg._store(key, ("x",), "FRESH", generation=1)
-    assert key not in tools_cfg._CACHE, "a run of an older generation must not be published"
-    tools_cfg._store(key, ("x",), "FRESH", generation=2)
-    assert tools_cfg._CACHE[key][2] == "FRESH"
+        old_token, _old_ev = tools_cfg._begin(key)
+        new_token, _new_ev = tools_cfg._begin(key)
+    assert new_token > old_token
+    tools_cfg._store(key, ("x",), "STALE", old_token)
+    assert key not in tools_cfg._CACHE, "a superseded flight must not be published"
+    tools_cfg._store(key, ("x",), "FRESH", new_token)
+    assert tools_cfg._CACHE[key][2] == "FRESH", "the current flight publishes"
 
 
 def test_a_config_change_during_the_run_is_not_cached(home, monkeypatch):
@@ -101,7 +104,7 @@ def test_a_config_change_during_the_run_is_not_cached(home, monkeypatch):
         os.utime(cfg, ns=(cfg.stat().st_atime_ns, cfg.stat().st_mtime_ns + 5_000_000_000))
         return f"run {state['n']}"
 
-    for name, value in (("_CACHE", tools_cfg.OrderedDict()), ("_GEN", {}), ("_RUNNING", {})):
+    for name, value in (("_CACHE", tools_cfg.OrderedDict()), ("_FLIGHT", {}), ("_RUNNING", {})):
         monkeypatch.setattr(tools_cfg, name, value)
     monkeypatch.setattr(tools_cfg, "cli_text", cli_text)
     tools_cfg._listing("default", "cli", False)
@@ -163,7 +166,7 @@ def test_a_waiter_does_not_swallow_the_runner_error(home, monkeypatch):
     event = threading.Event()
     with tools_cfg._LOCK:
         tools_cfg._RUNNING[key] = event
-        tools_cfg._GEN[key] = 1
+        tools_cfg._FLIGHT[key] = 1
     threading.Timer(0.05, event.set).start()          # the run in flight finishes without publishing
     with pytest.raises(RuntimeError, match="CLI unavailable"):
         tools_cfg._listing("default", "cli", False)
@@ -175,15 +178,120 @@ def test_a_waiter_that_times_out_runs_for_itself(home, monkeypatch):
     key = (str(tools_cfg.profile_home("default")), "cli")
     with tools_cfg._LOCK:
         tools_cfg._RUNNING[key] = threading.Event()    # never set
-        tools_cfg._GEN[key] = 1
+        tools_cfg._FLIGHT[key] = 1
     text, _ = tools_cfg._listing("default", "cli", False)
     assert text.startswith("run ") and len(calls) == 1
 
 
-def test_the_generation_bookkeeping_is_bounded(home, monkeypatch):
+def test_the_flight_bookkeeping_is_fully_released(home, monkeypatch):
+    """Bookkeeping is removed on completion: no key may stay registered, and tokens are never recycled (no ABA)."""
     _fake(monkeypatch)
-    monkeypatch.setattr(tools_cfg, "MAX_CACHE", 4)
     for i in range(40):
         tools_cfg._listing("default", f"p{i}", False)
-    assert len(tools_cfg._GEN) <= tools_cfg.MAX_CACHE * 4, f"_GEN grew to {len(tools_cfg._GEN)}"
-    assert len(tools_cfg._RUNNING) == 0, "no run may stay registered after it finished"
+    assert tools_cfg._FLIGHT == {}, f"flight rights left behind: {tools_cfg._FLIGHT}"
+    assert tools_cfg._RUNNING == {}, f"waiters left registered: {tools_cfg._RUNNING}"
+    tokens = [tools_cfg._begin(("k", "cli"))[0] for _ in range(3)]
+    assert tokens == sorted(set(tokens)) and len(set(tokens)) == 3, f"tokens must be unique and monotonic: {tokens}"
+
+
+def test_a_token_is_never_reissued_after_pruning(home, monkeypatch):
+    """The ABA case: a flight that lost years ago must not be able to publish because its number came back."""
+    _fake(monkeypatch)
+    key = ("k", "cli")
+    with tools_cfg._LOCK:
+        first, ev = tools_cfg._begin(key)
+        tools_cfg._RUNNING.pop(key, None)          # the flight died
+        tools_cfg._release(key)                    # and its right was dropped
+        later, ev2 = tools_cfg._begin(key)
+    assert later > first, "a fresh flight must get a strictly higher token"
+    tools_cfg._store(key, ("x",), "ZOMBIE", first)
+    assert key not in tools_cfg._CACHE, "the dead flight's token must not publish"
+    tools_cfg._store(key, ("x",), "CURRENT", later)
+    assert tools_cfg._CACHE[key][2] == "CURRENT"
+
+
+# -- #249-B: the CLI is never called while the lock is held --------------------------------------------
+
+def test_the_cli_never_runs_while_the_lock_is_held(home, monkeypatch):
+    """A 60 s cold start under the global lock would stall every other profile. The lock must be free while the CLI
+    runs, from the first caller *and* from a waiter that takes over."""
+    held_during_cli = []
+
+    def cli_text(argv, prof, timeout):
+        # Non-blocking acquire: if the lock is held right now, someone is calling the CLI under it.
+        got = tools_cfg._LOCK.acquire(blocking=False)
+        held_during_cli.append(not got)
+        if got:
+            tools_cfg._LOCK.release()
+        return "listing"
+
+    for name, value in (("_CACHE", tools_cfg.OrderedDict()), ("_FLIGHT", {}), ("_RUNNING", {})):
+        monkeypatch.setattr(tools_cfg, name, value)
+    monkeypatch.setattr(tools_cfg, "cli_text", cli_text)
+    tools_cfg._listing("default", "cli", False)          # first caller
+    tools_cfg._listing("default", "api", False)          # another key
+    assert held_during_cli == [False, False], f"the CLI ran under the lock: {held_during_cli}"
+
+
+def test_a_waiter_taking_over_also_runs_the_cli_unlocked(home, monkeypatch):
+    held = []
+
+    def cli_text(argv, prof, timeout):
+        got = tools_cfg._LOCK.acquire(blocking=False)
+        held.append(not got)
+        if got:
+            tools_cfg._LOCK.release()
+        return "listing"
+
+    for name, value in (("_CACHE", tools_cfg.OrderedDict()), ("_FLIGHT", {}), ("_RUNNING", {})):
+        monkeypatch.setattr(tools_cfg, name, value)
+    monkeypatch.setattr(tools_cfg, "cli_text", cli_text)
+    monkeypatch.setattr(tools_cfg, "WAIT_S", 0.01)
+    key = (str(tools_cfg.profile_home("default")), "cli")
+    with tools_cfg._LOCK:
+        tools_cfg._RUNNING[key] = threading.Event()      # dies without publishing
+        tools_cfg._FLIGHT[key] = 1
+    tools_cfg._listing("default", "cli", False)           # becomes a waiter, times out, takes over
+    assert held == [False], f"the take-over ran the CLI under the lock: {held}"
+
+
+def test_an_error_building_the_stamp_does_not_strand_a_waiter(home, monkeypatch):
+    """If the initial stamp cannot be read, no flight is registered, so nobody can be left waiting on it."""
+    _fake(monkeypatch)
+
+    def boom(profile):
+        raise OSError("profile unreadable")
+
+    monkeypatch.setattr(tools_cfg, "_stamp", boom)
+    text, age = tools_cfg._listing("default", "cli", False)
+    assert text == "run 1" and age == 0.0, "the call still runs instead of waiting on a flight that never started"
+    assert tools_cfg._RUNNING == {}, "no flight may be left registered"
+
+
+def test_a_failing_flight_wakes_its_waiters(home, monkeypatch):
+    """A flight that raises must still release its key and wake everyone waiting on it."""
+    _fake(monkeypatch)
+    started = threading.Event()
+
+    def slow_boom(argv, prof, timeout):
+        started.set()
+        time.sleep(0.15)
+        raise RuntimeError("cli died")
+
+    monkeypatch.setattr(tools_cfg, "cli_text", slow_boom)
+    errs = []
+
+    def waiter():
+        started.wait(2)
+        try:
+            tools_cfg._listing("default", "cli", False)
+        except RuntimeError as exc:
+            errs.append(str(exc))
+
+    t = threading.Thread(target=waiter)
+    t.start()
+    with pytest.raises(RuntimeError):
+        tools_cfg._listing("default", "cli", False)
+    t.join(timeout=5)
+    assert not t.is_alive(), "the waiter was stranded by a failing flight"
+    assert errs and "cli died" in errs[0], "the waiter saw the failure, not a hang"

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import ipaddress
 import json
 import os
 import re
@@ -204,12 +205,9 @@ class Env:
             ident = get_running_pid_identity_strict(self.pid_path())
         except Exception:  # noqa: BLE001 - ambiguous runtime state is "not verified", never an error of the status call
             return None
-        if not ident or len(ident) != 2:
-            return None
-        pid, start = ident
-        if not isinstance(pid, int) or pid <= 0 or start is None:
-            return None
-        return int(pid), float(start)
+        if not _strict_start(ident):
+            return None                                  # malformed identity is not verified, never coerced
+        return int(ident[0]), float(ident[1])
 
     def hermes_root(self) -> Path:
         """Where Hermes itself is installed: derived from the binary, so it follows whatever profile binary runs."""
@@ -227,13 +225,20 @@ class Env:
         from ..settings import hermes_home
         return hermes_home() / "gateway.pid"
 
-    def listener_owner(self, port: int) -> set[int] | None:
-        """The PIDs that hold a LISTEN socket on `port`, read from the kernel's own tables.
+    def listener_owner(self, host: str, port: int) -> set[int] | None:
+        """The PIDs that hold a LISTEN socket on the **actual configured endpoint** `host:port`.
 
-        `/proc/net/tcp{,6}` maps the listening endpoint to a socket inode; `/proc/<pid>/fd/*` links that inode to a
-        process. Returns the set of PIDs, or `None` when the answer cannot be established (no permission, unreadable
-        tables) — `None` is "not verified", never "verified as anyone".
+        The address is part of the answer: a gateway listening on another address, or only on the wildcard when a
+        specific address was configured, is not the endpoint the Webapp claims. `/proc/net/tcp{,6}` carries the bind
+        address hex-encoded in network order, so it is decoded and compared against the configured address; a
+        wildcard listener counts only when the configured host is itself the wildcard.
+
+        Fails closed on every unreadable source: a table that exists but cannot be read is *not* "no listeners",
+        and returning `None` means "not verified". Only a genuinely absent IPv6 table is treated as empty.
         """
+        want = _endpoint_addresses(host)
+        if want is None:
+            return None                              # the configured host is not an address we can match
         inodes: set[str] = set()
         for table in ("/proc/net/tcp", "/proc/net/tcp6"):
             try:
@@ -244,13 +249,18 @@ class Env:
                         if len(cols) < 10 or cols[3] != "0A":       # 0A = LISTEN
                             continue
                         try:
-                            if int(cols[1].rsplit(":", 1)[1], 16) != port:
+                            addr_hex, port_hex = cols[1].rsplit(":", 1)
+                            if int(port_hex, 16) != port:
+                                continue
+                            if _addr_matches(addr_hex, want) is not True:
                                 continue
                         except (IndexError, ValueError):
                             continue
                         inodes.add(cols[9])
+            except FileNotFoundError:
+                continue                             # genuinely absent table (this kernel has no IPv6): empty
             except OSError:
-                continue
+                return None                          # exists but unreadable: fail closed, never "nothing there"
         if not inodes:
             return None
         # Every matching inode must be attributed and every process's fds must be readable: a half-answer (some
@@ -499,7 +509,6 @@ def _local_host(host: str) -> bool:
     something entirely different, and a probe must only ever reach this machine. So the address is parsed with
     `ipaddress` and must actually be loopback.
     """
-    import ipaddress
     h = (host or "").strip().strip("[]").lower()
     if h in ("", "localhost"):
         return True
@@ -508,6 +517,52 @@ def _local_host(host: str) -> bool:
     except ValueError:
         return False                     # a name, not an address: never a probe target
     return addr.is_loopback or addr.is_unspecified
+
+
+def _endpoint_addresses(host: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, bool] | None:
+    """The address to match in `/proc/net/tcp{,6}`, plus whether a wildcard listener also counts.
+
+    (`localhost` and the empty host are resolved to loopback the same way `probe_host` does; the wildcard is only
+    accepted as a match when the configured host is itself the wildcard.)
+    """
+    h = (host or "").strip().strip("[]").lower()
+    if h in ("", "localhost"):
+        h = "127.0.0.1"
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return None
+    return addr, bool(addr.is_unspecified)
+
+
+def _addr_matches(addr_hex: str, want: tuple) -> bool | None:
+    """Does one `/proc` local_address match the configured endpoint? None when it cannot be decoded."""
+    target, wildcard_ok = want
+    try:
+        raw = bytes.fromhex(addr_hex)
+    except ValueError:
+        return None
+    if len(raw) not in (4, 16):
+        return None
+    # /proc prints the address as little-endian u32 words, so each 4-byte group is reversed once.
+    net = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
+    try:
+        addr = ipaddress.ip_address(net)
+    except ValueError:
+        return None
+    if addr.version != target.version:
+        # an IPv4 target is also served by an IPv4-mapped IPv6 listener (::ffff:a.b.c.d)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped == target:
+            return True
+        if isinstance(target, ipaddress.IPv6Address) and target.ipv4_mapped is not None \
+                and target.ipv4_mapped == addr:
+            return True
+        return False
+    if addr == target:
+        return True
+    if wildcard_ok and addr.is_unspecified:
+        return True
+    return False
 
 
 def _verify_gateway_webapp(env: Env, web: dict[str, Any]) -> dict[str, Any]:
@@ -538,30 +593,59 @@ def _verify_gateway_webapp(env: Env, web: dict[str, Any]) -> dict[str, Any]:
     if ident is None:
         out["why"] = "the gateway's own PID identity is not strict (lock and PID file do not agree, or are unreadable)"
         return out
+    if not _strict_start(ident):
+        out["why"] = "the verified gateway start fingerprint is malformed (not a positive whole number)"
+        return out
     ident_pid, ident_start = ident
     if ident_pid != pid:
         out["why"] = f"the state file names pid {pid}, the verified gateway identity is pid {ident_pid}"
         return out
-    if ident_start is None or web.get("start_time") is None or int(ident_start) != int(web["start_time"]):
-        out["why"] = "the verified start fingerprint does not match the one recorded for this Webapp"
+    # The recorded fingerprint must be as strict as the verified one: a bool, a fraction or a string that merely
+    # parses is malformed, and a malformed fingerprint can never be "verified".
+    recorded = web.get("start_time")
+    if not _strict_start((pid, recorded)) or float(recorded) != float(ident_start):
+        out["why"] = ("the start fingerprint recorded for this Webapp is malformed or does not match the verified "
+                      "gateway fingerprint")
         return out
     out["coherent"] = True
-    owners = env.listener_owner(web["port"])
+    endpoint = f"{web['host']}:{web['port']}"
+    owners = env.listener_owner(web["host"], web["port"])
     out["owners"] = owners or set()
     if not owners:
-        out["why"] = (f"nothing holds a LISTEN socket on port {web['port']} that could be attributed to a pid "
-                      "(not listening, or ownership not readable)")
+        out["why"] = (f"no LISTEN socket on {endpoint} could be attributed to a pid "
+                      "(not listening there, ownership unreadable, or the bind address differs)")
         return out
     if pid not in owners:
-        out["why"] = (f"port {web['port']} is held by pid(s) {sorted(owners)}, not by the gateway pid {pid}: "
+        out["why"] = (f"{endpoint} is held by pid(s) {sorted(owners)}, not by the gateway pid {pid}: "
                       "the listener belongs to another process")
         return out
     if owners - {pid}:
-        out["why"] = f"port {web['port']} is shared by pid(s) {sorted(owners - {pid})} besides the gateway {pid}"
+        out["why"] = f"{endpoint} is shared by pid(s) {sorted(owners - {pid})} besides the gateway {pid}"
+        return out
+    # Revalidate after the socket scan: the process can be replaced between reading the identity and the fds, and a
+    # pid that has been re-used would otherwise inherit the previous gateway's verification.
+    again = env.gateway_identity_strict()
+    if again is None or not _strict_start(again) or int(again[0]) != pid or float(again[1]) != float(ident_start):
+        out["why"] = "the gateway identity changed while the listener was being verified"
         return out
     out["verified"] = True
-    out["why"] = "the gateway pid holds the LISTEN socket on the configured port"
+    out["why"] = f"the gateway pid holds the LISTEN socket on {endpoint}"
     return out
+
+
+def _strict_start(ident: tuple[Any, Any] | None) -> bool:
+    """Is a `(pid, start)` pair a well-formed identity? A start time must be a positive whole number — a bool (which
+    is an `int` subclass), a fraction, a string or a NaN is malformed, and malformed is never "verified"."""
+    if not ident or len(ident) != 2:
+        return False
+    pid, start = ident
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if isinstance(start, bool) or not isinstance(start, (int, float)):
+        return False
+    if isinstance(start, float) and not start.is_integer():
+        return False
+    return float(start) > 0
 
 
 def scrub_argv(argv: list[str]) -> list[str]:
