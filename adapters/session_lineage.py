@@ -252,7 +252,12 @@ def _logical_session(con: sqlite3.Connection, session_id: str) -> Lineage | None
     else:
         return None
     lineage = _resolve(con, row.session_id)
-    return lineage if lineage.status == OK and session_id in lineage.segments else None
+    if lineage.status != OK or session_id not in lineage.segments:
+        return None
+    # Native rotation can end the predecessor before publishing its successor.
+    # An ended compression segment is not a verified current session.
+    tip = read_row(con, lineage.segments[-1])
+    return lineage if tip.end_reason != "compression" else None
 
 
 def resolve_return(db_path: Path, session_id: str, *, include_parent: bool = False
@@ -281,8 +286,9 @@ def resolve_return(db_path: Path, session_id: str, *, include_parent: bool = Fal
             return leaf, None
         # The workflow root must own the conversation. A delegated parent handles its own children.
         # This also rejects delegate cycles without following another delegate edge.
-        parent_root = read_row(con, parent.member)
-        if "_delegate_from" in parent_root.markers and not parent_root.chat_adopted:
+        parent_root, parent_segment = read_row(con, parent.member), read_row(con, parent_id)
+        if ("_delegate_from" in parent_root.markers
+                and not (parent_root.chat_adopted or parent_segment.chat_adopted)):
             return leaf, None
         return leaf, parent
     except (sqlite3.Error, TypeError, ValueError, OverflowError):

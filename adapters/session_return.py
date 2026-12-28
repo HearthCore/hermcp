@@ -121,15 +121,17 @@ def observe_watch(inbox, watch, status):
     """Prove an exact gateway run ID plus its native session, then persist the binding."""
     run_id, profile = watch["run_id"], watch["profile"]
     session_id = status.get("session_id")
-    if status.get("run_id") != run_id or inbox.settings is None:
+    if status.get("run_id") != run_id or not _identifier(session_id) or inbox.settings is None:
         return False
+    prior = watch["native_session_id"]
+    if prior == session_id:
+        return True  # projection and delivery will independently recheck fresh lineage
     lineage, _ = _resolve(inbox, profile, session_id)
     if lineage is None:
         return False
-    prior = watch["native_session_id"]
     if prior and prior not in lineage.segments[:lineage.segments.index(session_id) + 1]:
         return False
-    return prior == session_id or inbox.bind_watch_session(
+    return inbox.bind_watch_session(
         run_id=run_id, profile=profile, key_id=watch["key_id"], session_id=session_id, previous=prior)
 
 
@@ -173,8 +175,7 @@ def _can_deliver(inbox, key, keys, event_name, payload, now, kind):
         return True
     watch = inbox.get_watch(payload["run_id"])
     return bool(watch and watch["key_id"] == key.id and watch["profile"] == profile
-                and _bound_session(inbox, watch) == payload["source_session_id"]
-                and inbox.terminal_event(payload["run_id"]))
+                and _bound_session(inbox, watch) == payload["source_session_id"])
 
 
 def registrations():

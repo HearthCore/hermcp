@@ -86,13 +86,16 @@ def clarify(box, sid, req):
 
 def test_mcp_session_return_across_compaction_and_restart(env):
     rpc, insert, box, _, _, sent, drain = env
-    insert("A", end="compression")
+    insert("A")
     turn(box, "A", "turn1")
     params = subscription("A")
     catalog = {event["name"]: event for event in rpc("events/list", {})["result"]["events"]}
     assert set(catalog[route.UPDATED]["selectorKinds"]) == {route.SESSION, route.WORKFLOW}
     sub = rpc("events/subscribe", params)["result"]
     assert sub["session"] == {"root_session_id": "A", "current_session_id": "A", "compression_hops": 0}
+    with sqlite3.connect(f"{box.settings.hermes_home}/state.db") as db:
+        db.execute("UPDATE sessions SET end_reason='compression' WHERE id='A'")
+    assert "error" in rpc("events/subscribe", params)  # successor has yet to be published
     insert("A2", "A")
     turn(box, "A2", "turn2")
     turn(box, "A2", "turn2")  # repeated hook
