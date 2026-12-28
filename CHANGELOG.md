@@ -8,6 +8,9 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ### Fixed
 
+- **Single sign-on on `/ledger` and `/approvals` did nothing in the browser:** the pages'
+  `form-action 'self'` policy also covers the redirect that follows the sign-in form, so browsers
+  never reached the identity provider. The form now answers with a page that navigates there.
 - **Ledger sign-in page no longer calls an unconfigured SSO "temporarily unavailable":** it now says
   whether single sign-on is not switched on, not fully set up, or could not be started at the identity
   provider. The missing setting is named in the server log and in `hermes hermcp doctor`, not on the page.

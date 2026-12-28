@@ -38,6 +38,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "sso_default": "Sign in with SSO",
         "sso_hint": "You will be redirected to your configured identity provider.",
         "sso_pending": "Connecting…",
+        "sso_continue": "Continue to the identity provider",
         "sso_off": "Single sign-on is not switched on for this page.",
         "sso_setup": "Single sign-on is switched on but not fully set up. The server owner finds the "
                      "missing setting in the server log or with 'hermes hermcp doctor'.",
@@ -65,6 +66,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "sso_default": "Mit SSO anmelden",
         "sso_hint": "Du wirst zum konfigurierten Identitätsanbieter weitergeleitet.",
         "sso_pending": "Verbinde …",
+        "sso_continue": "Weiter zum Identitätsanbieter",
         "sso_off": "Single Sign-on ist für diese Seite nicht eingeschaltet.",
         "sso_setup": "Single Sign-on ist eingeschaltet, aber nicht vollständig eingerichtet. Die fehlende "
                      "Einstellung steht im Server-Log oder in 'hermes hermcp doctor'.",
@@ -190,6 +192,18 @@ def login_html(*, lang: str, label: str, sso_available: bool, sso_state: str = "
         '</body></html>',
     ]
     return "".join(parts)
+
+
+def to_provider_html(url: str, lang: str = "en") -> str:
+    """The step between the sign-in form and the provider: navigates by itself, with a link."""
+    strings = STRINGS.get(lang) or STRINGS["en"]
+    return "".join([
+        _head(strings, f'<meta http-equiv="refresh" content="0;url={_e(url)}">'),
+        '<body class="login-body"><main class="login-main"><div class="login__card">',
+        f'<p class="login__subtitle">{_e(strings["sso_pending"])}</p>',
+        f'<a class="login__submit login__submit--link" href="{_e(url)}">{_e(strings["sso_continue"])}</a>',
+        '</div></main></body></html>',
+    ])
 
 
 def auth_result_html(*, status: int, unavailable: bool = False, message: str = "",

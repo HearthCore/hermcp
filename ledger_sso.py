@@ -633,7 +633,12 @@ class LedgerSessions:
         finally:
             with self._lock:
                 self._starting -= 1
-        response = RedirectResponse(transaction.authorization_url, status_code=303, headers=HEADERS)
+        # A page that navigates on, not a 303: both pages holding this form send
+        # `form-action 'self'`, and browsers apply that to the redirects of a form post as well, so
+        # a redirect to the provider is silently dropped. A meta refresh ends the form navigation.
+        from . import ledger_sso_page as P
+        response = HTMLResponse(P.to_provider_html(transaction.authorization_url, self._lang(request)),
+                                headers=csrf_headers())
         response.set_cookie(_bind_name(transaction.state, self.surface.bind_prefix), browser,
                             path=self.surface.cookie_path,
                             max_age=int(TRANSACTION_TTL), secure=True, httponly=True,

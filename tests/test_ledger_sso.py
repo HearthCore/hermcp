@@ -18,6 +18,7 @@ Acceptance map (issue #206):
 """
 from __future__ import annotations
 
+import html
 import json
 import re
 import time
@@ -118,10 +119,16 @@ def csrf_of(html_text):
 
 
 def start_login(br, next_path="/ledger"):
-    """GET the screen, read its CSRF token, POST the form. Returns the 303 to the IdP."""
+    """GET the screen, read its CSRF token, POST the form. Returns the page that moves on to the IdP."""
     screen = br.get("/ledger" + ("" if next_path == "/ledger" else "?next=" + next_path))
     assert screen.status_code == 401, screen.text[:300]
     return br.post("/ledger/auth/login", data={"csrf": csrf_of(screen.text), "next": next_path})
+
+
+def provider_url(started):
+    """Where the page after the form navigates to. Never a redirect: `form-action` would block it."""
+    assert started.status_code == 200 and "location" not in started.headers, started.status_code
+    return html.unescape(re.search(r'content="0;url=([^"]+)"', started.text).group(1))
 
 
 def visit_idp(br, authorization_url):
@@ -138,8 +145,8 @@ def visit_idp(br, authorization_url):
 
 def login_and_complete(br):
     started = start_login(br)
-    assert started.status_code == 303, started.text[:300]
-    return br.get(visit_idp(br, started.headers["location"]))
+    assert started.status_code == 200, started.text[:300]
+    return br.get(visit_idp(br, provider_url(started)))
 
 
 def _request_of(br):
@@ -187,8 +194,8 @@ def test_full_sso_login(home, idp):
 
     # 2. start: a transaction is opened, the browser is bound, and the answer is not cacheable
     started = start_login(br)
-    assert started.status_code == 303, started.text[:400]
-    location = started.headers["location"]
+    assert started.status_code == 200, started.text[:400]
+    location = provider_url(started)
     assert location.startswith(idp.issuer + "/authorize?")
     assert started.headers["cache-control"] == "no-store"
     assert any(k.lower() == "set-cookie" and ledger_sso.BIND_COOKIE in v
@@ -346,7 +353,7 @@ def test_replayed_transaction_is_refused(home, idp):
     app = make_app(settings)
     br = browser(app)
     started = start_login(br)
-    url = visit_idp(br, started.headers["location"])
+    url = visit_idp(br, provider_url(started))
     assert br.get(url).status_code == 303
     assert browser(app).get(url).status_code == 400
 
@@ -356,7 +363,7 @@ def test_callback_requires_the_binding_cookie(home, idp):
     seed_key(settings)
     app = make_app(settings)
     started = start_login(browser(app))
-    url = visit_idp(browser(app), started.headers["location"])
+    url = visit_idp(browser(app), provider_url(started))
     got = browser(app).get(url)
     assert got.status_code == 400
     assert ledger_sso.SESSION_COOKIE not in "; ".join(got.headers.get_list("set-cookie"))
@@ -368,7 +375,7 @@ def test_expired_transaction(home, idp, monkeypatch):
     app = make_app(settings)
     br = browser(app)
     started = start_login(br)
-    url = visit_idp(br, started.headers["location"])
+    url = visit_idp(br, provider_url(started))
     later = time.time() + ledger_sso.TRANSACTION_TTL + 5
     monkeypatch.setattr(time, "time", lambda: later)
     got = br.get(url)
@@ -417,9 +424,9 @@ def test_callback_is_exactly_from_configuration(home, idp):
     csrf = csrf_of(br.get("/ledger").text)
     started = br.post("/ledger/auth/login", data={"csrf": csrf},
                       headers={"Host": "evil.example", "X-Forwarded-Host": "evil.example"})
-    assert started.status_code == 303
+    assert started.status_code == 200
     # the redirect URI is only presented to the IdP when the browser goes there
-    visit_idp(br, started.headers["location"])
+    visit_idp(br, provider_url(started))
     assert idp.state.authorized[-1]["redirect_uri"] == ORIGIN + "/ledger/auth/callback"
 
 
