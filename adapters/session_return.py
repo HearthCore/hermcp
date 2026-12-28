@@ -229,6 +229,8 @@ def project_typed(inbox, db, *, event_id, name, payload, observed_at):
 
 
 def project_run_terminal(inbox, db, event_row_id, *, expired=False):
+    if inbox.settings is None or not inbox.settings.mcp_events:
+        return
     try:
         row = db.execute(
             "SELECT e.kind,e.ts,w.profile,w.run_id,w.key_id,w.native_session_id,w.last_status "

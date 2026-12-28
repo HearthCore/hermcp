@@ -4,6 +4,7 @@ import base64
 import json
 import sqlite3
 import time
+from dataclasses import replace
 
 import pytest
 from starlette.testclient import TestClient
@@ -187,6 +188,42 @@ def test_watcher_terminal_proof_ownership_and_loss(env):
         ("cancelled", "cancelled"), ("expire", "lost")]
     assert events[-1]["reason"] == "watch_expired"
     assert "private" not in repr(events)
+
+
+@pytest.mark.parametrize("loss", ["gateway_404", "watch_ttl"])
+def test_disabled_events_do_not_project_loss_for_a_previously_proven_watch(env, loss):
+    rpc, insert, box, _, key, sent, drain = env
+    insert("A")
+    run_id = "watched_run"
+    box.add_watch(run_id=run_id, profile=PROFILE, session_id="A", key_id=key.id, key_name=key.name)
+    assert "result" in rpc("events/subscribe", subscription("A"))
+    exact = {"name": route.RUN_SETTLED, "arguments": {"profile": PROFILE, "run_id": run_id},
+             "delivery": subscription("A", url="exact")["delivery"]}
+    # The persisted exact subscription supplies the independent watch-expiry path.
+    assert "result" in rpc("events/subscribe", exact)
+    RunWatcher(box.settings, fetch=lambda *_: (
+        200, {"run_id": run_id, "session_id": "A", "status": "running"}
+    )).tick()
+    assert box.get_watch(run_id)["native_session_id"] == "A"
+
+    settings = replace(box.settings, mcp_events=False)
+    disabled = get_inbox(settings)
+    now = time.time()
+    if loss == "watch_ttl":
+        with disabled._session() as db:
+            db.execute("UPDATE watches SET expires_at=? WHERE run_id=?", (now, run_id))
+        assert disabled.settle_watches(now) == 1
+    else:
+        watcher = RunWatcher(settings, fetch=lambda *_: (404, {}), clock=lambda: now)
+        for _ in range(3):
+            watcher.tick()
+            now += 120
+
+    assert disabled.terminal_event(run_id)["kind"] == "run_lost"
+    with disabled._session() as db:
+        assert db.execute("SELECT 1 FROM events WHERE kind=?", (route.UPDATED,)).fetchone() is None
+    drain()
+    assert [message["name"] for _, message in sent] == [route.RUN_SETTLED]
 
 
 def test_current_authorization_and_ambiguous_lineage_are_rechecked_before_callback(env):
