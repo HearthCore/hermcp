@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -146,13 +147,28 @@ def cron_currently_failing(j: dict[str, Any]) -> bool:
 
 def cron_summary(profile: str) -> dict[str, Any]:
     p = profile_home(profile) / "cron" / "jobs.json"
-    if not p.is_file():
+    unreadable = {"jobs": None, "error": "jobs.json unreadable"}
+    try:
+        mode = p.stat().st_mode
+    except FileNotFoundError:
         return {"jobs": 0}
+    except OSError:
+        return unreadable
+    if not stat.S_ISREG(mode):
+        return unreadable
+
     try:
         data = json.loads(meta.read_text(p))
     except (OSError, ValueError):
-        return {"jobs": None, "error": "jobs.json unreadable"}
-    jobs = data["jobs"] if isinstance(data, dict) else data
+        return unreadable
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    if not isinstance(jobs, list) or any(
+        not isinstance(job, dict)
+        or any(job.get(key) is not None and not isinstance(job[key], str)
+               for key in ("state", "id", "name", "last_error"))
+        for job in jobs
+    ):
+        return {"jobs": None, "error": "jobs.json malformed"}
     by_state: dict[str, int] = {}
     errors = []
     for j in jobs:

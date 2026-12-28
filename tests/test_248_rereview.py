@@ -255,15 +255,43 @@ def test_f8_a_failed_cron_summary_is_a_missing_source_not_a_silent_null(make, ho
 def test_workboard_reports_returned_errors_and_distinguishes_empty_sources(make, home):  # noqa: F811
     (home / "cron").mkdir()
     store = home / "cron" / "jobs.json"
-    store.write_text("not JSON")
     app = make()
     _, token = app.key(access="read")
-    failed = app.mcp(token, "workboard", {})["result"]
-    assert failed["failed_cron"] == [] and failed["errors"]["failed_cron"] == "source_error"
+    for text in ("not JSON", '{"jobs": {}}', '{"jobs": [null]}', '{"jobs": [{"state": []}]}'):
+        store.write_text(text)
+        failed = app.mcp(token, "workboard", {})["result"]
+        assert failed["failed_cron"] == [] and failed["errors"]["failed_cron"] == "source_error"
 
+    store.unlink()
+    missing = app.mcp(token, "workboard", {})["result"]
+    assert missing["failed_cron"] == [] and "failed_cron" not in missing.get("errors", {})
     store.write_text('{"jobs": []}')
     empty = app.mcp(token, "workboard", {})["result"]
     assert empty["failed_cron"] == [] and "failed_cron" not in empty.get("errors", {})
+
+
+@pytest.mark.parametrize("failure", ["stat", "read", "nonregular"])
+def test_workboard_reports_unreadable_cron_store(make, home, monkeypatch, failure):  # noqa: F811
+    from pathlib import Path
+    (home / "cron").mkdir()
+    store = home / "cron" / "jobs.json"
+    app = make()
+    _, token = app.key(access="read")
+    if failure == "nonregular":
+        store.mkdir()
+    else:
+        store.write_text('{"jobs": []}')
+        operation = "stat" if failure == "stat" else "read_text"
+        original = getattr(Path, operation)
+
+        def unavailable(path, *args, **kwargs):
+            if path == store:
+                raise PermissionError("test store is inaccessible")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, operation, unavailable)
+    out = app.mcp(token, "workboard", {})["result"]
+    assert out["failed_cron"] == [] and out["errors"]["failed_cron"] == "source_error"
 
 
 def test_f8_a_profile_restricted_key_never_sees_another_profiles_cron(make, home):  # noqa: F811
