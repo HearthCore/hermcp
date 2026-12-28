@@ -128,6 +128,9 @@ def start_login(br, next_path="/ledger"):
 def provider_url(started):
     """Where the page after the form navigates to. Never a redirect: `form-action` would block it."""
     assert started.status_code == 200 and "location" not in started.headers, started.status_code
+    policy = started.headers["content-security-policy"]
+    assert "default-src 'none'" in policy and "form-action 'self'" in policy
+    assert "script-src" not in policy and "connect-src" not in policy
     return html.unescape(re.search(r'content="0;url=([^"]+)"', started.text).group(1))
 
 

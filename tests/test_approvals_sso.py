@@ -71,6 +71,9 @@ def _csrf(html_text: str) -> str:
 def provider_url(started):
     """The sign-in form is answered by a page that navigates on; a redirect would be blocked."""
     assert "location" not in started.headers
+    policy = started.headers["content-security-policy"]
+    assert "default-src 'none'" in policy and "form-action 'self'" in policy
+    assert "script-src" not in policy and "connect-src" not in policy
     return html.unescape(re.search(r'content="0;url=([^"]+)"', started.text).group(1))
 
 
