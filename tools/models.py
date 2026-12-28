@@ -50,7 +50,7 @@ def models_list(ctx, provider, refresh=False, limit=100):
     return {"provider": provider, "count": len(ids), "models": ids[:limit]}
 
 
-@reg.tool("models_set", toolset="models", access="write", profile_aware=True, core=True,
+@reg.tool("models_set", toolset="models", access="write", profile_aware=True,
           description=("Set the primary model (and optionally the provider) of a profile; they are written as two "
                        "separate config changes. Takes effect for new sessions. Changes what the agent runs on and what "
                        "it costs."),

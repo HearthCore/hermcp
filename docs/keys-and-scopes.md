@@ -12,7 +12,7 @@ is stored (`~/.hermes/plugin-data/hermcp/keys.json`, mode 0600).
 The server and `hermes hermcp keys ...` are two processes on that one file. Every write
 (create, revoke, rotate, scopes, rename and the server's `last_used` flush) takes an `flock` on
 `keys.json.lock` next to it, re-reads the file under the lock and changes only its own part. The
-`last_used` flush touches that one field of that one key, so it can never undo a CLI revoke,
+`last_used` flush (updated by the key itself and by OAuth access tokens issued for it, throttled per key) touches that one field of that one key, so it can never undo a CLI revoke,
 rotate or scope change, nor bring back a deleted key. Changes are picked up by mtime (ns), size
 and inode, not mtime alone. A revoke takes effect on the server's next read of the file; at
 worst one request already in flight is served from the old view.

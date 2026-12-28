@@ -120,6 +120,30 @@ def profile_details(names: list[str], gw: dict[str, Any], *, with_skills: bool =
 
 
 # -- cron -----------------------------------------------------------------------------------------------
+# One predicate, everywhere a cron job has to be classified (#243). `state` alone is not enough (a job can be
+# `state: running` while `enabled: false` after drift) and `enabled` alone is not either (a paused job stays
+# `enabled: true` in some stores). Both fields are required, and a job that will not run again is never
+# "currently failing", however old its last error is.
+_NOT_RUNNING_STATES = ("paused", "disabled", "completed", "stopped", "archived")
+
+
+def cron_state(j: dict[str, Any]) -> str:
+    """The effective state: an explicit `state`, else derived from `enabled` (the same rule `cron_summary` counts)."""
+    return j.get("state") or ("scheduled" if j.get("enabled") else "disabled")
+
+
+def cron_will_run_again(j: dict[str, Any]) -> bool:
+    """Canonical "will run again": enabled AND its state is one that still schedules. Drift is caught because
+    both fields must agree — `enabled: false` with `state: running` is not going to run again."""
+    return bool(j.get("enabled")) and cron_state(j) not in _NOT_RUNNING_STATES
+
+
+def cron_currently_failing(j: dict[str, Any]) -> bool:
+    """A job that failed last time AND will run again — what a counter should report as needing action.
+    A paused/completed/disabled job keeps its last error in the store (history stays visible) but is not counted."""
+    return cron_will_run_again(j) and j.get("last_status") == "error"
+
+
 def cron_summary(profile: str) -> dict[str, Any]:
     p = profile_home(profile) / "cron" / "jobs.json"
     if not p.is_file():
@@ -132,13 +156,17 @@ def cron_summary(profile: str) -> dict[str, Any]:
     by_state: dict[str, int] = {}
     errors = []
     for j in jobs:
-        st = j.get("state") or ("scheduled" if j.get("enabled") else "disabled")
+        st = cron_state(j)
         by_state[st] = by_state.get(st, 0) + 1
         if j.get("last_status") == "error":
             errors.append({"id": (j.get("id") or "")[:12], "name": (j.get("name") or "")[:60], "state": st,
-                           "last_run_at": j.get("last_run_at"), "last_error": (j.get("last_error") or "")[:140] or None})
+                           "last_run_at": j.get("last_run_at"), "last_error": (j.get("last_error") or "")[:140] or None,
+                           "enabled": j.get("enabled"), "will_run_again": cron_will_run_again(j)})
     return {"jobs": len(jobs), "by_state": by_state, "active": by_state.get("scheduled", 0),
-            "paused": by_state.get("paused", 0), "last_status_error": errors}
+            "paused": by_state.get("paused", 0), "last_status_error": errors,
+            # Two totals, never one ambiguous number: history stays visible, but only these need action now.
+            "failing_current": sum(1 for j in jobs if cron_currently_failing(j)),
+            "failing_historical": sum(1 for j in jobs if j.get("last_status") == "error")}
 
 
 def kanban_config(profile: str = "default") -> dict[str, Any]:

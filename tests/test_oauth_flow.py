@@ -444,3 +444,15 @@ def test_revoke_accepts_basic_auth(env):
     r = c.post("/revoke", data={"token": tok["access_token"]}, headers=_basic(cid, secret))
     assert r.status_code == 200
     assert _mcp_status(c, tok["access_token"]) == 401
+
+
+def test_using_an_access_token_marks_its_key_as_used(env):
+    c, app, cid, secret = env
+    r, key = _auth_code_grant(c, app, cid, secret)
+    tokens = r.json()
+    rec = next(k for k in app.keystore.list() if key.split("_")[1] == k.id)
+    rec.last_used, app.keystore._flushed = 1.0, {}
+    app.keystore._save()
+    r = c.post("/mcp", headers={**MCP_HEADERS, "Authorization": f"Bearer {tokens['access_token']}"}, json=MCP_INIT)
+    assert r.status_code == 200, r.text
+    assert app.keystore.get(rec.id).last_used > 1.0

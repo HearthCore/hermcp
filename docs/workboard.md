@@ -8,6 +8,9 @@ Each section is the answer of an existing tool and needs the right to call that 
 
 | Section | Source | Limit |
 |---|---|---|
+| Health: `verdict`, reachable profiles, open counts | `ledger` | |
+| Failing: cron jobs that will run again and failed last time | `cron_list` (`jobs.json`) | 10, all profiles |
+| Failing: unsettled failed or lost runs | `inbox_list` | 10 |
 | Bot chats: each profile's `Bot Chat` | `chat_named_chats` | 6 profiles |
 | Running now | `agents_live` | 15 |
 | Recent sessions (titles, no message text) | `sessions_list` | 5 per profile, 20 |
@@ -15,6 +18,8 @@ Each section is the answer of an existing tool and needs the right to call that 
 | The key's own workstreams with runs and cards | `runs_active` for runs, `kanban_list` for cards | 10, 20 members each, 3 boards |
 
 A workstream appears under a bot chat when one of its runs ran in that chat's session. A chat that was compacted since has a new session ID, so an older workstream then appears in its own list. Workstreams of other keys are never listed, not even for an admin.
+
+When there are more profiles than the view reads, its footer says how many are shown and names the others (`profiles.not_shown`). Rows open on click and show the fields the answer already carries; opening a row reads nothing.
 
 The view reads once when it opens and again on "Refresh". It does not poll. One `workboard` call counts as one call against the key's rate limit and writes one audit record.
 

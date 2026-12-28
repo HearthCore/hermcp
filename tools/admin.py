@@ -8,7 +8,7 @@ from ..keys import KeyStore
 from . import reg
 
 
-@reg.tool("audit_tail", toolset="admin", access="admin", core=True,
+@reg.tool("audit_tail", toolset="admin", access="admin",
           description="Tail the hermcp audit log (who called which tool, args redacted, status, duration).",
           properties={"lines": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
                       "tool": {"type": "string", "maxLength": 80},
@@ -19,7 +19,7 @@ def audit_tail(ctx, lines=50, tool=None, key=None):
     return {"count": len(recs), "records": recs}
 
 
-@reg.tool("keys_list", toolset="admin", access="admin", core=True,
+@reg.tool("keys_list", toolset="admin", access="admin",
           description="List hermcp keys with scopes and last use (never the secrets).")
 def keys_list(ctx):
     return {"keys": [r.public() for r in KeyStore(ctx.settings.data / "keys.json").list()]}

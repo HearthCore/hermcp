@@ -412,7 +412,7 @@ Der Ledger entscheidet **nicht selbst**, was Aufmerksamkeit ist. Diese Entscheid
 einer Stelle — `adapters/attention.py` (Einstufung, Text, Zähler) und `Inbox.attention_view()` (die
 Abfrage) — und wird von beiden Seiten benutzt:
 
-* die MCP-Tools `ledger` (`attention.failed_runs_24h`, `attention.approvals`), `inbox_poll`,
+* die MCP-Tools `ledger` (`attention.failed_runs_24h`, `attention.approvals`; `plugin_host_crash` und `failed_cron` kommen aus Gateway-Log und `jobs.json`), `inbox_poll`,
   `inbox_list` und das neue `inbox_attention`;
 * die Ledger-Seite, die für ihren Attention-Teil `inbox_attention` aufruft.
 
@@ -553,7 +553,10 @@ Why those shapes:
 Neben dem Schlüssel-Weg gibt es auf derselben Seite eine **Browser-Anmeldung über denselben
 Hermes-OIDC-Adapter** (#120), auf den sich der MCP-OAuth-Flow stützt. Sie ist aus, bis drei Dinge
 zusammenkommen; fehlt eins, bleibt der Schlüssel-Weg unverändert und die Seite erklärt in einer
-Zeile, warum kein SSO-Knopf erscheint.
+Zeile, warum kein SSO-Knopf erscheint: nicht eingeschaltet, nicht vollständig eingerichtet oder beim Identity Provider
+nicht startbar (#250). Die fehlende Einstellung steht im Server-Log und in `hermes hermcp doctor`, nicht auf der Seite;
+`doctor` prüft nur die Konfiguration, nicht den Provider. Der SSO-Knopf antwortet mit einer Seite, die selbst zum
+Provider navigiert, weil `form-action 'self'` eine Weiterleitung nach dem Formular-POST blockiert (#252).
 
 ```bash
 # Owner-Aufgabe auf dem Host (Unit-Datei oder ~/.hermes/.env der Instanz):

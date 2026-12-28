@@ -129,7 +129,7 @@ def test_scopes(box):
                             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         return {t["name"] for t in r.json()["result"]["tools"]}
     assert {"inbox_poll", "inbox_ack"} <= names("voice") and "inbox_push" not in names("voice")
-    assert "inbox_push" in names("producer")
+    assert "inbox_push" not in names("producer")                # unlisted since #239, run through hermes_call
 
 
 def test_push_rate_limit(home):

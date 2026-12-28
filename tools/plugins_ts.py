@@ -79,7 +79,7 @@ def plugins_list(ctx, user_only=False, enabled_only=False, view="list", include=
     if view == "summary":
         return {"installed": len(data), "matching": len(rows), "active": n_active, "disabled": len(rows) - n_active,
                 "by_source": L.tally([{**_prow(p), "source": str(p.get("source")).split("@")[0]} for p in rows], "source"),
-                "by_status": L.tally([{"status": p.get("status"), "active": True} for p in rows], "status")}
+                "by_status": L.tally([{"status": p.get("status"), "active": p.get("status") == "enabled"} for p in rows], "status")}
     out = []
     for p in shown:
         r = _prow(p)
