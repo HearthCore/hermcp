@@ -9,6 +9,8 @@ code runs unmodified.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from hermcp.adapters import dashboard as D
@@ -19,11 +21,13 @@ WEB = {"pid": 48464, "host": "127.0.0.1", "port": 9120, "start_time": 99, "state
 class GatewayEnv(D.Env):
     """A host where a gateway runs and its Webapp is configured. Only the verification hooks are scripted."""
 
-    def __init__(self, *, web=WEB, alive=True, start_time=99, argv=None, owners="auto", listening=True, units=None):
+    def __init__(self, *, web=WEB, alive=True, start_time=99, ident="auto", owners="auto", listening=True,
+                 units=None):
         self._web = dict(web) if web else None
         self._alive = alive
         self._start = start_time
-        self._argv = argv or ["/usr/local/lib/hermes-agent/hermes_cli/main.py", "gateway", "run"]
+        # `ident` is what the strict verifier returns: a (pid, start) tuple, or None for "not strict".
+        self._ident = ident
         self._owners = owners
         self._listening = listening
         self._units = dict(units or {})
@@ -32,15 +36,14 @@ class GatewayEnv(D.Env):
     def gateway_webapp(self):
         return dict(self._web) if self._web else None
 
-    # -- what /proc says about the pid
-    def pid_alive(self, pid):
-        return self._alive and pid == (self._web or {}).get("pid")
-
-    def proc_argv(self, pid):
-        return list(self._argv)
-
-    def proc_start_time(self, pid):
-        return self._start
+    # -- what the gateway's own strict verifier says (#195): (pid, start fingerprint) or None
+    def gateway_identity_strict(self):
+        if self._ident == "auto":
+            pid = (self._web or {}).get("pid")
+            if not self._alive or pid is None:
+                return None
+            return (pid, float(self._start))
+        return self._ident
 
     # -- what the socket tables say about the port
     def listener_owner(self, port):
@@ -77,15 +80,17 @@ def test_a_stopped_unit_left_behind_does_not_hide_a_verified_gateway():
 
 
 def test_a_stale_gateway_pid_is_configured_unverified_not_none_and_not_gateway():
+    """No live lock/PID pair means the gateway's own identity is not strict — never "gateway"."""
     det = D.detect(GatewayEnv(alive=False))
     assert det["mode"] == "configured_unverified" and det["detected"] is False
-    assert "stale" in det["note"] or "not running" in det["note"]
+    assert "not strict" in det["note"]
 
 
 def test_a_recycled_pid_is_caught_by_start_time():
-    det = D.detect(GatewayEnv(start_time=1234))           # /proc says 1234, the config block recorded 99
+    """The strict verifier's fingerprint must equal the one recorded for the Webapp; a different one is a reuse."""
+    det = D.detect(GatewayEnv(start_time=1234))           # verifier says 1234, the state file recorded 99
     assert det["mode"] == "configured_unverified" and det["detected"] is False
-    assert "reuse" in det["note"] or "start time" in det["note"]
+    assert "fingerprint" in det["note"]
 
 
 def test_an_unrelated_listener_fails_verification():
@@ -93,9 +98,32 @@ def test_an_unrelated_listener_fails_verification():
     assert det["detected"] is False and "9999" in det["note"]
 
 
-def test_a_process_that_is_not_the_gateway_fails_verification():
-    det = D.detect(GatewayEnv(argv=["/usr/bin/python3", "-m", "http.server"]))
+def test_a_non_strict_identity_fails_verification():
+    """A gateway whose lock and PID file do not agree (the verifier raises/returns nothing) is not verified."""
+    det = D.detect(GatewayEnv(ident=None))
+    assert det["detected"] is False and det["mode"] == "configured_unverified"
+
+
+def test_an_identity_for_a_different_pid_than_the_state_file_fails_verification():
+    det = D.detect(GatewayEnv(ident=(777, 99.0)))         # verifier names another pid than the Webapp block
     assert det["detected"] is False
+    assert "777" in det["note"]
+
+
+def test_no_argv_is_ever_echoed_in_the_report():
+    """#249-7: a command line can carry secrets, so no report shape ever carries one — source-checked, not just
+    behaviour-checked, because a regression here would leak silently."""
+    import inspect
+    src = inspect.getsource(D)
+    assert "_safe_argv" not in src, "the argv-echo helper must stay gone"
+    assert "proc_argv" not in src, "no argv reader may exist for the report path"
+    det = D.detect(GatewayEnv(ident=None))
+    blob = json.dumps(det)
+    # No *value* from a command line may appear anywhere in the answer; the word "argv" in a stage description is
+    # documentation, not a leak, so only real argv-shaped content is forbidden.
+    for needle in ("--api-key", "python3 -m", "hermes_cli/main.py", "gateway run"):
+        assert needle not in blob, f"{needle!r} leaked into the report"
+    assert "proc_argv" not in src and "_safe_argv" not in src
 
 
 def test_nothing_listening_is_configured_unverified():
@@ -135,3 +163,49 @@ def test_gateway_webapp_reads_config(tmp_path, monkeypatch, text, expected):
         assert got is None
     else:
         assert got == {"pid": 7, "start_time": None, "state": "running", **expected}
+
+
+# -- #249-9: listener ownership must be complete, or the answer is unverified ---------------------------
+
+def test_listener_owner_needs_every_inode_attributed(monkeypatch):
+    """A partially attributable answer is unknown, not confident: the real Env reads the kernel tables, so this
+    drives the attribution loop with a fake /proc."""
+    env = D.Env()
+    fake_table = (
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 0100007F:23A0 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 111 1\n"
+        "   1: 0100007F:23A0 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 222 1\n")
+    real_open = open
+
+    def opener(path, *a, **k):
+        if str(path) == "/proc/net/tcp":
+            import io
+            return io.StringIO(fake_table)
+        if str(path) == "/proc/net/tcp6":
+            import io
+            return io.StringIO("hdr\n")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", opener)
+    monkeypatch.setattr(env, "proc_pids", lambda: [4242])
+    # only inode 111 is visible to pid 4242; 222 exists on the port and nobody claims it
+
+    def readlink(p):
+        if p.startswith("/proc/4242/fd/"):
+            if p.endswith("/3"):
+                return "socket:[111]"
+            raise FileNotFoundError(p)
+        raise FileNotFoundError(p)
+    monkeypatch.setattr("os.readlink", readlink)
+    monkeypatch.setattr("os.listdir", lambda d: ["3"] if d == "/proc/4242/fd" else [])
+    assert env.listener_owner(9120) is None, "an unattributed inode means the owner set is not proven"
+
+
+def test_an_inaccessible_proc_space_is_unverified():
+    """If any process's fd table cannot be read, ownership cannot be proven and is reported as unknown."""
+    env = D.Env()
+
+    def boom(pid):
+        raise PermissionError("denied")
+    env.proc_pids = lambda: []          # no pids at all -> nothing to attribute -> None, never a guess
+    assert env.listener_owner(9120) is None

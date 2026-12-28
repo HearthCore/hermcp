@@ -15,19 +15,25 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 ### Fixed
 
 - `dashboard_status` reports a dashboard that the gateway serves (`mode: gateway`) instead of `none`, and only on
-  verified evidence ([#239](https://github.com/HearthCore/hermcp/issues/239)): the state file's pid is alive, its
-  start time matches `/proc` (so a recycled pid is caught), its command line is the gateway's, and that pid holds
-  the kernel's LISTEN socket on the configured port (`/proc/net/tcp` inode → `/proc/<pid>/fd`). An open port, an
-  unrelated listener, a stale or shared pid is **not** a hit: the answer is `mode: configured_unverified` with the
-  reason and `detected: false`. Any truthy `webapp.enabled` and any port in 1–65535 are accepted; a non-local host is
-  never probed.
+  verified evidence ([#239](https://github.com/HearthCore/hermcp/issues/239)): Hermes' own strict verifier
+  (`gateway.status.get_running_pid_identity_strict`, the #195 identity check) must confirm the runtime lock and PID
+  file agree on one live pid with an exact start fingerprint, that pid must be the one the `webapp` block was read
+  for, and the recorded fingerprint must match; and every LISTEN inode on the configured port must be attributed to
+  that pid and no other, with every `/proc/<pid>/fd` readable. An open port, an unrelated listener, a stale or shared
+  pid, a non-strict identity or a partly attributable one is **not** a hit: the answer is `mode:
+  configured_unverified` with the reason and `detected: false`. No process command line is read for this or echoed in
+  the answer. Any truthy `webapp.enabled` and any port in 1–65535 are accepted; `host` must parse as a loopback
+  address or be `localhost` — a name that merely starts with `127.` is never probed.
 - `tools_list` no longer starts the Hermes CLI for every call ([#239](https://github.com/HearthCore/hermcp/issues/239)):
   a listing is reused until the profile's config or plugin directories change, for at most 10 minutes
   (`refresh: true` asks again). That check is coarse — mtime/size of `config.yaml`, `.env` and the two `plugins`
   directories, not a content hash — so a change nested deeper is seen when the directory moves or at the TTL. One
   CLI run per profile and platform at a time: a concurrent caller waits for it instead of starting its own, a result
   is published only when its stamp is unchanged before *and* after the run, and a newer run supersedes an older one,
-  so a slow stale answer cannot overwrite a fresh one. The cache is bounded (32 entries, LRU).
+  so a slow stale answer cannot overwrite a fresh one. A caller that waits for a run already in flight revalidates
+  the entry against the current stamp afterwards and runs for itself if it is not fresh, or if the wait timed out —
+  a cached answer is never substituted for a failure. The cache is bounded (32 entries, LRU) and so is the
+  generation bookkeeping.
 - **Ledger sign-in page no longer calls an unconfigured SSO "temporarily unavailable":** it now says
   whether single sign-on is not switched on, not fully set up, or could not be started at the identity
   provider. The missing setting is named in the server log and in `hermes hermcp doctor`, not on the page.

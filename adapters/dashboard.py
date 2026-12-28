@@ -26,6 +26,7 @@ import shlex
 import signal
 import socket
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -101,11 +102,6 @@ class Env:
         except PermissionError:
             return True
 
-    def proc_argv(self, pid: int) -> list[str]:
-        """argv of a pid from /proc/<pid>/cmdline, empty when it cannot be read."""
-        raw = self.proc_file(pid, "cmdline") or b""
-        return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
-
     def proc_start_time(self, pid: int) -> int | None:
         """Field 22 of /proc/<pid>/stat: start time in clock ticks since boot. Identifies this exact process, so a
         recycled pid cannot be mistaken for the one a state file recorded. None when unreadable."""
@@ -118,18 +114,6 @@ class Env:
             return int(tail[19])                            # field 22 overall = index 19 after comm/state
         except (ValueError, IndexError):
             return None
-
-    def pid_is_gateway(self, pid: int, head: dict[str, Any] | None = None) -> bool:
-        """Does this pid run the Hermes gateway? Checked against the recorded argv of the state file when there is
-        one, else against the live command line: the launcher may exec `python -I -c '<bootstrap>' gateway run`, so
-        the `gateway` subcommand plus a hermes entry point is what counts, not an exact path."""
-        argv = [a.lower() for a in self.proc_argv(pid)]
-        if not argv:
-            return False
-        joined = " ".join(argv)
-        if "gateway" not in argv and "gateway" not in joined:
-            return False
-        return any("hermes" in a or a.endswith("main.py") or "-c" == a for a in argv)
 
     def kill(self, pid: int, sig: int) -> None:
         os.kill(pid, sig)
@@ -201,6 +185,48 @@ class Env:
         return {"pid": pid, "host": host, "port": port, "start_time": head.get("gateway_start_time"),
                 "state": head.get("gateway_state")}
 
+    def gateway_identity_strict(self) -> tuple[int, float] | None:
+        """The gateway's verified `(pid, start fingerprint)` from Hermes' own strict verifier, or None.
+
+        `gateway.status.get_running_pid_identity_strict` requires a held runtime lock *and* a PID file that agree on
+        the pid, a live process, and an exact start fingerprint that matches both records; it raises on anything
+        ambiguous. Any failure — import, malformed runtime state, disagreement — is `None`, i.e. "not verified".
+        """
+        try:
+            # The Hermes installation must be importable: `gateway.status` pulls in its sibling modules by bare name.
+            root = str(self.hermes_root())
+            if root and root not in sys.path:
+                sys.path.insert(0, root)
+            from gateway.status import get_running_pid_identity_strict
+        except Exception:  # noqa: BLE001 - no Hermes runtime to ask: not verified
+            return None
+        try:
+            ident = get_running_pid_identity_strict(self.pid_path())
+        except Exception:  # noqa: BLE001 - ambiguous runtime state is "not verified", never an error of the status call
+            return None
+        if not ident or len(ident) != 2:
+            return None
+        pid, start = ident
+        if not isinstance(pid, int) or pid <= 0 or start is None:
+            return None
+        return int(pid), float(start)
+
+    def hermes_root(self) -> Path:
+        """Where Hermes itself is installed: derived from the binary, so it follows whatever profile binary runs."""
+        import shutil
+        bin_path = shutil.which(self.hermes_bin()) or ""
+        # <root>/venv/bin/hermes -> <root>, or <root>/bin/hermes -> <root>
+        p = Path(bin_path).resolve() if bin_path else Path("")
+        for cand in (p.parent.parent, p.parent.parent.parent):
+            if (cand / "gateway" / "status.py").is_file():
+                return cand
+        return p.parent.parent if bin_path else Path("")
+
+    def pid_path(self) -> Path:
+        """The gateway PID file this profile's runtime uses."""
+        from ..settings import hermes_home
+        return hermes_home() / "gateway.pid"
+
     def listener_owner(self, port: int) -> set[int] | None:
         """The PIDs that hold a LISTEN socket on `port`, read from the kernel's own tables.
 
@@ -227,23 +253,36 @@ class Env:
                 continue
         if not inodes:
             return None
+        # Every matching inode must be attributed and every process's fds must be readable: a half-answer (some
+        # fds unreadable, usually another user's process) could hide the real owner, so it is reported as unknown
+        # rather than as a confident, incomplete set.
         owners: set[int] = set()
+        matched: set[str] = set()
+        inaccessible = 0
         for pid in self.proc_pids():
             fd_dir = f"/proc/{pid}/fd"
             try:
-                for fd in os.listdir(fd_dir):
-                    try:
-                        target = os.readlink(f"{fd_dir}/{fd}")
-                    except OSError:
-                        continue
-                    if target.startswith("socket:["):
-                        inode = target[len("socket:["):-1]
-                        if inode in inodes:
-                            owners.add(pid)
-                            break
+                fds = os.listdir(fd_dir)
             except OSError:
+                inaccessible += 1                  # this pid's sockets cannot be seen at all
                 continue
-        return owners or None
+            for fd in fds:
+                try:
+                    target = os.readlink(f"{fd_dir}/{fd}")
+                except OSError:
+                    continue                       # the fd closed between listing and reading: a race, not a wall
+                if target.startswith("socket:["):
+                    inode = target[len("socket:["):-1]
+                    if inode in inodes:
+                        matched.add(inode)
+                        owners.add(pid)
+        if not owners:
+            return None
+        if inaccessible or matched != inodes:
+            # Not every listening inode could be attributed (or some fd could not be read): the answer is
+            # incomplete, and an incomplete owner set must never be read as "this pid owns it alone".
+            return None
+        return owners
 
     def euid(self) -> int:
         return os.geteuid()
@@ -454,12 +493,21 @@ def probe_host(host: str) -> str:
 
 
 def _local_host(host: str) -> bool:
-    """True only for an address this process may connect to: loopback, or the wildcard (which means loopback to us).
-    A remote or unresolvable name is never turned into a probe — the check is local by construction."""
+    """True only for a literally parsed loopback address, the wildcard, or the name `localhost`.
+
+    A *hostname* is never trusted because it merely begins with `127.` — `127.0.0.1.nip.io` and friends resolve to
+    something entirely different, and a probe must only ever reach this machine. So the address is parsed with
+    `ipaddress` and must actually be loopback.
+    """
+    import ipaddress
     h = (host or "").strip().strip("[]").lower()
-    if h in ("", "localhost", "0.0.0.0", "::", "::1", "127.0.0.1"):
+    if h in ("", "localhost"):
         return True
-    return h.startswith("127.")
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return False                     # a name, not an address: never a probe target
+    return addr.is_loopback or addr.is_unspecified
 
 
 def _verify_gateway_webapp(env: Env, web: dict[str, Any]) -> dict[str, Any]:
@@ -467,37 +515,35 @@ def _verify_gateway_webapp(env: Env, web: dict[str, Any]) -> dict[str, Any]:
 
     Two separate questions, both answered from evidence rather than from a successful connect:
 
-    * `coherent` — the state file's pid is alive, `/proc/<pid>` is a `hermes … gateway` process, and the pid that
-      the gateway state file names is the same one `/proc` describes (not a recycled pid: start time compared).
-    * `verified` — the kernel's LISTEN socket on the configured port is held by exactly that pid
-      (`/proc/net/tcp` inode → `/proc/<pid>/fd`), and nothing else owns it.
+    * `coherent` — Hermes' own strict verifier (`gateway.status.get_running_pid_identity_strict`, #195) confirms the
+      runtime lock and the PID file agree on one live pid and an exact start fingerprint, that pid is the one the
+      Webapp block was read for, and the recorded fingerprint matches. No argv, no heuristic, no missing field
+      accepted.
+    * `verified` — every LISTEN inode on the configured port (`/proc/net/tcp{,6}`) is attributed to that pid and no
+      other (`/proc/<pid>/fd`), with every fd readable. An incomplete attribution — unreadable `/proc`, an
+      unattributed inode — is not verified.
 
-    A port that merely accepts a connection fails `verified`; an unrelated listener fails it too; a stale pid
-    fails `coherent`. Anything that cannot be established is reported as not verified, never as verified.
+    A port that merely accepts a connection fails `verified`; an unrelated listener fails it; a stale or
+    non-strict identity fails `coherent`. Nothing here echoes a process command line.
     """
     pid = web.get("pid")
     out: dict[str, Any] = {"coherent": False, "verified": False, "owners": set(), "why": ""}
     if not isinstance(pid, int) or pid <= 0:
         out["why"] = "the gateway state file names no pid"
         return out
-    if not env.pid_alive(pid):
-        out["why"] = f"the gateway pid {pid} from the state file is not running (stale pid)"
+    # Identity comes from Hermes' own strict verifier (#195): live lock + PID file must agree on the pid, the process
+    # must exist, and the exact start fingerprint must match both records. No argv heuristic, no accepting a missing
+    # field — anything less is `configured_unverified`.
+    ident = env.gateway_identity_strict()
+    if ident is None:
+        out["why"] = "the gateway's own PID identity is not strict (lock and PID file do not agree, or are unreadable)"
         return out
-    # The state the same read of the state file already reported, and what the kernel says about that pid now.
-    state = web.get("state")
-    if state is not None and str(state) not in ("running", "starting"):
-        out["why"] = f"the gateway state file says {state!r}, not a running gateway"
+    ident_pid, ident_start = ident
+    if ident_pid != pid:
+        out["why"] = f"the state file names pid {pid}, the verified gateway identity is pid {ident_pid}"
         return out
-    # A recycled pid: the state file recorded the process start time; /proc must agree, or this pid is another
-    # process that happened to get the same number.
-    recorded = web.get("start_time")
-    actual = env.proc_start_time(pid)
-    if recorded is not None and actual is not None and int(recorded) != int(actual):
-        out["why"] = (f"pid {pid} is not the gateway the state file recorded: its start time is {actual}, "
-                      f"the file says {recorded} (the pid was reused)")
-        return out
-    if not env.pid_is_gateway(pid):
-        out["why"] = f"pid {pid} is running but is not the hermes gateway (command line: {_safe_argv(env.proc_argv(pid))})"
+    if ident_start is None or web.get("start_time") is None or int(ident_start) != int(web["start_time"]):
+        out["why"] = "the verified start fingerprint does not match the one recorded for this Webapp"
         return out
     out["coherent"] = True
     owners = env.listener_owner(web["port"])
@@ -516,12 +562,6 @@ def _verify_gateway_webapp(env: Env, web: dict[str, Any]) -> dict[str, Any]:
     out["verified"] = True
     out["why"] = "the gateway pid holds the LISTEN socket on the configured port"
     return out
-
-
-def _safe_argv(argv: list[str]) -> str:
-    """Enough of argv to identify a process, never a value that looks like a secret."""
-    keep = [a for a in argv if not any(s in a.lower() for s in ("key", "token", "secret", "password"))]
-    return " ".join(keep[:6]) or "(empty)"
 
 
 def scrub_argv(argv: list[str]) -> list[str]:

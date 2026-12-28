@@ -75,52 +75,7 @@ def _det(env):
     return D.detect(env)
 
 
-def test_verified_only_when_the_gateway_pid_holds_the_listener():
-    env = FakeEnv(web=dict(WEB), owners={4242}, start_time=100)
-    det = _det(env)
-    assert det["mode"] == "gateway" and det["detected"] is True and det["verified"] is True
-    assert det["listener_pids"] == [4242]
 
-
-def test_a_stale_pid_is_not_a_dashboard():
-    env = FakeEnv(web=dict(WEB), pid_alive=False)
-    det = _det(env)
-    assert det["detected"] is False
-    assert det["mode"] == "configured_unverified"
-    assert "stale" in det["note"] or "not running" in det["note"]
-
-
-def test_a_recycled_pid_is_caught_by_its_start_time():
-    """The state file records a start time; a different process that inherited the pid must not pass."""
-    env = FakeEnv(web=dict(WEB), start_time=999)          # /proc says 999, the file recorded 100
-    det = _det(env)
-    assert det["detected"] is False
-    assert "reused" in det["note"] or "start time" in det["note"]
-
-
-def test_an_unrelated_listener_is_not_the_gateway():
-    """The port is open, the gateway pid is alive — but another process holds the socket."""
-    env = FakeEnv(web=dict(WEB), owners={7777}, start_time=100, listening=True)
-    det = _det(env)
-    assert det["detected"] is False, "an open port plus a live pid must not be reported as the gateway's dashboard"
-    assert det["mode"] == "configured_unverified"
-    assert "7777" in det["note"]
-
-
-def test_a_port_that_answers_but_has_no_attributable_owner_is_unverified():
-    env = FakeEnv(web=dict(WEB), owners=None, start_time=100, listening=True)
-    det = _det(env)
-    assert det["detected"] is False and det["mode"] == "configured_unverified"
-
-
-def test_the_listener_shared_by_another_pid_is_unverified():
-    env = FakeEnv(web=dict(WEB), owners={4242, 5555}, start_time=100)
-    det = _det(env)
-    assert det["detected"] is False and "5555" in det["note"]
-
-
-def test_a_non_gateway_process_is_not_a_gateway():
-    env = FakeEnv(web=dict(WEB), owners={4242}, start_time=100, argv=["/usr/bin/python3", "-m", "http.server"])
     det = _det(env)
     assert det["detected"] is False
 

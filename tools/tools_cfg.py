@@ -29,6 +29,7 @@ NAMES = {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_.:
 # of starting its own. A result is published only when its generation is still the newest for the key *and* the
 # stamp is unchanged, so a slow run that started before a config change can never overwrite the newer answer.
 LISTING_TTL = 600.0
+WAIT_S = 120.0                                                 # how long a waiter holds for the run in flight
 MAX_CACHE = 32                                                 # bounded; a profile x platform matrix is small
 _CACHE: OrderedDict[tuple[str, str], tuple[tuple, float, str]] = OrderedDict()   # key -> (stamp, taken, text)
 _GEN: dict[tuple[str, str], int] = {}                          # key -> generation allowed to publish
@@ -66,7 +67,12 @@ def _store(key: tuple[str, str], stamp: tuple, text: str, generation: int) -> No
 
 
 def _listing(profile: str, platform: str, refresh: bool) -> tuple[str, float]:
-    """(listing text, age in seconds). One CLI run per profile and platform while nothing changed."""
+    """(listing text, age in seconds). One CLI run per profile and platform while nothing changed.
+
+    A caller either takes ownership of a run or waits for the one in flight, and then decides for itself. Waiting is
+    never a reason to hand back a cache hit: after the wait the entry is revalidated against the *current* stamp,
+    and if it is not fresh the caller runs — which re-raises whatever the CLI raises.
+    """
     key = (str(profile_home(profile)), platform)
     stamp = _stamp(profile)
     with _LOCK:
@@ -76,22 +82,52 @@ def _listing(profile: str, platform: str, refresh: bool) -> tuple[str, float]:
             age = round(time.monotonic() - hit[1], 1)
             meta.note_source("cache")
             return hit[2], age
-        running = _RUNNING.get(key)
-        if running is not None and not refresh:
-            mine = False                                       # join the run in flight
+        running = None if refresh else _RUNNING.get(key)
+        if running is not None:
+            generation = None
         else:
-            mine = True
-            _GEN[key] = _GEN.get(key, 0) + 1                   # a new run supersedes any older one
-            generation = _GEN[key]
-            running = _RUNNING[key] = threading.Event()
-    if not mine:
-        running.wait(timeout=120.0)
+            generation, running = _begin(key)
+
+    if generation is None:
+        # Join the run in flight. If it finished, revalidate; otherwise run under our own generation.
+        finished = running.wait(timeout=WAIT_S)
+        if not finished:
+            meta.note_source("cache_waiter_timeout")
         with _LOCK:
             hit = _CACHE.get(key)
-        if hit is not None:
-            return hit[2], round(time.monotonic() - hit[1], 1)
-        return _listing(profile, platform, False)              # the run published nothing: read for ourselves
+            if finished and hit is not None and _fresh(hit, _stamp(profile)):
+                return hit[2], round(time.monotonic() - hit[1], 1)
+            # Never recurse: claim a generation only if the key is free, else run unjoined (worst case duplicate work
+            # for one call, never a loop and never a stale answer).
+            if key in _RUNNING:
+                return _run_cli(profile, platform)
+            generation, running = _begin(key)
+    return _run_and_publish(profile, platform, key, generation, running)
 
+
+def _run_cli(profile: str, platform: str) -> tuple[str, float]:
+    """The CLI call itself; errors propagate unchanged."""
+    text = cli_text(["tools", "list", "--platform", platform], None if profile == "default" else profile,
+                    60).strip()[-15000:]
+    return text, 0.0
+
+
+def _begin(key: tuple[str, str]) -> tuple[int, threading.Event]:
+    """Start a run for `key` under a new generation. Caller holds `_LOCK`. The bookkeeping dictionaries are pruned
+    of keys that are neither cached nor running, so they cannot grow past the cache's own bound."""
+    _GEN[key] = _GEN.get(key, 0) + 1
+    event = _RUNNING[key] = threading.Event()
+    if len(_GEN) > MAX_CACHE * 4:                              # prune leftovers of long-gone profiles
+        live = set(_CACHE) | set(_RUNNING)
+        for stale in [k for k in _GEN if k not in live]:
+            _GEN.pop(stale, None)
+    return _GEN[key], event
+
+
+def _run_and_publish(profile: str, platform: str, key: tuple[str, str], generation: int,
+                     running: threading.Event) -> tuple[str, float]:
+    """One CLI run, published only if it is still the newest for the key and the stamp did not move meanwhile."""
+    stamp = _stamp(profile)
     try:
         text = cli_text(["tools", "list", "--platform", platform], None if profile == "default" else profile,
                         60).strip()[-15000:]
