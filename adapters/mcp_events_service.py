@@ -10,7 +10,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Callable
 
-from . import context_events, mcp_events, mcp_events_transport
+from . import context_events, mcp_events, mcp_events_transport, session_return
 from .subscriptions import bind_subscription, owner_fingerprint
 from ..registry import ToolError
 
@@ -203,6 +203,7 @@ class EventsService:
         fresh = self._record(principal)
         if fresh is None or not hmac.compare_digest(owner_fingerprint(fresh.hash), generation) or expires_at <= now:
             raise PermissionError("subscription authorization expired or changed")
+        session = None
         try:
             if typed[0] is None:
                 # bind_subscription returns the stored subscription id (it may adopt an existing
@@ -219,6 +220,10 @@ class EventsService:
                 self._require_lifecycle(fresh, types, keys)
                 if not mcp_events.authorized(definition.authorize_subscribe, self.inbox, fresh, keys, types, now):
                     raise PermissionError("subscription authorization changed")
+                if kind in session_return.ROOT_KEYS:
+                    session = session_return.subscription_identity(self.inbox, keys, kind)
+                    if session is None:
+                        raise PermissionError("session lineage unavailable")
                 self.inbox.upsert_subscription(subscription_id=sub_id, owner_key_id=fresh.id,
                                                key_fingerprint=generation, callback_url=canonical,
                                                signing_secret=secret, expires_at=expires_at, now=now,
@@ -228,7 +233,10 @@ class EventsService:
                 raise PermissionError("run is not an owned watch") from None
             raise ValueError("subscription invalid or conflicts with an existing run subscription") from None
         refresh = datetime.fromtimestamp(expires_at, timezone.utc).isoformat().replace("+00:00", "Z")
-        return {"id": sub_id, "refreshBefore": refresh, "cursor": None, "truncated": False}
+        result = {"id": sub_id, "refreshBefore": refresh, "cursor": None, "truncated": False}
+        if session is not None:
+            result["session"] = session
+        return result
 
     def unsubscribe(self, principal, params: dict):
         record = self._record(principal)

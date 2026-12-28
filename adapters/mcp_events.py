@@ -119,6 +119,8 @@ FLAT_SELECTORS: dict[str, dict[tuple[str, ...], str]] = {
     # Sorted argument names: flat_selector_kind matches tuple(sorted(arguments)).
     "hermes.cron.run.settled": {("job_id", "profile"): "cron_job"},
     "hermes.workstream.updated": {("workstream_id",): "workstream"},
+    "hermes.session.updated": {("profile", "session_id"): "logical_session",
+                               ("profile", "workflow_session_id"): "workflow_session"},
     # Clarifications (#205): one clarification, or any clarification raised inside a native session chain.
     **{f"hermes.clarify.{state}": {("clarify_id",): "clarify_request", ("session_id",): "session_source"}
        for state in ("requested", "answered", "skipped", "expired", "cancelled")},
@@ -294,3 +296,7 @@ if f"{__package__}.kanban_events" not in _sys.modules:
 from . import lifecycle_events  # noqa: E402
 
 SELECTORS.update(lifecycle_events.registrations())
+
+from . import session_return  # noqa: E402
+
+SELECTORS.update(session_return.registrations())

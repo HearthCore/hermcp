@@ -116,7 +116,7 @@ APPROVAL_OUTCOMES = ("applied", "too_late_already_decided", "not_pending", "expi
 # chat_run_cancel", "interrupted by chat_send mode=interrupt; replaced by run <id>"); steer_count = accepted steers.
 WATCH_NEW_COLUMNS = (("activity", "TEXT"), ("activity_at", "REAL"), ("control", "TEXT"),
                      ("steer_count", "INTEGER NOT NULL DEFAULT 0"),
-                     ("client", "TEXT"), ("client_session", "TEXT"))
+                     ("client", "TEXT"), ("client_session", "TEXT"), ("native_session_id", "TEXT"))
 
 
 def session_brief(row: dict[str, Any]) -> dict[str, Any]:
@@ -202,8 +202,9 @@ def run_approval_key(run_id: str, request_id: str | None, action: str | None, ra
 class Inbox:
     def __init__(self, path: Path, *, max_events: int = 2000, retention_days: float = 14.0,
                  rate_per_min: int = 60, run_max_events: int = 20, watch_max_per_key: int = 50,
-                 watch_ttl_s: float = 86400.0, join_window_min: float = 30.0):
+                 watch_ttl_s: float = 86400.0, join_window_min: float = 30.0, settings=None):
         self.path = Path(path)
+        self.settings = settings
         self.join_window_min = join_window_min
         self.max_events, self.retention_days, self.rate_per_min = max_events, retention_days, rate_per_min
         self.run_max_events, self.watch_max_per_key, self.watch_ttl_s = run_max_events, watch_max_per_key, watch_ttl_s
@@ -623,12 +624,16 @@ class Inbox:
             row = db.execute("SELECT * FROM events WHERE id=?", (eid,)).fetchone()
         return self._row(row) if row else {"id": eid, "ts": ts, "rotated_out": True}
 
-    def _rotate(self, db: sqlite3.Connection, *, typed: bool = False) -> None:
+    def _rotate(self, db: sqlite3.Connection, *, typed: bool = False, session_projection: bool = False) -> None:
         cutoff = (_now().timestamp() - self.retention_days * 86400)
         old = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         # Typed events are hidden from Inbox readers and must not consume the legacy retention budget.
         # IS NOT also includes legacy rows with a NULL origin.
-        partition = "origin IS 'mcp_event'" if typed else "origin IS NOT 'mcp_event'"
+        partition = "origin IS NOT 'mcp_event'"
+        if typed:
+            # Keep the new return projection from shrinking existing exact-event retention.
+            partition = ("origin IS 'mcp_event' AND kind='hermes.session.updated'" if session_projection else
+                         "origin IS 'mcp_event' AND kind<>'hermes.session.updated'")
         # Both event families are durable sources for pending callbacks, even above the soft cap.
         pending_guard = "NOT EXISTS (SELECT 1 FROM event_outbox o WHERE o.event_id=events.id AND o.state='pending')"
         db.execute(f"DELETE FROM events WHERE {partition} AND ts < ? AND {pending_guard}", (old,))  # noqa: S608
@@ -663,10 +668,11 @@ class Inbox:
     def push_system(self, *, kind: str, summary: str, run_id: str, profile: str, requester: str,
                     dedupe_key: str, session_id: str | None = None, approval_id: str | None = None,
                     action: str | None = None, rationale: str | None = None,
-                    severity: str = "info", context_snapshot: dict | None = None) -> dict[str, Any] | None:
+                    severity: str = "info", context_snapshot: dict | None = None,
+                    session_return_status: bool = False) -> dict[str, Any] | None:
         """Watcher-only insert (no token, no HTTP). Returns None for a duplicate or when the per-run
         cap suppresses a non-terminal event."""
-        from . import context_events
+        from . import context_events, session_return
 
         encoded = context_events.encode_snapshot(context_snapshot) if kind in TERMINAL_KINDS else None
         if encoded and (context_snapshot["profile"] != profile or context_snapshot["session_id"] != session_id):
@@ -701,6 +707,8 @@ class Inbox:
                 self._enqueue_watch_terminal(db, run_id, time.time())
                 # Slice projection (hermcp #172): a run of a workstream reached its terminal state.
                 workstream_events.project_run_terminal(self, db, cur.lastrowid)
+                if session_return_status:
+                    session_return.project_run_terminal(self, db, cur.lastrowid)
             self._rotate(db)
             row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
         return self._row(row) if row else None
@@ -729,7 +737,7 @@ class Inbox:
         Pass the existing writer transaction if the source is in this ledger.
         The source supplies a stable identity within the event type, not a new ID per retry.
         """
-        from . import context_events, mcp_events
+        from . import context_events, mcp_events, session_return
 
         encoded = context_events.encode_snapshot(context_snapshot)
         if encoded and not context_events.delivery_snapshot(encoded, name=name, payload=payload, session_id=None):
@@ -757,11 +765,13 @@ class Inbox:
                                (stamp, name, "mcp:" + event_id, event_id, selectors_json, payload_json, encoded))
             if cur.rowcount:
                 self._enqueue_typed_event(conn, cur.lastrowid, time.time())
-                self._rotate(conn, typed=True)
+                self._rotate(conn, typed=True, session_projection=name == session_return.UPDATED)
                 # Slice projection of this very row (hermcp #172): in this transaction, so a workstream
                 # event exists exactly when the source event that describes it does.
                 workstream_events.project_typed(self, conn, event_id=event_id, name=name, selectors=selectors,
                                                 payload=payload, observed_at=observed_at)
+                session_return.project_typed(self, conn, event_id=event_id, name=name, payload=payload,
+                                             observed_at=observed_at)
 
         if db is None:
             with self._session() as conn:
@@ -1039,6 +1049,7 @@ class Inbox:
                             selector_kind: str = "run", selector_keys: dict | None = None,
                             event_types: tuple[str, ...] = ("hermes.run.settled",), include_context: bool = False) -> str:
         """Persist an exact subscription; the legacy run API keeps its watch and uniqueness checks."""
+        from . import session_return
         now = time.time() if now is None else now
         if type(include_context) is not bool:
             raise ToolError("invalid_subscription", "includeContext must be boolean")
@@ -1095,11 +1106,12 @@ class Inbox:
                  expires_at, now, now, selector_kind, keys_json, types_json, int(include_context)))
             if run_id is not None:
                 self._enqueue_watch_terminal(db, run_id, now)
-            # A workstream subscription is created with its retained backlog, in this same transaction
-            # (hermcp #172); every other selector kind keeps its current behaviour.
+            # Load the retained backlog in the subscription transaction, alongside live fan-out.
             workstream_events.enqueue_catchup(self, db, subscription_id=subscription_id,
                                               selector_kind=selector_kind, selector_keys=selector_keys,
                                               event_types=event_types, now=now)
+            session_return.enqueue_catchup(self, db, subscription_id=subscription_id, selector_kind=selector_kind,
+                                           now=now)
         return subscription_id
 
     def context_subscriptions(self, selectors, *, now: float, db: sqlite3.Connection | None = None):
@@ -1283,6 +1295,8 @@ class Inbox:
         time-determined -- the same `now` settles the same rows whoever calls. Returns the number of
         rows it changed (expired + deleted).
         """
+        from . import session_return
+
         now = time.time() if now is None else now
         with self._session() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1299,7 +1313,8 @@ class Inbox:
                 # events subscriber gets a scoped lost signal; never claim the actual run failed.
                 # The umbrella route counts too: the run is a direct member of a workstream its key owns
                 # and that key holds an active workstream subscription (hermcp #172).
-                if terminal is None and (active_sub is not None or self._umbrella_member(db, watch, now)):
+                if terminal is None and (active_sub is not None or self._umbrella_member(db, watch, now)
+                                         or session_return.has_active_watch_route(self, db, watch, now)):
                     ts = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                     lost = db.execute("INSERT INTO events(ts,source,kind,summary,ref,severity,pushed_by,run_id,session_id,"
                                       "profile,requester,origin,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1308,6 +1323,7 @@ class Inbox:
                                        watch["key_name"], "watcher", f"{run_id}:run_lost"))
                     # Slice projection (hermcp #172): the watcher's own lost row, in this transaction.
                     workstream_events.project_run_terminal(self, db, lost.lastrowid)
+                    session_return.project_run_terminal(self, db, lost.lastrowid, expired=True)
                 # If an actual terminal observation won the race, keep it rather than inventing a loss.
                 status = {"run_finished": "completed", "run_failed": "failed", "run_cancelled": "cancelled",
                           "run_lost": "lost", "run_interrupted": "interrupted"}[terminal["kind"]] if terminal else "expired"
@@ -1357,6 +1373,14 @@ class Inbox:
                                      (time.time(), run_id)).rowcount
             if changed:
                 self._enqueue_watch_terminal(db, run_id, time.time())
+
+    def bind_watch_session(self, *, run_id: str, profile: str, key_id: str, session_id: str,
+                           previous: str | None) -> bool:
+        """Store only a verified gateway binding. Requested watch IDs never fill this column."""
+        with self._session() as db:
+            return bool(db.execute(
+                "UPDATE watches SET native_session_id=? WHERE run_id=? AND profile=? AND key_id=? "
+                "AND done=0 AND native_session_id IS ?", (session_id, run_id, profile, key_id, previous)).rowcount)
 
     @staticmethod
     def _enqueue_watch_terminal(db: sqlite3.Connection, run_id: str, now: float) -> int:
@@ -1607,10 +1631,11 @@ class Inbox:
                        (now, now + WS_IDLE_DAYS * 86400, ws_id))
         return {"bound": True, "new": cur.rowcount == 1}
 
-    def ws_session_admission(self, scope: str, run_id: str) -> dict[str, Any] | None:
+    def ws_session_admission(self, scope: str, run_id: str, *, db: sqlite3.Connection | None = None
+                             ) -> dict[str, Any] | None:
         """Only an exact, current reservation and member can supply provenance; legacy rows cannot."""
-        with self._session() as db:
-            rows = db.execute(
+        with (self._session() if db is None else contextlib.nullcontext(db)) as conn:
+            rows = conn.execute(
                 "SELECT n.workstream_id, n.owner_key_id, n.scope, n.ref, n.session_id, n.session_proof, "
                 "a.requested_session_id, a.request_scope FROM ws_nodes n "
                 "JOIN workstreams w ON w.id=n.workstream_id AND w.owner_key_id=n.owner_key_id "
@@ -2089,9 +2114,11 @@ def get_inbox(settings) -> Inbox:
            settings.inbox_run_max_events, settings.inbox_watch_max_per_key, settings.inbox_watch_ttl_hours * 3600.0,
            settings.inbox_join_window_min)
     st = _STORES.get(key)
-    if st is None or (st.max_events, st.retention_days, st.rate_per_min, st.run_max_events, st.watch_max_per_key,
-                      st.watch_ttl_s, st.join_window_min) != cfg:
+    if (st is None or st.settings is None or st.settings.profiles_ignore != settings.profiles_ignore
+            or st.settings.mcp_events != settings.mcp_events or (
+                      st.max_events, st.retention_days, st.rate_per_min, st.run_max_events, st.watch_max_per_key,
+                      st.watch_ttl_s, st.join_window_min) != cfg):
         st = _STORES[key] = Inbox(path, max_events=cfg[0], retention_days=cfg[1], rate_per_min=cfg[2],
                                   run_max_events=cfg[3], watch_max_per_key=cfg[4], watch_ttl_s=cfg[5],
-                                  join_window_min=cfg[6])
+                                  join_window_min=cfg[6], settings=settings)
     return st
