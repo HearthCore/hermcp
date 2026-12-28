@@ -166,7 +166,12 @@ run projection exposes the admission run and its pending controls. Neither
 of those surfaces identifies a worker failure as blocking a particular parent
 return. The workflow channel forwards a worker interaction when a source
 producer supplies the exact worker session. A child prompt that Hermes exposes
-only under its parent appears on that parent's existing route. [Subagent reservation](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/agent/subagents/child_run.py)
+only under its parent appears on that parent's existing route. Native
+`delegate_task` workers have the `clarify` tool excluded. The route covers
+exact worker clarification events if a supported producer supplies them. The
+approval producer also requires a native request ID, which some hook paths lack.
+[Subagent reservation](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/agent/subagents/child_run.py)
+· [Subagent toolsets](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/agent/subagents/toolsets.py)
 · [Gateway progress](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/gateway/run_turn_progress.py)
 · [REST run projection](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/gateway/platforms/api_server_authority_runs.py)
 
