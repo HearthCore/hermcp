@@ -561,3 +561,22 @@ def test_forged_session_cookie(home, idp):
     br.cookies.set(ledger_sso.SESSION_COOKIE, rec.id + "." + "0" * 32, path="/ledger")
     assert br.get("/ledger").status_code == 401
     assert br.get("/ledger/overview").status_code == 401
+
+
+@pytest.mark.parametrize("env,state,sentence", [
+    ({"HERMCP_LEDGER_SSO": "0"}, "off", "not switched on"),
+    ({"HERMCP_LEDGER_OIDC_IDENTITIES": ""}, "setup", "not fully set up"),
+])
+def test_login_screen_says_why_there_is_no_sso(home, idp, env, state, sentence):
+    """Off and half-configured are different problems; neither is "temporarily unavailable",
+    and the page never names the setting."""
+    settings = make_settings(home, idp, **env)
+    seed_key(settings)
+    app = make_app(settings)
+    assert app.ledger_sso.state == state
+    br = browser(app)
+    page = br.get("/ledger")
+    assert sentence in page.text
+    assert "temporarily" not in page.text and "HERMCP_" not in page.text
+    refused = br.get("/ledger/auth/callback?code=x&state=y")
+    assert refused.status_code == 404 and sentence in refused.text

@@ -10,15 +10,59 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 - The connector sign-in pages (OAuth consent with its OIDC button, the OIDC consent step and its error page) use the GDev login look of the Ledger instead of unstyled browser HTML. Forms, checks and permissions are unchanged; their CSP now also allows the inline stylesheet.
 
+### Fixed
+
+- **Ledger sign-in page no longer calls an unconfigured SSO "temporarily unavailable":** it now says
+  whether single sign-on is not switched on, not fully set up, or could not be started at the identity
+  provider. The missing setting is named in the server log and in `hermes hermcp doctor`, not on the page.
+
+## [0.2.4] - 2026-12-27
+
+Feature release for MCP Apps clients, plus a read-only Ledger route foundation and one auth-output
+reliability fix. Nothing here changes an existing deployment unless it is configured to.
+
 ### Added
 
-- **Workboard (`workboard`, MCP Apps):** one read-only view of bot chats, running agents, recent sessions, the key's workstreams and open Kanban cards. Clients can open it from their sidebar or as a side panel. Every section needs the right to call the tool behind it; a section whose tool the key may not call is named in `hidden`. A profile-restricted key only ever sees the profiles it is scoped to. See [Workboard](docs/workboard.md).
+- **Ledger card in the chat (MCP Apps, [#234](https://github.com/HearthCore/hermcp/pull/234)):**
+  clients that support the `io.modelcontextprotocol/ui` extension show a card on `ledger` with
+  verdict, counts, running runs and waiting agent commands, and a button to the canonical
+  [`/approvals`](docs/approvals.md) page. The card decides nothing; a click travels over the same
+  connection and key as the agent's calls, so the button only asks the client to open `/approvals`.
+  Every other client keeps the same text digest. Nothing to configure. See
+  [Ledger card](docs/ledger-card.md).
+
+- **Workboard (`workboard`, MCP Apps, [#235](https://github.com/HearthCore/hermcp/pull/235)):** one
+  read-only overview of bot chats, running agents, recent sessions, the key's workstreams and open
+  Kanban cards, shown as a view in MCP Apps clients and as the same JSON everywhere else. Each
+  section is the answer of an existing tool and needs the right to call it; a section the key may not
+  read is named in `hidden`. A profile-restricted key only ever sees the profiles it is scoped to.
+  See [Workboard](docs/workboard.md).
+
+- **Read-only native Ledger route, foundation
+  ([#237](https://github.com/HearthCore/hermcp/pull/237)):** a host-local channel that lets the
+  gateway's plugin route read the standalone server's Ledger projections. Identity is the kernel-
+  attested peer credential (`SO_PEERCRED`) on a `0600` socket in a `0700` directory, not a
+  forwarded ticket; the data root is bound to the profile, and a hosted server refuses before any
+  loopback attempt. The channel answers two read operations and has no write path, and it
+  publishes and unpublishes with the server's lifecycle. A request admitted only by a plugin
+  activation token or a hosted bare boolean is refused with `401`. This is the route and its
+  authority — **not** a rendered native dashboard tab and **not** a browser session mint; that
+  remainder stays open in [#207](https://github.com/HearthCore/hermcp/issues/207) and
+  [#228](https://github.com/HearthCore/hermcp/pull/228). See
+  [Native Ledger bridge](docs/native-ledger-bridge.md).
+
+### Fixed
+
+- **Provider login output no longer loses the prompt under load:** the PTY reader broke out on the
+  first short read instead of draining until the stream settled, so a CLI that prints its URL and
+  then its prompt in two reads could drop the second one. `url` and `code` were then parsed from what
+  arrived while the tail came from the transcript, and the two disagreed. The reader now drains until
+  400 ms of silence or the deadline, and derives both from the accumulated transcript. A single-write
+  CLI pays about 0.4 s rather than the whole wait.
 
 ## [0.2.3] - 2026-12-27
 
 ### Added
-
-- **Ledger card in the chat (MCP Apps):** clients with the `io.modelcontextprotocol/ui` extension show a card on `ledger` with verdict, counts, running runs, waiting approvals and a button to `/approvals`. The card decides nothing, and other clients keep the text digest. See [Ledger card](docs/ledger-card.md).
 
 - Optional browser sign-in for the Ledger (`HERMCP_LEDGER_SSO`): a separate, short-lived, opaque read-only session cookie, issued after the shared Hermes OIDC adapter verifies the identity and a configured `HERMCP_LEDGER_OIDC_IDENTITIES` entry maps it to an active key by ID. The API-key path, `HERMCP_LEDGER_AUTH=none` and every existing deployment behave exactly as before; nothing new is on unless the setting is. The session is revalidated against the key store on every request (revoke, expiry and rotation end it; a scope change is picked up), carries only the mapped key's scopes, never contains the key's token, and shares no cookie, state space or mapping with the MCP OAuth flow. The login screen follows the shared GDev login pattern (explicit API-key form, `or` separator, optional SSO button), with a bounded `HERMCP_OIDC_LABEL` and English/German text ([#206](https://github.com/HearthCore/hermcp/issues/206)).
 
