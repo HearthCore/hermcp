@@ -55,7 +55,7 @@ def _card(row: dict, *, you: bool = False, show_key: bool = False) -> dict:
     return out
 
 
-@reg.tool("session_card_set", toolset="inbox",
+@reg.tool("session_card_set", toolset="inbox", core=True,
           description=("Register this session and get its client_session handle, or update its card. Without "
                        "client_session a new card is created (hermcp shapes the handle by the kind of client; if you "
                        "pass native_id, e.g. Claude Code's session id, registering again returns the same card). "
@@ -180,7 +180,7 @@ def _claim(ctx, box, client_session, kind, purpose, role, native, claim_runs, cl
             "usage": USAGE}
 
 
-@reg.tool("session_cards_list", toolset="inbox",
+@reg.tool("session_cards_list", toolset="inbox", core=True,
           description=("List session cards: handle, client, kind, purpose, role, last_seen and how many runs are open. "
                        "Default scope=own lists the cards this key registered (use it to find your handle again; pass "
                        "your handle as client_session to have it marked `you`). scope=all lists cards of every key "
@@ -197,7 +197,7 @@ def session_cards_list(ctx, scope="own", client_session=None, limit=50):
 
 
 
-@reg.tool("clients_overview", toolset="inbox",
+@reg.tool("clients_overview", toolset="inbox", core=True,
           description=("Which client serves which session, in one call: sessions grouped by client (Cowork, ClaudeAI, "
                        "Claude Code, ...), each with kind, purpose, role, last_seen, `state` (active: seen within "
                        "`active_window_minutes` or has open runs; otherwise idle) and its open runs (run_id, profile, "

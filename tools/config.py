@@ -18,7 +18,7 @@ def config_get(ctx, key: str | None = None):
     return H.get_value(ctx.profile, key)
 
 
-@reg.tool("config_set", toolset="config", access="write", profile_aware=True, core=True,
+@reg.tool("config_set", toolset="config", access="write", profile_aware=True,
           description=("Set a config value by dotted key. The value is passed as a string and type-coerced; the file is "
                        "validated, a backup is made first, and the change is rolled back if the result is invalid. "
                        "UPPER_CASE env names are refused (use secret_set). "

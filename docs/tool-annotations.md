@@ -6,7 +6,7 @@ Every tool carries a `title` and the four MCP `ToolAnnotations` hints (`readOnly
 
 **Hints are advisory; scopes enforce.** The hints tell a client what kind of prompt to show before it calls a tool. What a key may actually call is decided by its scopes (`access`, `toolsets`, `deny_tools`, plus the explicit `approvals`, `dangerous`, `secrets_write`, `inbox_push` flags), and `tools/list` only advertises what that key may use. Never read a permission out of a hint.
 
-101 of 153 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 52 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
+102 of 154 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 52 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
 
 Class codes (the four booleans, so they cannot drift apart):
 
@@ -121,6 +121,7 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `memory_status` | memory | read | `R` | yes | no | yes | no | Memory status |
 | `hermes_call` | meta | read | `G` | no | yes | no | yes | Call any tool |
 | `hermes_describe_tool` | meta | read | `R` | yes | no | yes | no | Describe a tool |
+| `hermes_guide` | meta | read | `R` | yes | no | yes | no | Workflow guide for this key |
 | `hermes_search_tools` | meta | read | `R` | yes | no | yes | no | Search tools |
 | `hermes_whoami` | meta | read | `R` | yes | no | yes | no | Show this key's identity |
 | `models_alias_remove` | models | write | `C` | no | no | no | no | Models alias remove |

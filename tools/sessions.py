@@ -53,7 +53,7 @@ def sessions_search(ctx, query, limit=10, role=None, source=None):
         return annotate({"count": len(rows), "matches": [S.slim(r, 300) for r in rows]}, ctx.profile)
 
 
-@reg.tool("sessions_get", toolset="sessions", profile_aware=True,
+@reg.tool("sessions_get", toolset="sessions", profile_aware=True, core=True,
           description=("Metadata of one session (title, model, tokens, cost, timestamps). The id may be an unambiguous "
                        "prefix."),
           properties={"session_id": SID, "include_context": CT.INCLUDE_CONTEXT}, required=["session_id"])

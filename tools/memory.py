@@ -6,7 +6,7 @@ from . import reg
 from ._cli import run_write
 
 
-@reg.tool("memory_status", toolset="memory", profile_aware=True, core=True,
+@reg.tool("memory_status", toolset="memory", profile_aware=True,
           description="Show the active memory provider configuration of a profile.")
 def memory_status(ctx):
     prof = None if ctx.profile == "default" else ctx.profile

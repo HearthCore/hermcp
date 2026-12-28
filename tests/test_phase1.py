@@ -309,7 +309,7 @@ def test_read_key_hides_and_rejects_write(happ):
     rt, at = mk(happ, "r", access="read"), mk(happ, "adm", access="admin")
     rn, an = tool_names(c, rt), tool_names(c, at)
     assert "config_set" not in rn and "config_get" in rn
-    assert "config_set" in an
+    assert "chat_send" in an and "chat_send" not in rn
     r = rpc(c, rt, "tools/call", {"name": "config_set", "arguments": {"key": "display.skin", "value": "mono"}})
     body = r.json()["result"]
     assert body["isError"] is True and "forbidden" in body["content"][0]["text"]
@@ -329,9 +329,8 @@ def test_core_tool_count_reasonable(happ):
     c = TestClient(happ.app)
     t = mk(happ, "a", access="admin", approvals=True, secrets_write=True)
     n = tool_names(c, t)
-    # 45 until #205 added the clarification pair (clarify_pending, clarify_answer): the core surface
-    # stays bounded, the long tail stays behind hermes_call.
-    assert 15 <= len(n) <= 47, len(n)
+    # 48 is the agreed listed set (#239, pinned in test_guide): the long tail stays behind hermes_call.
+    assert 15 <= len(n) <= 48, len(n)
     assert len(happ.registry.tools) > len(n)    # long tail lives behind hermes_call
 
 

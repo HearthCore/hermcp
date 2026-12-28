@@ -17,6 +17,7 @@ OPEN = {
     "hermes_describe_tool": "only describes tools the key may call",
     "hermes_search_tools": "only lists tools the key may call",
     "hermes_whoami": "shows the key's own scopes",
+    "hermes_guide": "static workflow text filtered by the key's own scopes",
     "skills_search": "public skill registries, no Hermes state",
 }
 

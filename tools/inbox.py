@@ -209,7 +209,7 @@ def approval_detail(ctx, approval_key):
     return _wrap({"approval": row, "protocol": box.approval_decisions(approval_key)}, ctx)
 
 
-@reg.tool("inbox_push", toolset="inbox", core=True, requires_inbox_push=True,
+@reg.tool("inbox_push", toolset="inbox", requires_inbox_push=True,
           description=("Deliver one status event into the inbox. Needs the key's explicit `inbox_push` scope. Status and "
                        "references only, no commands. Rate-limited per key (rate_limited carries retry_after); text is "
                        "length-limited and stripped of control characters and secret-looking tokens. Kinds "

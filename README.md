@@ -322,17 +322,17 @@ The server runs Streamable HTTP MCP at `/mcp`. Use a securely published URL such
 ## Tool surface and security
 
 > <!-- tool-counts:readme-status -->
-> Today's catalog is **153 tools** — 149 in 18 toolsets plus 4 meta tools — of which
-> **46 are advertised in `tools/list`** (a key sees only what its scopes and opt-in flags allow);
+> Today's catalog is **154 tools** — 149 in 18 toolsets plus 5 meta tools — of which
+> **48 are advertised in `tools/list`** (a key sees only what its scopes and opt-in flags allow);
 > the rest is reachable through `hermes_search_tools` → `hermes_describe_tool` → `hermes_call`.
 > <!-- /tool-counts:readme-status -->
 
 | Catalog | Discovery |
 |---|---|
-| <!-- tool-counts:readme-features-tools -->153 tools, 18 toolsets<!-- /tool-counts:readme-features-tools --> | <!-- tool-counts:readme-features-advertised -->46 advertised<!-- /tool-counts:readme-features-advertised --> directly; the rest through scoped discovery. |
+| <!-- tool-counts:readme-features-tools -->154 tools, 18 toolsets<!-- /tool-counts:readme-features-tools --> | <!-- tool-counts:readme-features-advertised -->48 advertised<!-- /tool-counts:readme-features-advertised --> directly; the rest through scoped discovery. |
 
 <!-- tool-counts:readme-surface -->
-**153 tools — 149 in 18 toolsets plus 4 meta tools — of which 46 are advertised directly.**
+**154 tools — 149 in 18 toolsets plus 5 meta tools — of which 48 are advertised directly.**
 <!-- /tool-counts:readme-surface -->
 
 The recommended workflow starts with `ledger`, then follows the suggested next tool. Use `hermes_search_tools` → `hermes_describe_tool` → `hermes_call` for capabilities not advertised directly. The live key's authorization, not the global catalog count, is the ceiling.
