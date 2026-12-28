@@ -15,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
-from . import oidc_adapter
+from . import auth_page, oidc_adapter
 from .settings import oidc_error
 
 CALLBACK_PATH = "/authorize/oidc/auth/callback"
@@ -24,7 +24,7 @@ TRANSACTION_TTL = 300
 MAX_TRANSACTIONS = 512
 HEADERS = {
     "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
 }
 
 
@@ -52,7 +52,8 @@ def _consent_headers(redirect_uri: str) -> dict[str, str] | None:
         authority += f":{port}"
     headers = dict(HEADERS)
     headers["Content-Security-Policy"] = (
-        f"default-src 'none'; form-action 'self' {parts.scheme}://{authority}; frame-ancestors 'none'")
+        f"default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {parts.scheme}://{authority}; "
+        "frame-ancestors 'none'")
     return headers
 
 
@@ -81,8 +82,10 @@ def _cookie_name(state: str) -> str:
 
 
 def _error(status: int = 400) -> HTMLResponse:
-    return HTMLResponse("OIDC authorization failed. Start again from the client.",
-                        status_code=status, headers=HEADERS)
+    return HTMLResponse(
+        auth_page.render("Sign-in failed", '<p class="err" role="alert">'
+                         "OIDC authorization failed. Start again from the client.</p>"),
+        status_code=status, headers=HEADERS)
 
 
 def _matches(req: Request, state: str, browser: str) -> bool:
@@ -194,12 +197,12 @@ class OIDCFlow:
                 self._consents.pop(nonce, None)
                 return _error(403)
         return HTMLResponse(
-            f'<!doctype html><html lang="en"><meta charset="utf-8"><title>Authorize connector</title>'
-            f'<h1>Authorize connector</h1><p>Client: {client}</p><p>Mapped key: {key}</p>'
-            f'<pre>{authority}</pre><form method="post" action="/authorize/oidc/consent">'
-            f'<input type="hidden" name="consent" value="{nonce}">'
-            '<button name="decision" value="allow">Authorize</button>'
-            '<button name="decision" value="deny">Deny</button></form></html>',
+            auth_page.render("Authorize connector", (
+                f'<p>Client: <code>{client}</code><br>Mapped key: <code>{key}</code></p>'
+                f'<pre>{authority}</pre><form method="post" action="/authorize/oidc/consent">'
+                f'<input type="hidden" name="consent" value="{nonce}">'
+                '<button name="decision" value="allow">Authorize</button>'
+                '<button class="deny" name="decision" value="deny">Deny</button></form>')),
             headers=consent_headers)
 
     async def consent(self, req: Request) -> Response:
