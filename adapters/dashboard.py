@@ -269,6 +269,7 @@ class Env:
         owners: set[int] = set()
         matched: set[str] = set()
         inaccessible = 0
+        incomplete = False
         for pid in self.proc_pids():
             fd_dir = f"/proc/{pid}/fd"
             try:
@@ -279,8 +280,14 @@ class Env:
             for fd in fds:
                 try:
                     target = os.readlink(f"{fd_dir}/{fd}")
+                except PermissionError:
+                    incomplete = True              # cannot read this fd at all: the evidence is not complete
+                    continue
+                except FileNotFoundError:
+                    continue                       # the fd closed between listing and reading: a real race, benign
                 except OSError:
-                    continue                       # the fd closed between listing and reading: a race, not a wall
+                    incomplete = True              # any other failure is not a disappearance either: fail closed
+                    continue
                 if target.startswith("socket:["):
                     inode = target[len("socket:["):-1]
                     if inode in inodes:
@@ -288,7 +295,7 @@ class Env:
                         owners.add(pid)
         if not owners:
             return None
-        if inaccessible or matched != inodes:
+        if incomplete or inaccessible or matched != inodes:
             # Not every listening inode could be attributed (or some fd could not be read): the answer is
             # incomplete, and an incomplete owner set must never be read as "this pid owns it alone".
             return None

@@ -297,3 +297,40 @@ def test_a_gateway_replaced_during_the_socket_scan_is_not_verified():
     det = D.detect(Swapping())
     assert det["detected"] is False
     assert "changed" in det["note"]
+
+
+def test_an_unreadable_fd_fails_closed_but_a_vanished_one_is_benign(tmp_path, monkeypatch):
+    """A `readlink` that raises PermissionError (or any other non-disappearance OSError) means the evidence is
+    incomplete: the owner set may not be read as 'this pid alone'. Only an actually vanished fd is benign."""
+    import io
+
+    tcp = HDR + ROW.format(addr="0100007F", port="23A0", inode="900")
+    env = D.Env()
+
+    def make(opener_for_fd):
+        def opener(path, *a, **k):
+            if str(path) == "/proc/net/tcp":
+                return io.StringIO(tcp)
+            if str(path) == "/proc/net/tcp6":
+                raise FileNotFoundError(str(path))
+            raise FileNotFoundError(str(path))
+        return opener
+
+    for exc, expected, label in (
+        (PermissionError("denied"), None, "permission denied is incomplete evidence"),
+        (OSError("EIO"), None, "any other readlink failure is incomplete evidence"),
+        (FileNotFoundError("gone"), {4242}, "a vanished fd is a real race and benign"),
+    ):
+        monkeypatch.setattr("builtins.open", make(exc))
+        monkeypatch.setattr(env, "proc_pids", lambda: [4242])
+        monkeypatch.setattr("os.listdir", lambda d: ["fd0", "fd1"] if d == "/proc/4242/fd" else [])
+
+        def readlink(p, _exc=exc):
+            if p == "/proc/4242/fd/fd0":
+                return "socket:[900]"
+            if p == "/proc/4242/fd/fd1":
+                raise _exc
+            return "/dev/null"
+
+        monkeypatch.setattr("os.readlink", readlink)
+        assert env.listener_owner("127.0.0.1", 9120) == expected, label

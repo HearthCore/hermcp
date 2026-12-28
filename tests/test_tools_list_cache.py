@@ -295,3 +295,64 @@ def test_a_failing_flight_wakes_its_waiters(home, monkeypatch):
     t.join(timeout=5)
     assert not t.is_alive(), "the waiter was stranded by a failing flight"
     assert errs and "cli died" in errs[0], "the waiter saw the failure, not a hang"
+
+
+# -- #249 round 3 A: a superseded flight's cleanup must not touch the flight that replaced it -------------
+
+def test_a_superseded_flight_cannot_pop_or_signal_the_one_that_replaced_it(home, monkeypatch):
+    """A finishes LATE, after B took the key (what a refresh does to a slow run). A goes through its REAL cleanup.
+    It must not remove B's registration, must not signal B's event, must not cancel B's flight — and must still
+    wake its own waiters. Before the fix it popped and signalled B's event, stranded B's waiters for the whole
+    timeout and let a third caller start while B was still live."""
+    _fake(monkeypatch)
+    key = (str(tools_cfg.profile_home("default")), "cli")
+    a_started, release_a = threading.Event(), threading.Event()
+    b_started, release_b = threading.Event(), threading.Event()
+    ran = []
+
+    def cli_text(argv, prof, timeout):
+        ran.append(time.monotonic())
+        if not a_started.is_set():
+            a_started.set()
+            release_a.wait(5)                       # A is the slow, superseded flight
+            return "from a"
+        b_started.set()
+        release_b.wait(5)
+        return "from b"
+
+    monkeypatch.setattr(tools_cfg, "cli_text", cli_text)
+
+    a = threading.Thread(target=lambda: tools_cfg._listing("default", "cli", True), daemon=True)
+    a.start()
+    assert a_started.wait(2)
+
+    # B takes the key from A, exactly as a non-refresh caller does when it finds no fresh entry.
+    with tools_cfg._LOCK:
+        tok_a = tools_cfg._FLIGHT[key]
+        ev_a = tools_cfg._RUNNING[key]
+        tok_b, ev_b = tools_cfg._begin(key)
+    assert tok_b > tok_a
+
+    waiter = threading.Thread(target=lambda: ev_a.wait(5), daemon=True)
+    waiter.start()
+
+    release_a.set()                                 # A finishes last, into its real `finally`
+    a.join(3)
+    assert not a.is_alive(), "A never finished"
+
+    assert tools_cfg._RUNNING[key] is ev_b, "A removed B's registration: a third caller could now start its own run"
+    assert tools_cfg._FLIGHT[key] == tok_b, "A dropped B's publishing right"
+    assert not ev_b.is_set(), "A signalled B's event: B's waiters would think B is done"
+    waiter.join(2)
+    assert not waiter.is_alive(), "A's own waiters were not released"
+
+    release_b.set()                                 # B runs to completion
+    with tools_cfg._LOCK:
+        mine_b = tools_cfg._RUNNING.get(key) is ev_b
+        if mine_b:
+            tools_cfg._RUNNING.pop(key, None)
+        if tools_cfg._FLIGHT.get(key) == tok_b:
+            tools_cfg._release(key)
+    if mine_b:
+        ev_b.set()
+    assert ev_b.is_set() and tools_cfg._RUNNING == {}

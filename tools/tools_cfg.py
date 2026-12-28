@@ -78,8 +78,14 @@ def _begin(key: tuple[str, str]) -> tuple[int, threading.Event]:
     global _NEXT_TOKEN
     _NEXT_TOKEN += 1
     token = _NEXT_TOKEN
-    event = _RUNNING[key] = threading.Event()
+    event = threading.Event()
+    displaced = _RUNNING.get(key)
+    _RUNNING[key] = event
     _FLIGHT[key] = token
+    if displaced is not None:
+        # Taking the key from a live flight retires it: its own cleanup is now owner-aware and will never signal
+        # this event, so the wake-up is owed here — otherwise its waiters would sit out the whole timeout.
+        displaced.set()
     return token, event
 
 
@@ -160,13 +166,17 @@ def _listing(profile: str, platform: str, refresh: bool) -> tuple[str, float]:
                     _release(key)                # the answer is already stale: nothing may publish it
         return text, 0.0
     finally:
+        # Cleanup is owner-aware: a superseded flight must not be able to pop or signal the flight that replaced
+        # it — doing so would remove B's event, strand B's waiters for the whole timeout and let a third caller
+        # start while B is still live. Only our own event is ever popped and only our own event is ever set.
         with _LOCK:
-            same = _FLIGHT.get(key) == token
-            event = _RUNNING.pop(key, None)
-            if same:
+            mine = _RUNNING.get(key) is in_flight
+            if mine:
+                _RUNNING.pop(key, None)
+            if _FLIGHT.get(key) == token:
                 _release(key)
-        if event is not None:
-            event.set()                              # always wake waiters: even a failure must not strand them
+        if mine:
+            in_flight.set()                          # always wake OUR waiters: even a failure must not strand them
 
 
 @reg.tool("tools_list", toolset="tools", profile_aware=True, core=True,
