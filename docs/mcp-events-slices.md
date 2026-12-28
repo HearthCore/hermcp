@@ -148,9 +148,12 @@ unsubscribe. The subscription ID remains stable across compaction.
   `eventId` and keep the greatest verified `compression_hops` observed for
   the root. Catch-up covers observations made by this producer. Cursor-based
   replay is unavailable.
-- The lightweight turn emitter's existing central Inbox policy supports exact
-  turn events. Logical projection also requires MCP Events opt-in and a
-  configured native profile store in the emitting process.
+- The lightweight turn emitter supplies exact turn events and can project them
+  to the logical root. The live central Inbox policy must advertise MCP Events
+  opt-in, and the emitter's current profile home must match the native profile
+  store derived from that same installation. The emitter uses its existing
+  roster, ignore-list and full-plugin checks. A legacy policy without the opt-in
+  continues to supply exact turn events.
 
 ### Native evidence and coverage
 

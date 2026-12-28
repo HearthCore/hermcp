@@ -2113,11 +2113,11 @@ def get_inbox(settings) -> Inbox:
     cfg = (settings.inbox_max_events, settings.inbox_retention_days, settings.inbox_rate_per_min,
            settings.inbox_run_max_events, settings.inbox_watch_max_per_key, settings.inbox_watch_ttl_hours * 3600.0,
            settings.inbox_join_window_min)
-    # The lightweight turn emitter has a reduced Inbox policy with no native lookup settings.
+    # Legacy Inbox policies omit the logical projection settings.
     session_settings = settings if getattr(settings, "mcp_events", False) else None
     st = _STORES.get(key)
     if (st is None or (st.settings is None) != (session_settings is None)
-            or (session_settings is not None and st.settings.profiles_ignore != session_settings.profiles_ignore)
+            or (session_settings is not None and set(st.settings.profiles_ignore) != set(session_settings.profiles_ignore))
             or (st.max_events, st.retention_days, st.rate_per_min, st.run_max_events, st.watch_max_per_key,
                 st.watch_ttl_s, st.join_window_min) != cfg):
         st = _STORES[key] = Inbox(path, max_events=cfg[0], retention_days=cfg[1], rate_per_min=cfg[2],

@@ -5,6 +5,7 @@ The central service is started for real through ``cli._serve`` (only the lock, p
 uvicorn and the app factory are stubbed), so the policy under test is the one the service publishes.
 The profile process environment is set to values that differ from the service's settings.
 """
+import base64
 import json
 import logging
 import os
@@ -47,9 +48,9 @@ def central(tmp_path, monkeypatch):
     (root / "plugins").mkdir(parents=True)
     (root / "plugins" / "hermcp").symlink_to(PLUGIN_DIR, target_is_directory=True)
     data = root / "plugin-data" / "hermcp"
-    home = tmp_path / "profiles" / PROFILE
+    home = root / "profiles" / PROFILE
     home.mkdir(parents=True)
-    other = tmp_path / "profiles" / "other"
+    other = root / "profiles" / "other"
     other.mkdir(parents=True)
     state = {"served": [], "status": "known", "live": home}
 
@@ -283,6 +284,7 @@ def test_corrupt_policy_is_refused(central):
 
 @pytest.mark.parametrize("change", [
     {"schema": 2},
+    {"mcp_events": "true"},
     {"inbox_path": "/somewhere/else/inbox.db"},
     {"profiles_ignore": "developer"},
     {"settings": {"inbox_max_events": "5"}},
@@ -391,3 +393,110 @@ def test_opted_in_profile_writes_to_the_central_inbox_only(central):
     (kind, raw), = _central_rows(central)
     assert json.loads(raw)["profile"] == PROFILE and "SECRET" not in raw
     assert not (central.home / "plugin-data").exists()  # no local profile inbox
+
+
+def _native_sessions(home, rows):
+    with sqlite3.connect(home / "state.db") as db:
+        db.execute("""CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT,
+                    end_reason TEXT, started_at REAL, model_config TEXT)""")
+        db.executemany("INSERT INTO sessions VALUES (?,?,'api',?,0,?)", rows)
+
+
+@pytest.mark.parametrize(("events", "watcher"), [("1", "1"), ("0", "1"), ("1", "0")])
+def test_lightweight_turn_reaches_the_verified_logical_root_once(central, happ, monkeypatch, events, watcher):
+    from starlette.testclient import TestClient
+
+    from hermcp.adapters.inbox_store import get_inbox
+    from hermcp.adapters.mcp_events_service import EventsService
+    from hermcp.adapters.mcp_events_worker import DeliveryWorker
+    from hermcp.adapters.session_events import SESSION_TURN_SETTLED
+    from hermcp.adapters.session_return import UPDATED
+    from hermcp.scopes import Scopes
+    from hermcp.settings import load_settings
+
+    tip = "bot-tip"
+    _native_sessions(central.home, [(SESSION, None, "compression", '{"_named_chat":"Bot Chat"}'),
+                                    (tip, SESSION, None, '{"_named_chat":"Bot Chat"}')])
+    central.state["served"] = [PROFILE]
+    (central.home / "config.yaml").write_text("plugins:\n  enabled:\n    - hermcp_turn_emitter\n",
+                                             encoding="utf-8")
+    # The subscriptions can already exist when central MCP Events is switched off.
+    box = get_inbox(load_settings({"HERMES_HOME": str(central.root), "HERMCP_MCP_EVENTS": "1"}))
+    _, token = happ.keystore.create("session reader", Scopes(toolsets=["inbox", "sessions"], profiles=[PROFILE]))
+    received = []
+
+    def post(url, body, headers, **kwargs):
+        event = json.loads(body)
+        if "challenge" in event:
+            return 200, json.dumps({"challenge": event["challenge"]}).encode()
+        received.append(event)
+        return 200, b"{}"
+
+    happ.events_service = EventsService(box, happ.keystore, post=post)
+    client = TestClient(happ.app)
+    secret = "whsec_" + base64.b64encode(b"synthetic-test-key-for-turn-emitter").decode()
+
+    def subscribe(name, session, profile=PROFILE):
+        return client.post("/mcp", headers={"Authorization": f"Bearer {token}"}, json={
+            "jsonrpc": "2.0", "id": 1, "method": "events/subscribe",
+            "params": {"name": name, "arguments": {"profile": profile, "session_id": session},
+                       "delivery": {"mode": "webhook", "url": "https://callback.example/turn", "secret": secret}}
+        }).json()
+
+    logical = subscribe(UPDATED, SESSION)["result"]
+    assert logical["session"]["current_session_id"] == tip
+    assert "result" in subscribe(SESSION_TURN_SETTLED, tip)
+    assert "error" in subscribe(UPDATED, SESSION, profile="other")
+
+    enabled = events == watcher == "1"
+    # Deliberately disagree with the central policy from the emitting profile's environment.
+    monkeypatch.setenv("HERMCP_MCP_EVENTS", "0" if enabled else "1")
+    _publish(central, {"HERMCP_MCP_EVENTS": events, "HERMCP_INBOX_WATCHER": watcher})
+    ctx = _register(central)
+    for _ in range(2):
+        _fire(ctx, "t_once", session_id=tip, assistant_response="private response")
+    kinds = [kind for kind, _ in _central_rows(central)]
+    expected = [SESSION_TURN_SETTLED, UPDATED] if enabled else [SESSION_TURN_SETTLED]
+    assert kinds == expected
+
+    worker = DeliveryWorker(box, happ.keystore, post=post)
+    assert worker.tick()
+    if enabled:
+        assert worker.tick()
+        assert received[-1]["data"]["source_session_id"] == tip
+        assert received[-1]["data"]["root_session_id"] == SESSION
+        assert received[-1]["data"]["compression_hops"] == 1
+    assert not worker.tick()
+    assert [event["name"] for event in received] == kinds
+    assert "private response" not in repr(received)
+
+
+@pytest.mark.parametrize("case", ["wrong_home", "foreign_session", "ambiguous", "symlinked_state"])
+def test_lightweight_projection_requires_the_live_profile_and_unambiguous_lineage(central, monkeypatch, case):
+    import hermes_constants
+
+    from hermcp.adapters.session_events import SESSION_TURN_SETTLED
+
+    rows = [(SESSION, None, None, "{}")]
+    if case == "wrong_home":
+        _native_sessions(central.home, rows)
+        shadow = central.tmp / "unrelated" / "profiles" / PROFILE
+        shadow.mkdir(parents=True)
+        central.state["live"] = shadow
+        monkeypatch.setattr(hermes_constants, "profile_name_for_home", lambda path: PROFILE)
+    elif case == "foreign_session":
+        _native_sessions(central.home, [("unrelated", None, None, "{}")])
+        _native_sessions(central.other, rows)
+    elif case == "ambiguous":
+        _native_sessions(central.home, [(SESSION, None, "compression", "{}"),
+                                        ("tip1", SESSION, None, "{}"), ("tip2", SESSION, None, "{}")])
+    else:
+        _native_sessions(central.other, rows)
+        (central.home / "state.db").symlink_to(central.other / "state.db")
+
+    _publish(central, {"HERMCP_MCP_EVENTS": "1"})
+    ctx = _served_and_registered(central)
+    _fire(ctx, "t_exact_only")
+    [(kind, raw)] = _central_rows(central)
+    assert kind == SESSION_TURN_SETTLED
+    assert json.loads(raw)["turn_id"] == "t_exact_only"
