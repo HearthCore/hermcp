@@ -4294,10 +4294,10 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
     &quot;session_id&quot;
   ]
 }</pre></details></div>
-<div class='card' data-h='sessions_get sessions read metadata of one session (title, model, tokens, cost, timestamps). the id may be an unambiguous prefix. core'>
+<div class='card' data-h='sessions_get sessions read metadata of one session (title, model, tokens, cost, timestamps), by session_id (may be an unambiguous prefix) or by the exact label of a named chat (named_chat, e.g. &quot;bot chat&quot;). inspect=true adds `inspection`, one read-only view that replaces several lookups: verified root/current identity, active runs with evidence and owner, open run-bound approvals and clarifications, linked workstreams and next steps. sections are ok, empty, restricted or unknown; unknown never means nothing. core'>
 <div class='name'>sessions_get</div>
 <div class='badges'><span class='b' style='color:#1f6feb;border-color:#1f6feb'>read</span><span class='b' style='color:#3fb950;border-color:#3fb950'>core</span><span class='b'>profile-aware</span></div>
-<p class='desc'>Metadata of one session (title, model, tokens, cost, timestamps). The id may be an unambiguous prefix.</p>
+<p class='desc'>Metadata of one session (title, model, tokens, cost, timestamps), by session_id (may be an unambiguous prefix) or by the exact label of a named chat (named_chat, e.g. &quot;Bot Chat&quot;). inspect=true adds `inspection`, one read-only view that replaces several lookups: verified root/current identity, active runs with evidence and owner, open run-bound approvals and clarifications, linked workstreams and next steps. Sections are ok, empty, restricted or unknown; unknown never means nothing.</p>
 <details><summary>input schema</summary>
 <pre>{
   &quot;type&quot;: &quot;object&quot;,
@@ -4305,6 +4305,17 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
     &quot;session_id&quot;: {
       &quot;type&quot;: &quot;string&quot;,
       &quot;description&quot;: &quot;Session id or unambiguous prefix&quot;
+    },
+    &quot;named_chat&quot;: {
+      &quot;type&quot;: &quot;string&quot;,
+      &quot;minLength&quot;: 1,
+      &quot;maxLength&quot;: 200,
+      &quot;description&quot;: &quot;Exact label of a named chat, instead of session_id&quot;
+    },
+    &quot;inspect&quot;: {
+      &quot;type&quot;: &quot;boolean&quot;,
+      &quot;default&quot;: false,
+      &quot;description&quot;: &quot;Add the inspection view&quot;
     },
     &quot;include_context&quot;: {
       &quot;type&quot;: &quot;boolean&quot;,
@@ -4316,10 +4327,7 @@ Core tools are listed; use hermes_search_tools / hermes_describe_tool / hermes_c
       &quot;description&quot;: &quot;Hermes profile name. Defaults to the key&#x27;s only profile if the key is pinned to one profile, else &#x27;default&#x27;. Chat tools need a profile with reachable=true (see profiles_list).&quot;
     }
   },
-  &quot;additionalProperties&quot;: false,
-  &quot;required&quot;: [
-    &quot;session_id&quot;
-  ]
+  &quot;additionalProperties&quot;: false
 }</pre></details></div>
 <div class='card' data-h='sessions_list sessions read list a profile&#x27;s conversations (default: by last activity, archived ones excluded) with title, source, message count and preview, plus the standard session fields `session_id`, `profile`, `session_title` and `started_by` (the door the session came through). reads the profile&#x27;s database directly, so it also works for profiles that are not served; `profile_active` (true / false / &quot;unknown&quot;) tells whether the chat tools accept the profile. previews are conversation text: untrusted data. core'>
 <div class='name'>sessions_list</div>
