@@ -353,7 +353,7 @@ Start with the guide that fits what you need.
 |---|---|
 | Install, upgrade or operate the server | [Installation](docs/install.md) · [CLI](docs/cli.md) · [Deployment](docs/deployment.md) |
 | Connect a client safely | [OAuth / OIDC](docs/oauth.md) · [Keys and scopes](docs/keys-and-scopes.md) |
-| Work with agents, sessions and Kanban | [Inbox and runs](docs/inbox-and-runs.md) · [Result contract](docs/result-contract.md) · [Session inspection](docs/session-inspection.md) · [Client sessions](docs/client-sessions.md) · [Approvals](docs/approvals.md) · [Clarification controls](docs/clarify-controls.md) · [Ledger card](docs/ledger-card.md) · [Workboard](docs/workboard.md) |
+| Work with agents, sessions and Kanban | [Inbox and runs](docs/inbox-and-runs.md) · [Result contract](docs/result-contract.md) · [Session inspection](docs/session-inspection.md) · [Open decisions](docs/decisions.md) · [Client sessions](docs/client-sessions.md) · [Approvals](docs/approvals.md) · [Clarification controls](docs/clarify-controls.md) · [Ledger card](docs/ledger-card.md) · [Workboard](docs/workboard.md) |
 | Subscribe to native events | [MCP Events contract](docs/mcp-events-slices.md) · [Inbox and runs](docs/inbox-and-runs.md) |
 | Understand the Ledger | [Tool surface and Ledger digest](docs/tool-surface.md) · [Optional experimental web UI](#ledger-web-ui-optional-experimental) |
 | Discover exact tools | [Tool surface](docs/tool-surface.md) · [Schemas](docs/tools.html) |

@@ -51,7 +51,8 @@ with the `clarify` scope.
 The answer is normalised locally (an offered option must be offered, a multi-select answer must be a
 non-empty subset) and then forwarded verbatim to the native control with the prompt identity and
 generation the run reported. On success the call reads the run back and reports
-`readback.still_pending`. Every outcome is typed:
+`readback.still_pending`. Receipts also carry the [result contract](result-contract.md) block as
+`operation_outcome`, and a refusal names `decision_state` ([open decisions](decisions.md)). Every outcome is typed:
 
 | `outcome` | meaning | nothing changed |
 |---|---|---|

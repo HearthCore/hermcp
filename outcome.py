@@ -23,7 +23,7 @@ EFFECT = ("none", "accepted", "applied", "unknown")             # what THIS call
 RETRY = ("safe", "same_key", "read_first", "never")             # repeating this exact call
 EVIDENCE = ("gateway_receipt", "run_status", "event_stream", "none")
 WATCH = ("registered", "settled", "not_registered", "unknown")
-TARGET_KEYS = ("profile", "run_id", "session_id", "request_key")
+TARGET_KEYS = ("profile", "run_id", "session_id", "session_key", "request_id", "request_key")
 
 _STATUS = {
     "queued": ("queued", "pending"),
@@ -88,7 +88,7 @@ def step(ctx, tool: str, **args: Any) -> dict[str, Any] | None:
     route = guide.route(ctx.registry, ctx.principal.scopes, tool)
     if route is None:
         return None
-    return {"tool": tool, "call": route, "params": {k: v for k, v in args.items() if v}}
+    return {"tool": tool, "call": route, "params": {k: v for k, v in args.items() if v not in (None, "")}}
 
 
 def refused(exc: Any, operation: str, target: dict[str, Any], *, effect: str = "none",

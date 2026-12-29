@@ -1458,9 +1458,12 @@ def always_allowed(ctx) -> bool:
           properties={"run_id": RUN, "choice": {"type": "string", "enum": [*ADMIN_CHOICES],
                                                 "description": "once | session | deny (always: admin key + approvals_always scope)"},
                       "request_id": {"type": "string", "minLength": 1, "maxLength": 256,
-                                     "description": "request_id shown by chat_run_status for this run"}},
+                                     "description": "request_id shown by chat_run_status for this run"},
+                      "execution_generation": {"type": "integer", "minimum": 0,
+                                               "description": "optional: the generation shown with the request; "
+                                                              "a different current one is refused"}},
           required=["run_id", "choice", "request_id"])
-def chat_run_approval(ctx, run_id, choice, request_id):
+def chat_run_approval(ctx, run_id, choice, request_id, execution_generation=None):
     _own_run(ctx, run_id)
     require_served(ctx.profile)
     admin = ctx.principal.scopes.access == "admin"
@@ -1482,10 +1485,20 @@ def chat_run_approval(ctx, run_id, choice, request_id):
     pending = pending_approval(st)
     current = pending["request_id"] if pending else None
     if pending is None or current != request_id:
-        raise ToolError("approval_not_pending",
-                        "that approval is not the one currently pending on this run (answered, timed out, or a "
-                        "different request); read chat_run_status again",
-                        run_status=st.get("status"), pending_request_id=current)
+        raise approval_ledger.refuse_settled(ctx, ToolError(
+            "approval_not_pending",
+            "that approval is not the one currently pending on this run (answered, timed out, or a "
+            "different request); read chat_run_status again",
+            run_status=st.get("status"), pending_request_id=current),
+            run_id=run_id, request_id=request_id, run_status=st.get("status"))
+    now_generation = pending["execution_generation"]
+    if execution_generation is not None and now_generation is not None and execution_generation != now_generation:
+        exc = ToolError("approval_stale", f"the run now reports execution generation {now_generation} for this "
+                        "request; read it again before answering. Nothing was sent.",
+                        current_execution_generation=now_generation, decision_state="stale")
+        raise OC.refused(exc, "approval.answer",
+                         {"profile": ctx.profile, "run_id": run_id, "request_id": request_id},
+                         next_step=OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile))
     offered = pending["choices"]
     if offered is not None and choice not in offered:
         raise ToolError("choice_not_available", f"the gateway does not offer {choice!r} for this request "
@@ -1503,7 +1516,9 @@ def chat_run_approval(ctx, run_id, choice, request_id):
     if code == 409 or already:
         approval_ledger.note_attempt(ctx, run_id=run_id, approval_id=request_id, outcome="too_late_already_decided",
                                      choice=choice, note="the gateway says the approval is no longer pending")
-        raise ToolError("approval_not_pending", "that approval is no longer pending (answered or timed out)")
+        raise approval_ledger.refuse_settled(ctx, ToolError("approval_not_pending",
+                                            "that approval is no longer pending (answered or timed out)"),
+                             run_id=run_id, request_id=request_id)
     if code is None:
         raise AdapterError(f"Hermes api_server unreachable at {ctx.settings.hermes_api_url}")
     if code != 200:
@@ -1513,4 +1528,5 @@ def chat_run_approval(ctx, run_id, choice, request_id):
     settled = approval_ledger.settle(ctx, run_id=run_id, approval_id=request_id, choice=choice,
                                      note="via chat_run_approval")
     return {"applied": True, "choice": choice, "request_id": request_id, "response": resp,
+            "outcome": approval_ledger.answered(ctx, run_id=run_id, request_id=request_id),
             **({"approval": settled} if settled else {})}

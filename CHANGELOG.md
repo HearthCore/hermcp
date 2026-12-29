@@ -30,6 +30,12 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
   `hermes.session.updated` takes an optional `reasons` list (`attention`, `resolved`, `settled`, `failed`,
   `cancelled`, `expired`, `lost`). Without it nothing changes
   ([details](docs/mcp-events-slices.md#filtering-by-reason-268)).
+- **All open decisions in one call** ([#271](https://github.com/HearthCore/hermcp/issues/271)): `ledger` with
+  `decisions=true` lists open approvals and clarifications of every profile the key may see, with the request text,
+  eligible choices and the exact typed answer call ([contract](docs/decisions.md)). Read-only; the write tools and
+  their scopes are unchanged. Approval and clarification answers carry the result block, a refusal says whether the
+  request was already decided, stale, replaced, expired or cancelled, and `chat_run_approval` takes an optional
+  `execution_generation`.
 
 ## [0.2.6]
 
