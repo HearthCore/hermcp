@@ -232,13 +232,56 @@ def test_a_run_another_session_owns_is_not_shown_under_the_requested_one(rig, st
     assert run not in json.dumps(v)
 
 
+def drop_session_proof(rig, run, session_id=None):
+    """The workstream binding of one run without its native proof, or proven for another session."""
+    with get_inbox(rig.app.settings)._session() as db:
+        db.execute("UPDATE ws_nodes SET session_proof=?, session_id=? WHERE kind='run' AND ref=?",
+                   ("gateway_state_db" if session_id else None, session_id, run))
+
+
 def test_a_run_only_the_request_ties_to_the_session_says_so(rig, store):
     t = key(rig)
-    run = send(rig, t)
+    run = send(rig, t, workstream="ws-unconfirmed")
+    drop_session_proof(rig, run)                                   # not proven yet by any native source
     GW.runs[run].pop("session_id", None)
-    GW.runs[run].update(status="running")
-    [item] = look(rig, t)["runs"]["items"]
-    assert item["run_id"] == run and item["session_confirmed"] is False
-    GW.runs[run]["session_id"] = TIP
-    [item] = look(rig, t)["runs"]["items"]
-    assert "session_confirmed" not in item
+    GW.runs[run].update(status="waiting_for_approval",
+                        approval={"request_id": "ap-1", "command": "c", "description": "d"})
+    v = look(rig, t)
+    [item] = v["runs"]["items"]
+    assert item["run_id"] == run and item["own"] is True and item["session_confirmed"] is False
+    # Reading is how the client finds out; nothing that controls the run is offered on a guess (review of #280).
+    assert v["next"]["act"] == []
+    assert names(v["next"]["read"]) == ["sessions_messages", "chat_run_status"]
+    [dec] = v["decisions"]["items"]
+    assert dec["session_confirmed"] is False and dec["next"]["tool"] == "approvals_pending"
+    assert v["links"]["items"] == []                               # no workstream is linked through a guess
+    assert not GW.posts[1:]                                        # the one POST is the chat_send above
+
+
+def test_a_confirmed_own_run_keeps_its_control_steps_and_links(rig, store):
+    t = key(rig)
+    run = send(rig, t, workstream="ws-confirmed")
+    GW.runs[run].update(status="running", session_id=TIP)
+    v = look(rig, t)
+    [item] = v["runs"]["items"]
+    assert item["run_id"] == run and "session_confirmed" not in item
+    assert names(v["next"]["act"]) == ["chat_run_steer", "chat_run_cancel"]
+    assert all(step["params"]["run_id"] == run for step in v["next"]["act"])
+    assert [i["id"] for i in v["links"]["items"]] == ["ws-confirmed"]
+    other = look(rig, key(rig))                                    # confirmed, but another key's run
+    assert other["next"]["act"] == []
+
+
+@pytest.mark.parametrize("proven_session,shown", [(TIP, True), (OTHER_SID, False)])
+def test_the_workstream_binding_proof_counts_like_the_watch_proof(rig, store, proven_session, shown):
+    store.add(OTHER_SID)
+    t = key(rig)
+    run = send(rig, t, workstream="ws-proven")
+    drop_session_proof(rig, run, proven_session)
+    GW.runs[run].pop("session_id", None)
+    v = look(rig, t)
+    if shown:
+        assert "session_confirmed" not in v["runs"]["items"][0]
+        assert names(v["next"]["act"]) == ["chat_run_steer", "chat_run_cancel"]
+    else:
+        assert v["runs"]["items"] == [] and v["links"]["items"] == [] and run not in json.dumps(v)

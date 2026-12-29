@@ -71,6 +71,7 @@ Items carry no command or question text. `inspection.decisions_of_run` builds th
 
 ## Which session a run belongs to
 
-The session queue outranks the gateway's run status, which outranks the watch's proven native session, which
+The session queue outranks the gateway's run status, which outranks the proven native session of the watch or of its workstream binding, which
 outranks the session id the run was requested with. A run that a native source places in another session is not
-shown. A run that only the requested id ties to this session carries `session_confirmed: false`.
+shown. A run that only the requested id ties to this session carries `session_confirmed: false`, and so do its
+decisions. Such a run gets read steps only: no `act` step (steer, cancel) and no workstream link through it.

@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from . import guide, outcome
-from .adapters import context_telemetry, hapi, named_chats, run_clarify, session_queue
+from .adapters import context_telemetry, hapi, named_chats, run_clarify, session_queue, session_return
 from .adapters import hsessions as S
 from .adapters import session_lineage as SL
 from .adapters.common import call_inproc
@@ -141,7 +141,9 @@ def _candidates(ctx, segments: list[str]) -> tuple[list[_Run], list[dict] | None
     for w in get_inbox(ctx.settings).running():
         if w["profile"] != ctx.profile:
             continue
-        native, run_id = w["native_session_id"], w["run_id"]
+        run_id = w["run_id"]
+        # The watch's own proof, else the gateway-proven workstream binding: the rule session events use.
+        native = session_return.bound_session(get_inbox(ctx.settings), w)
         # The requested id only counts while nothing native says where the run really is.
         sid = native or w["session_id"]
         if run_id in queued or sid in ids:
@@ -255,7 +257,8 @@ def _decisions_section(ctx, runs: list[_Run], others: list[dict] | None) -> dict
     if not may_see_decisions(ctx):
         return section(state="restricted", reason="decisions need the approvals scope")
     clarify = _may(ctx, "clarify_pending")
-    items = [item for r in runs if r.status is not None
+    items = [item if r.confirmed else {**item, "session_confirmed": False}
+             for r in runs if r.status is not None
              for item in decisions_of_run(ctx, r.run_id, r.status, own=r.own and clarify, session_id=r.session_id)]
     blind = None
     if any(r.status is None for r in runs):
@@ -274,7 +277,7 @@ def _links_section(ctx, segments: list[str], runs: list[_Run]) -> dict[str, Any]
     if not (runs_on or cards_on):
         return section(state="restricted", reason="workstreams need runs_active or kanban_list")
     found = get_inbox(ctx.settings).ws_links(ctx.principal.id, ctx.profile, session_ids=segments,
-                                             run_ids=[r.run_id for r in runs], limit=MAX_LINKS)
+                                             run_ids=[r.run_id for r in runs if r.confirmed], limit=MAX_LINKS)
     items = []
     for ws in found:
         item: dict[str, Any] = {"kind": "workstream", "id": ws["id"],
@@ -296,7 +299,9 @@ def _next_steps(ctx, identity: dict, runs_section: dict) -> dict[str, list]:
     active = [r for r in runs_section["items"] if r.get("run_id")]
     for run in active[:3]:
         read.append(outcome.step(ctx, "chat_run_status", run_id=run["run_id"], profile=ctx.profile))
-        if run["own"]:          # another client's run needs force=true and the user's request: never suggested
+        # Controlling needs the key's own run (another client's needs force=true and the user's request) that is
+        # also proven to belong here. An unconfirmed one gets the status read above and nothing to act with.
+        if run["own"] and run.get("session_confirmed", True):
             act.append(outcome.step(ctx, "chat_run_steer", run_id=run["run_id"], profile=ctx.profile))
             act.append(outcome.step(ctx, "chat_run_cancel", run_id=run["run_id"], profile=ctx.profile))
     idle = runs_section["state"] == "empty"

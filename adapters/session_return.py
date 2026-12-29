@@ -170,7 +170,7 @@ def observe_watch(inbox, watch, status):
         run_id=run_id, profile=profile, key_id=watch["key_id"], session_id=session_id, previous=prior)
 
 
-def _bound_session(inbox, watch, db=None):
+def bound_session(inbox, watch, db=None):
     """Prefer the watch proof and reuse exact S6b evidence for watches that predate it."""
     if watch["native_session_id"]:
         return watch["native_session_id"]
@@ -210,7 +210,7 @@ def _can_deliver(inbox, key, keys, event_name, payload, now, kind):
         return True
     watch = inbox.get_watch(payload["run_id"])
     return bool(watch and watch["key_id"] == key.id and watch["profile"] == profile
-                and _bound_session(inbox, watch) == payload["source_session_id"])
+                and bound_session(inbox, watch) == payload["source_session_id"])
 
 
 def registrations():
@@ -273,7 +273,7 @@ def project_run_terminal(inbox, db, event_row_id, *, expired=False):
             "WHERE e.id=? AND e.origin='watcher'", (event_row_id,)).fetchone()
         if row is None:
             return
-        sid = _bound_session(inbox, row, db)
+        sid = bound_session(inbox, row, db)
         if sid is None:
             return
         status = RUN_STATE.get(row["kind"])
@@ -294,7 +294,7 @@ def project_run_terminal(inbox, db, event_row_id, *, expired=False):
 def has_active_watch_route(inbox, db, watch, now):
     if inbox.settings is None or not inbox.settings.mcp_events:
         return False
-    leaf, _ = _resolve(inbox, watch["profile"], _bound_session(inbox, watch, db))
+    leaf, _ = _resolve(inbox, watch["profile"], bound_session(inbox, watch, db))
     if leaf is None:
         return False
     for kind in ROOT_KEYS:
