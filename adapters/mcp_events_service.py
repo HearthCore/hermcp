@@ -204,6 +204,9 @@ class EventsService:
         if fresh is None or not hmac.compare_digest(owner_fingerprint(fresh.hash), generation) or expires_at <= now:
             raise PermissionError("subscription authorization expired or changed")
         session = None
+        # Before the upsert overwrites it: is this a refresh, and since when may deliveries have been lost?
+        refreshed = self.inbox.refresh_point(owner_key_id=fresh.id, subscription_id=sub_id, now=now,
+                                             run_id=args["run_id"] if typed[0] is None else None)
         try:
             if typed[0] is None:
                 # bind_subscription returns the stored subscription id (it may adopt an existing
@@ -234,7 +237,14 @@ class EventsService:
                 raise PermissionError("run is not an owned watch") from None
             raise ValueError("subscription invalid or conflicts with an existing run subscription") from None
         refresh = datetime.fromtimestamp(expires_at, timezone.utc).isoformat().replace("+00:00", "Z")
-        result = {"id": sub_id, "refreshBefore": refresh, "cursor": None, "truncated": False}
+        result = {"id": sub_id, "refreshBefore": refresh, "cursor": None,
+                  "truncated": self.inbox.delivery_gap(sub_id, since=refreshed, now=now)}
+        if refreshed is not None:
+            # hermcp never suspends a subscription, so `active` stays true while it is registered.
+            health = self.inbox.delivery_health(sub_id)
+            result["deliveryStatus"] = {
+                "active": True, "lastDeliveryAt": health["lastDeliveryAt"], "lastError": health["lastError"],
+                **({"failedSince": health["failedSince"]} if health["lastError"] else {})}
         if session is not None:
             result["session"] = session
         if typed[0] is not None and "reasons" in args:

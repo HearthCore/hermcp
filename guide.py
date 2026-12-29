@@ -63,7 +63,9 @@ WORKFLOWS: dict[str, Workflow] = {
          Step("inbox_ack", "acknowledge what you reported (ids, or all=true)"),
          Step("runs_active", "see what is still running", optional=True),
          Step("chat_run_status", "open one run by run_id", optional=True),
-         Step("sessions_messages", "open one session by session_id", optional=True)),
+         Step("sessions_messages", "open one session by session_id", optional=True),
+         Step("events_delivery_status", "check an MCP event subscription that stayed silent; then read back above",
+              optional=True)),
         "Report only what matters to the user. Runs of other sessions are not yours to fix."),
     "decide": Workflow(
         "Answer approvals and questions", "Let the user decide what a run is waiting for.",

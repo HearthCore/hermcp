@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterator
 
 from ..redact import redact_text
 from ..registry import ToolError
-from . import approval_events
+from . import approval_events, delivery_health
 from . import workstream_events
 
 MAX_SOURCE, MAX_KIND, MAX_SUMMARY, MAX_REF = 64, 48, 500, 200
@@ -296,7 +296,8 @@ class Inbox:
             PRIMARY KEY(subscription_id,event_id))""")
         outbox_cols = {r[1] for r in db.execute("PRAGMA table_info(event_outbox)")}
         for name, decl in (("lease_token", "TEXT"), ("lease_until", "REAL"), ("admitted_at", "REAL"),
-                           ("revocation_generation", "INTEGER NOT NULL DEFAULT 0")):
+                           ("revocation_generation", "INTEGER NOT NULL DEFAULT 0"),
+                           ("last_error", "TEXT"), ("failed_since", "REAL")):
             if name not in outbox_cols:
                 db.execute(f"ALTER TABLE event_outbox ADD COLUMN {name} {decl}")
         db.execute("CREATE INDEX IF NOT EXISTS ix_event_outbox_due ON event_outbox(state,next_attempt_at)")
@@ -1162,6 +1163,40 @@ class Inbox:
                 (time.time(), subscription_id, owner_key_id)).rowcount
             return changed == 1
 
+    # -- delivery health, read-only (#267) ----------------------------------------------
+    def delivery_health(self, subscription_id: str) -> dict[str, Any]:
+        with self._session() as db:
+            return delivery_health.summary(db, subscription_id)
+
+    def refresh_point(self, *, owner_key_id: str, subscription_id: str, run_id: str | None = None,
+                      now: float) -> float | None:
+        """When the live subscription this call would refresh was last written, or None for a new one."""
+        with self._session() as db:
+            row = db.execute("SELECT updated_at FROM subscriptions WHERE owner_key_id=? AND (id=? OR run_id=?) "
+                             "AND expires_at>? AND unsubscribed_at IS NULL",
+                             (owner_key_id, subscription_id, run_id, now)).fetchone()
+            return row["updated_at"] if row else None
+
+    def delivery_gap(self, subscription_id: str, *, since: float | None, now: float) -> bool:
+        """New subscription: the catch-up was cut. Refresh: a delivery was given up since the last one."""
+        with self._session() as db:
+            if since is None:
+                return delivery_health.catchup_truncated(db, subscription_id, now=now,
+                                                         retention_days=self.retention_days)
+            return delivery_health.abandoned_since(db, subscription_id, since)
+
+    def owner_subscriptions(self, owner_key_id: str, *, subscription_id: str | None = None,
+                            limit: int = 20) -> list[dict[str, Any]]:
+        """The key's own subscriptions with their health, newest refresh first. No URL, no secret."""
+        with self._session() as db:
+            rows = db.execute(
+                "SELECT id,owner_key_id,key_fingerprint,expires_at,created_at,updated_at,unsubscribed_at,"
+                "selector_kind,selector_keys,event_types FROM subscriptions WHERE owner_key_id=? "
+                "AND (? IS NULL OR id=?) ORDER BY updated_at DESC, id LIMIT ?",
+                (owner_key_id, subscription_id, subscription_id, limit)).fetchall()
+            return [{**dict(r), "selector": delivery_health.selector(r),
+                     "delivery": delivery_health.summary(db, r["id"])} for r in rows]
+
     # -- durable callback delivery ------------------------------------------------------
     def claim_delivery(self, *, now: float, lease_s: float = 120.0) -> dict[str, Any] | None:
         """Lease one due row. SQLite serializes claim and finish across processes.
@@ -1247,7 +1282,7 @@ class Inbox:
                         response_code: int | None = None, retry_at: float | None = None,
                         retry_authorize: Callable[[dict[str, Any], float], bool] | None = None,
                         expected: dict[str, Any] | None = None,
-                        retry_clock: Callable[[], float] | None = None) -> bool:
+                        retry_clock: Callable[[], float] | None = None, error: str | None = None) -> bool:
         """Record a terminal receipt or schedule retry, exclusively under the leased token."""
         if outcome not in ("delivered", "failed", "cancelled", "retry"):
             raise ValueError("Invalid delivery outcome")
@@ -1270,6 +1305,15 @@ class Inbox:
                 fresh = self._eligible_delivery_subscription(db, claim, now, retry_authorize)
                 if fresh is None or (expected is not None and not self._same_delivery_generation(fresh, expected)):
                     outcome = "cancelled"
+            # Health (#267): a category of the latest failed attempt, cleared by an accepted one. A retry
+            # without an attempt (error None) keeps what the last attempt saw.
+            key = (claim["subscription_id"], claim["event_id"])
+            if outcome == "delivered":
+                db.execute("UPDATE event_outbox SET last_error=NULL,failed_since=NULL "
+                           "WHERE subscription_id=? AND event_id=?", key)
+            elif error is not None:
+                db.execute("UPDATE event_outbox SET last_error=?,failed_since=COALESCE(failed_since,?) "
+                           "WHERE subscription_id=? AND event_id=?", (error, now, *key))
             if outcome == "retry":
                 if retry_at is None or retry_at <= now:
                     raise ValueError("Retry time must be in the future")

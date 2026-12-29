@@ -53,7 +53,9 @@ def test_authenticated_rpc_list_subscribe_refresh_unsubscribe(happ, tmp_path, mo
     assert sub["id"].startswith("sub_") and sub["refreshBefore"].endswith("Z")
     assert len(calls) == 1 and calls[0][2]["webhook-id"].startswith("msg_verification_")
     assert set(json.loads(calls[0][1])) == {"type", "challenge"}
-    assert rpc("events/subscribe", _params())["result"] == sub
+    refreshed = rpc("events/subscribe", _params())["result"]
+    assert refreshed.pop("deliveryStatus") == {"active": True, "lastDeliveryAt": None, "lastError": None}
+    assert refreshed == sub
     assert len(calls) == 1
     assert rpc("events/unsubscribe", {"name": "hermes.run.settled", "arguments": _params()["arguments"],
                                        "delivery": {"mode": "webhook", "url": "https://callback.example/events"}})["result"] == {}

@@ -19,9 +19,11 @@ from datetime import datetime, timezone
 
 from ..adapters.inbox_store import (is_reserved_kind, MAX_KIND, MAX_REF, MAX_SOURCE, MAX_SUMMARY, NOTICE, SEVERITIES, TOKEN_RE,
                                     get_inbox)
-from ..adapters import context_telemetry as CT, session_queue
+from ..adapters import context_telemetry as CT, delivery_health, session_queue
+from ..adapters.subscriptions import revalidate_key
 from ..adapters import session_meta
 from ..client_id import clean_handle
+from ..keys import KeyStore
 from ..registry import ToolError
 from ..toolsets import holds
 from . import reg
@@ -185,6 +187,47 @@ def inbox_list(ctx, source=None, kind=None, status="all", limit=50, before_id=No
                                               consumer=_consumer(ctx, consumer), attention_only=attention_only,
                                               approval_key=approval_key, run_id=run_id,
                                               session_key=session_key, approvals=_approvals(ctx)), ctx)
+
+
+@reg.tool("events_delivery_status", toolset="inbox",
+          description=("Health of THIS key's MCP event subscriptions: state, expiry (refresh_before), when an endpoint "
+                       "last accepted a delivery (null = never proven), the last error category, how many deliveries "
+                       "are pending, retrying or abandoned (abandoned = a gap: read the current state back). "
+                       "A registered subscription is not a delivery. No callback URLs or secrets. Read-only."),
+          properties={"subscription_id": {"type": "string", "minLength": 1, "maxLength": 80,
+                                          "pattern": TOKEN_RE, "description": "The `id` from events/subscribe"},
+                      "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}})
+def events_delivery_status(ctx, subscription_id=None, limit=20):
+    now = time.time()
+    keystore = KeyStore(ctx.settings.data / "keys.json")
+    subscriptions = []
+    rows = get_inbox(ctx.settings).owner_subscriptions(ctx.principal.id, subscription_id=subscription_id, limit=limit)
+    for row in rows:
+        profile = row["selector"]["keys"].get("profile")
+        if profile and not ctx.principal.scopes.profile_allowed(profile):
+            continue                        # a key narrowed since it subscribed sees nothing of that profile
+        if row["unsubscribed_at"]:
+            state = "unsubscribed"
+        elif row["expires_at"] <= now:
+            state = "expired"
+        elif revalidate_key({**row, "selector_kind": row["selector"]["kind"],
+                             "profile": profile, "run_id": row["selector"]["keys"].get("run_id")},
+                            keystore, now=now) is None:
+            state = "not_authorized"        # key rotated or its event permission removed: subscribe again
+        else:
+            state = "active"
+        subscriptions.append({"id": row["id"], "state": state, "selector": row["selector"],
+                              "refresh_before": delivery_health.utc(row["expires_at"]),
+                              "registered_at": delivery_health.utc(row["created_at"]),
+                              "delivery": row["delivery"]})
+    return {
+        "events": "enabled" if ctx.settings.mcp_events else "disabled",
+        "subscriptions": subscriptions,
+        "catch_up": "A new session or workstream subscription gets at most the newest 200 retained events; "
+                    "`truncated` in its events/subscribe answer says more were left out. There is no replay cursor.",
+        "renew": "Call events/subscribe again with the same name, arguments and callback URL before refresh_before.",
+        "recover": "No event bridge, or a gap: read inbox_poll / inbox_list, then the run or session itself.",
+    }
 
 
 @reg.tool("approval_detail", toolset="inbox", requires_approvals=True,

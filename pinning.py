@@ -33,6 +33,7 @@ OWN = {
     "runs_active": "only runs of this key on its profile(s)",
     "inbox_poll": "only run-watcher events of runs on the key's profile(s)",
     "inbox_list": "only run-watcher events of runs on the key's profile(s)",
+    "events_delivery_status": "only this key's own event subscriptions, for profiles it may still read",
     "inbox_attention": "only run-watcher events and approvals of the key's profile(s)",
     "inbox_ack": "only such events",
     "approval_detail": "only approvals of the key's profile(s); another profile's approval answers not_found",
