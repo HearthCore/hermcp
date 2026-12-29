@@ -1,6 +1,7 @@
 """sessions toolset: list/search/read/export, rename/pin/archive, delete (admin)."""
 from __future__ import annotations
 
+from .. import inspection
 from ..adapters import hsessions as S
 from ..adapters import context_telemetry as CT
 from ..adapters.common import call_inproc
@@ -54,17 +55,29 @@ def sessions_search(ctx, query, limit=10, role=None, source=None):
 
 
 @reg.tool("sessions_get", toolset="sessions", profile_aware=True, core=True,
-          description=("Metadata of one session (title, model, tokens, cost, timestamps). The id may be an unambiguous "
-                       "prefix."),
-          properties={"session_id": SID, "include_context": CT.INCLUDE_CONTEXT}, required=["session_id"])
-def sessions_get(ctx, session_id, include_context=False):
+          description=("Metadata of one session (title, model, tokens, cost, timestamps), by session_id (may be an "
+                       "unambiguous prefix) or by the exact label of a named chat (named_chat, e.g. \"Bot Chat\"). "
+                       "inspect=true adds `inspection`, one read-only view that replaces several lookups: verified "
+                       "root/current identity, active runs with evidence and owner, open run-bound approvals and "
+                       "clarifications, linked workstreams and next steps. Sections are ok, empty, restricted or "
+                       "unknown; unknown never means nothing."),
+          properties={"session_id": SID,
+                      "named_chat": {"type": "string", "minLength": 1, "maxLength": 200,
+                                     "description": "Exact label of a named chat, instead of session_id"},
+                      "inspect": {"type": "boolean", "default": False,
+                                  "description": "Add the inspection view"},
+                      "include_context": CT.INCLUDE_CONTEXT})
+def sessions_get(ctx, session_id=None, include_context=False, inspect=False, named_chat=None):
+    wanted = inspection.find_session(ctx, session_id, named_chat)
     context_allowed = include_context and CT.session_read_allowed(ctx.registry, ctx.principal.scopes, ctx.profile)
     with S.open_db(ctx.profile, **({"settings": ctx.settings} if context_allowed else {})) as db:
-        sid = S.resolve(db, session_id)
+        sid = S.resolve(db, wanted)
         out = S.slim(call_inproc(db.get_session, sid), 1000)
     if context_allowed:
         if view := CT.Reader(ctx.settings).read(ctx.profile, sid):
             out["context"] = view
+    if inspect:
+        out["inspection"] = inspection.inspect(ctx, sid, named_chat=named_chat)
     return out
 
 

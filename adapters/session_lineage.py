@@ -232,32 +232,68 @@ def _resolve(con: sqlite3.Connection, member: str) -> Lineage:
 
 def _logical_session(con: sqlite3.Connection, session_id: str) -> Lineage | None:
     """Find the start of this compression chain, then prove it is unique forwards."""
+    lineage, _ = _logical(con, session_id)
+    return lineage
+
+
+def _logical(con: sqlite3.Connection, session_id: str) -> tuple[Lineage | None, str]:
+    """(proven logical session or None, why): ``ok``, or what stopped the proof."""
     row = read_row(con, session_id)
+    if row is None:
+        return None, MISSING
     seen = set()
     while row and row.config_ok and row.session_id not in seen and len(seen) < MAX_HOPS:
         seen.add(row.session_id)
         if row.source == "tool":
-            return None
+            return None, "tool_session"
         if not row.parent_session_id or row.parent_session_id in row.markers.values():
             break
         parent = read_row(con, row.parent_session_id)
         if parent is None or not parent.config_ok:
-            return None
+            return None, UNREADABLE
         if not is_compression_child(row, parent):
             # A contradictory marker on a compression edge is ambiguous, not a new root.
             if parent.end_reason == "compression":
-                return None
+                return None, AMBIGUOUS
             break
         row = parent
     else:
-        return None
+        return None, UNREADABLE
     lineage = _resolve(con, row.session_id)
-    if lineage.status != OK or session_id not in lineage.segments:
-        return None
+    if lineage.status != OK:
+        return None, lineage.status
+    if session_id not in lineage.segments:
+        return None, AMBIGUOUS
     # Native rotation can end the predecessor before publishing its successor.
     # An ended compression segment is not a verified current session.
     tip = read_row(con, lineage.segments[-1])
-    return lineage if tip.end_reason != "compression" else None
+    return (lineage, OK) if tip.end_reason != "compression" else (None, "rotating")
+
+
+def describe(db_path: "str | Path", session_id: str) -> tuple[Lineage | None, str, str, str | None]:
+    """(logical session or None, why, relationship of its first segment, parent id), from one snapshot.
+
+    ``relationship`` is how the logical session hangs off another one: ``root`` (nothing above it),
+    ``branch``, ``delegate``, ``reset`` (a native marker names the parent) or ``unknown``.
+    """
+    con = open_readonly(db_path, timeout=1)
+    if con is None:
+        return None, UNREADABLE, "unknown", None
+    try:
+        con.execute("BEGIN")
+        lineage, why = _logical(con, session_id)
+        row = read_row(con, lineage.member if lineage else session_id)
+        if row is None:
+            return lineage, why, "unknown", None
+        parent = row.parent_session_id
+        for marker, kind in (("_branched_from", "branch"), ("_delegate_from", "delegate"), ("_reset_from", "reset")):
+            if parent and row.markers.get(marker) == parent:
+                return lineage, why, kind, parent
+        return lineage, why, "unknown" if parent else "root", parent
+    except (sqlite3.Error, TypeError, ValueError, OverflowError):
+        return None, UNREADABLE, "unknown", None
+    finally:
+        con.close()
 
 
 def resolve_return(db_path: Path, session_id: str, *, include_parent: bool = False

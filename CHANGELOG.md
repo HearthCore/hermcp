@@ -13,6 +13,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
   and names effect, evidence, watch state, safe retry and the next action the key may run
   ([contract](docs/result-contract.md)). Errors carry it too. `gateway.capabilities` reports the hermcp build and
   whether runs, run watch and MCP events are available for the profile.
+- **Session inspection** ([#269](https://github.com/HearthCore/hermcp/issues/269)): `sessions_get` with
+  `inspect=true` (by `session_id` or `named_chat`) answers in one read with the verified root and current session,
+  active runs and their owner, open run-bound decisions, linked workstreams and the next read or write steps
+  ([contract](docs/session-inspection.md)).
 - **All open decisions in one call** ([#271](https://github.com/HearthCore/hermcp/issues/271)): `ledger` with
   `decisions=true` lists open approvals and clarifications of every profile the key may see, with the request text,
   eligible choices and the exact typed answer call ([contract](docs/decisions.md)). Read-only; the write tools and
