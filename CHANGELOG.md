@@ -6,7 +6,11 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- **`ledger` no longer fails with `invalid_arguments` for clients that add `_meta` to the arguments**
+  ([#266](https://github.com/HearthCore/hermcp/issues/266)): its argument `_meta` used the MCP protocol's own name. It
+  is now `provenance`; `_meta: true` is still accepted. An object or `null` under `_meta` is ignored on every tool.
 
 ## [0.2.6]
 

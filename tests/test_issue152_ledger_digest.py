@@ -15,7 +15,7 @@ so the scope gate and the permission/profile narrowing of #159 apply exactly as 
 * without the `approvals` scope no approval row, count or hint.
 * a key bound to one profile never sees another profile's data, counts included.
 * `next` never names a tool the key cannot call; a toolset the key lacks is not named at all.
-* `_meta` is opt-in on this tool (the registry's global block is suppressed by the handler).
+* the `_meta` block is opt-in on this tool (`provenance=true`).
 """
 from __future__ import annotations
 
@@ -188,13 +188,13 @@ def test_failed_cron_hint_names_cron_list_only_when_allowed(short_home):
 
 # --------------------------------------------------------------------------- _meta: the registry's collector
 def test_meta_on_ledger_comes_from_the_registry_collector_and_duration(short_home):
-    """Opt-in `_meta=true` carries the sources this very call collected (the gateway socket) and the real duration.
+    """Opt-in `provenance=true` carries the sources this very call collected (the gateway socket) and the real duration.
     A nested collector would have reported no sources and a clock read at build time (#152 review)."""
     g = _gateway(short_home)
     try:
         reg = load_all()
         sc = Scopes(access="read", toolsets=["status"], profiles=[PROFILE])
-        res = reg.invoke(DIGEST, {"_meta": True}, Principal("k1", "digest-key", sc), _settings(short_home), None)
+        res = reg.invoke(DIGEST, {"provenance": True}, Principal("k1", "digest-key", sc), _settings(short_home), None)
     finally:
         g.close()
     assert res["ok"], res
@@ -472,7 +472,7 @@ def test_a_clean_state_says_nothing_to_do_without_inventing_tools(home):
 def test_meta_is_opt_in_on_this_tool(home):
     plain = _call(home, ["status"])("ledger")
     assert "_meta" not in plain["result"] and "meta" not in plain
-    asked = _call(home, ["status"])("ledger", _meta=True)["result"]
+    asked = _call(home, ["status"])("ledger", provenance=True)["result"]
     assert isinstance(asked["_meta"], dict) and asked["_meta"].get("generated_at")
     # the block rides an extra field only: the compact shape is untouched
     assert set(asked) == set(plain["result"]) | {"_meta"}
@@ -494,7 +494,7 @@ def test_description_documents_the_rename_and_the_gates(home):
         assert needle in d, needle
     assert "hermes_status" in d and "no alias" in d      # says it is gone, not that it is an alias
     props = t.input_schema()["properties"]
-    assert "_meta" in props and "consumer" not in props   # no read state: a digest writes nothing
+    assert "provenance" in props and "consumer" not in props   # no read state: a digest writes nothing
     assert t.descriptor()["annotations"]["readOnlyHint"] is True
 
 

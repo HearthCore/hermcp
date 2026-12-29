@@ -80,8 +80,8 @@ well under 1 KB with `verdict`, `running` (the runs still going that the key may
 on the profiles in scope, not only its own; `runs_active own_only=true` narrows), `attention` (counts and ids only:
 failed runs of the last 24 h, approvals waiting, failed cron jobs that will run again, crashing plugin hosts) and a `next` list that names the
 tool to open. A section whose toolset the key does not hold is left out completely — `running`
-included without `inbox` — and `next` only names tools the key can really call. `_meta` is opt-in on
-this tool (`_meta=true`). Information is layered: `ledger` → lists (`inbox_poll`, `runs_active`,
+included without `inbox` — and `next` only names tools the key can really call. The `_meta` block is opt-in on
+this tool (`provenance=true`). Information is layered: `ledger` → lists (`inbox_poll`, `runs_active`,
 `approvals_pending`) → detail by id (`chat_run_status`, `sessions_messages`); `orchestration_overview` is the whole
 setup and `gateway detail=true` the per-platform state and per-profile configuration (outsized detail is off by
 default: it is large).
