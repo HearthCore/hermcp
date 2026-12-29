@@ -68,8 +68,29 @@ def test_unknown_run_is_not_reported_as_ended(rig):
     ok, e = rig.call(rig.tok(), "chat_run_status", run_id="run_gone")
     assert not ok
     o = e["outcome"]
-    assert (o["execution"], o["completion"], o["effect"]) == ("unknown", "unknown", "none")
+    assert facts(o) == ("none", "unknown", "unknown", "none", "never")
     assert o["next"]["tool"] == "inbox_poll"
+
+
+def test_unreachable_gateway_is_safe_to_read_again_and_reports_no_effect(rig):
+    t = rig.tok()
+    rig.call(t, "chat_send", message="x")
+    rig.app.settings.hermes_api_url = "http://127.0.0.1:1"
+    ok, e = rig.call(t, "chat_run_status", run_id="run_1")
+    assert not ok and facts(e["outcome"]) == ("none", "unknown", "unknown", "none", "safe")
+    ok, e = rig.call(t, "chat_run_cancel", run_id="run_1")
+    assert not ok and facts(e["outcome"]) == ("refused", "unknown", "unknown", "none", "safe")
+
+
+def test_cancel_of_a_running_run_is_accepted_not_done(rig):
+    t = rig.tok()
+    rig.call(t, "chat_send", message="x")
+    GW.runs["run_1"].update(status="running")
+    ok, c = rig.call(t, "chat_run_cancel", run_id="run_1", dry_run=True)
+    assert ok and c["dry_run"] and "outcome" not in c
+    GW.post_code = 503
+    ok, e = rig.call(t, "chat_run_cancel", run_id="run_1")
+    assert not ok and facts(e["outcome"]) == ("unknown", "unknown", "unknown", "unknown", "read_first")
 
 
 def test_waiting_run_names_the_blocker_without_the_approvals_scope(rig):

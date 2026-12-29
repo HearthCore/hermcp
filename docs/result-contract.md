@@ -27,7 +27,7 @@ sits in the error object (`error.outcome`).
 | `next` | `{tool, call, params}` or `null` | A next action this key is allowed to run; `call` is `direct` or `hermes_call`. It is a hint and grants nothing. |
 | `next_blocked` | text | Why there is no next action although the run needs one. |
 
-hermcp never retries on its own because of this block.
+A `dry_run` plan carries no block: nothing was sent. hermcp never retries on its own because of this block.
 
 ## Examples
 
@@ -38,7 +38,7 @@ hermcp never retries on its own because of this block.
 | Sent, behind another turn | accepted | queued | pending | accepted | same_key | `chat_run_status` |
 | No usable answer to the send | unknown | unknown | unknown | unknown | read_first | `chat_conversations` |
 | Status: finished | accepted | ended | succeeded | none | safe | none |
-| Status: run unknown to the gateway | refused | unknown | unknown | none | never | `inbox_poll` |
+| Status: run unknown to the gateway | none | unknown | unknown | none | never | `inbox_poll` |
 | Waiting, key without `approvals` | accepted | waiting | pending | none | safe | none, `next_blocked` |
 | Steer taken | accepted | running | pending | accepted | never | `chat_run_status` |
 | Cancel of a queued run | accepted | ended | cancelled | applied | safe | `chat_run_status` |

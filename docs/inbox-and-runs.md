@@ -458,8 +458,9 @@ injected)`, `approval answered`) — never as inbox events.
 ## Workstreams (explicit roots, #169)
 
 A workstream is an opt-in group that one key owns and that the caller names explicitly. It is the first slice of
-the S3 foundation; it records membership and nothing else. No events are produced for it, nothing is inherited,
-and no existing run, card, session or approval is linked automatically.
+the S3 foundation; it records membership and nothing else. No events are produced by this slice and nothing is
+linked automatically by it. Later slices add both: the workstream event (S4) and inherited Kanban lineage (S5), see
+[MCP Events contract](mcp-events-slices.md#workstream-updated-events-172-s4).
 
 - Ledger: `workstreams` (`id`, owning `owner_key_id`, `expires_at`; idle expiry after 14 days, renewed by each
   admitted member) and `ws_nodes` (kind `run` or `card`, `ref`, `workstream_id`, `owner_key_id`, `profile` or

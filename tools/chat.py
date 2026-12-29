@@ -523,7 +523,7 @@ def _control_outcome(ctx, operation, run_id, session_id, status, *, effect, retr
                     next_step=OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile))
 
 
-def _refuse_control(ctx, exc, operation, run_id, *, effect="none", retry="never"):
+def _refuse_control(ctx, exc, operation, run_id, *, effect="none", retry=None):
     """A refused or unanswered steer / cancel: say what is safe next."""
     return OC.refused(exc, operation, {"profile": ctx.profile, "run_id": run_id}, effect=effect, retry=retry,
                       next_step=OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile))
@@ -1258,8 +1258,9 @@ def chat_run_status(ctx, run_id, include_context=False):
         out = hapi.request(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=15)
     except ToolError as exc:
         # A read changed nothing and may be repeated; a run the gateway no longer knows stays unknown.
-        raise OC.refused(exc, "run.status", {"profile": ctx.profile, "run_id": run_id},
-                         retry="safe" if exc.code in ("adapter_error", "api_error") else "never",
+        transient = exc.code == "adapter_error" or (exc.code == "api_error" and "HTTP 5" in exc.message)
+        raise OC.refused(exc, "run.status", {"profile": ctx.profile, "run_id": run_id}, admission="none",
+                         retry="safe" if transient else "never",
                          next_step=OC.step(ctx, "inbox_poll"))
     # Authority runs report only `pending_controls`, legacy ones an `approval` dict; expose the same `approval`
     # view chat_run_approval answers from. Without the approvals scope neither the prompt nor the raw

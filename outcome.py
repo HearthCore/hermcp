@@ -92,11 +92,13 @@ def step(ctx, tool: str, **args: Any) -> dict[str, Any] | None:
 
 
 def refused(exc: Any, operation: str, target: dict[str, Any], *, effect: str = "none",
-            retry: str = "never", next_step: dict[str, Any] | None = None) -> Any:
+            retry: str | None = None, admission: str | None = None, next_step: dict[str, Any] | None = None) -> Any:
     """Attach the block to a ToolError (unless a more precise one is there) and return the error.
 
-    `effect="unknown"` marks a request that was sent and got no usable answer."""
-    admission = "unknown" if effect == "unknown" else "refused"
+    `effect="unknown"` marks a request that was sent and got no usable answer. Without `retry`, only an
+    unreachable gateway before anything was sent (`adapter_error`) is safe to repeat."""
+    admission = admission or ("unknown" if effect == "unknown" else "refused")
+    retry = retry or ("safe" if exc.code == "adapter_error" else "never")
     exc.extra.setdefault("outcome", build(
         operation, target=target, admission=admission, execution="unknown", completion="unknown",
         effect=effect, retry=retry, next_step=next_step))
