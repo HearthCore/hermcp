@@ -6,6 +6,7 @@ import re
 import time
 import uuid
 
+from .. import outcome as OC
 from ..adapters import approval_ledger, context_telemetry as CT, hapi, named_chats, run_session, session_queue
 from ..adapters.inbox_store import WS_ID_PATTERN, get_inbox
 from ..adapters.run_approval import pending_approval
@@ -270,6 +271,17 @@ def _bind_run(box, ws_id, ctx, run_id, session_id, scope) -> dict:
 def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, mode="queue", client_session=None,
               force=False, model=None, provider=None, model_options=None, named_chat=None, workstream=None,
               _explicit_wait: bool | None = None, include_context=False):
+    try:
+        return _chat_send(ctx, message, session_id, request_key, wait_seconds, mode, client_session, force, model,
+                          provider, model_options, named_chat, workstream, _explicit_wait, include_context)
+    except ToolError as exc:
+        # Every ToolError of this path is raised before the gateway took the message (steer attaches its own).
+        raise OC.refused(exc, "run.steer" if mode == "steer" else "run.start",
+                         {"profile": ctx.profile, "session_id": session_id, "request_key": request_key})
+
+
+def _chat_send(ctx, message, session_id, request_key, wait_seconds, mode, client_session, force, model, provider,
+               model_options, named_chat, workstream, _explicit_wait, include_context):
     started = time.monotonic()
     require_served(ctx.profile)
     _resolve_session(ctx, client_session)
@@ -363,7 +375,11 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
         raise
     if run is None:
         return {**base, "status": "start_unconfirmed", "reason": replayed, "watch": {"registered": False, "reason": "no run_id"},
-                "next": UNCONFIRMED_NEXT}
+                "next": UNCONFIRMED_NEXT,
+                "outcome": OC.build("run.start", target=base, admission="unknown", execution="unknown",
+                                    completion="unknown", effect="unknown", retry="read_first",
+                                    watch="not_registered", watch_reason="no run_id",
+                                    next_step=OC.step(ctx, "chat_conversations", profile=ctx.profile))}
     run_id = run["run_id"]
     out = {**base, "run_id": run_id, "status": str(run.get("status") or "queued"),
            **({"replayed": True} if replayed else {})}
@@ -411,7 +427,55 @@ def chat_send(ctx, message, session_id=None, request_key=None, wait_seconds=0, m
         out["notes"] = notes
     out.setdefault("start", _start_result("not_confirmed", 0.0, status=_status_summary(out) or {"status": out.get("status")},
                                           detail="the start evidence could not be read"))
+    out["outcome"] = _send_outcome(ctx, out)
     return out
+
+
+def _waiting_step(ctx, run_id, out: dict) -> tuple[dict | None, str | None]:
+    """(next action, why there is none) for a run that waits for a person."""
+    if out.get("clarifications"):
+        nxt = OC.step(ctx, "clarify_pending", run_id=run_id, profile=ctx.profile)
+    else:
+        nxt = OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile) if _approval_visible(ctx) else None
+    return nxt, None if nxt else "the run waits for a decision; this key may not see or answer it"
+
+
+def _send_outcome(ctx, out: dict) -> dict:
+    """`outcome` of an admitted run, from the `start` block and the status this call already read."""
+    start, run_id = out["start"], out["run_id"]
+    state = start["state"]
+    execution, completion = OC.from_status(out.get("status"))
+    if completion != "succeeded" and state in ("queued", "not_confirmed"):
+        execution = state if completion == "pending" else execution
+    elif state == "started" and completion == "pending":
+        execution = "running"
+    elif state == "waiting_for_approval":
+        execution, completion = "waiting", "pending"
+    elif state == "finished":
+        execution, completion = "ended", "succeeded"
+    elif state == "failed" and completion not in ("failed", "cancelled") and execution != "stopping":
+        execution, completion = "ended", "failed"
+    stream = str(start.get("evidence") or "")
+    frame = start.get("frame") or {}
+    if stream == "events":
+        evidence = "event_stream"
+    elif stream == "status" and not start.get("detail") or state in ("finished", "failed", "waiting_for_approval"):
+        evidence = "run_status"
+    else:
+        evidence = "gateway_receipt"
+    watch = out.get("watch") or {}
+    blocked = None
+    if execution == "waiting":
+        nxt, blocked = _waiting_step(ctx, run_id, out)
+    elif completion in ("succeeded", "failed", "cancelled") and "output" in out:
+        nxt = None                                            # the result is in this answer
+    else:
+        nxt = OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile)
+    return OC.build("run.start", target=out, admission="accepted", execution=execution, completion=completion,
+                    effect="accepted", retry="same_key", evidence=evidence, event=frame.get("event"),
+                    watch="registered" if watch.get("registered") else "not_registered",
+                    watch_reason=None if watch.get("registered") else watch.get("reason"),
+                    next_step=nxt, next_blocked=blocked)
 
 
 # ---- run control: steer / cancel / interrupt ----------------------------------------------------------------
@@ -450,7 +514,29 @@ def _session_running(ctx, session_id) -> tuple[str | None, list | None]:
     return None, None
 
 
+def _control_outcome(ctx, operation, run_id, session_id, status, *, effect, retry) -> dict:
+    """`outcome` of a steer or stop that the gateway answered (or that needed no request)."""
+    execution, completion = OC.from_status(status)
+    return OC.build(operation, target={"profile": ctx.profile, "run_id": run_id, "session_id": session_id},
+                    admission="accepted", execution=execution, completion=completion, effect=effect, retry=retry,
+                    evidence="run_status" if effect == "none" else "gateway_receipt",
+                    next_step=OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile))
+
+
+def _refuse_control(ctx, exc, operation, run_id, *, effect="none", retry=None):
+    """A refused or unanswered steer / cancel: say what is safe next."""
+    return OC.refused(exc, operation, {"profile": ctx.profile, "run_id": run_id}, effect=effect, retry=retry,
+                      next_step=OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile))
+
+
 def _steer(ctx, run_id, message, *, via: str) -> dict:
+    try:
+        return _steer_run(ctx, run_id, message, via=via)
+    except ToolError as exc:
+        raise _refuse_control(ctx, exc, "run.steer", run_id)
+
+
+def _steer_run(ctx, run_id, message, *, via: str) -> dict:
     st = _read_run(ctx, run_id)
     status, sid = str(st.get("status") or ""), st.get("session_id")
     if status != "running":
@@ -466,8 +552,9 @@ def _steer(ctx, run_id, message, *, via: str) -> dict:
                         effect="the text is injected into the running agent at its next step; no new run is queued")
     code, resp = hapi.request_status(ctx.settings, "POST", f"/v1/runs/{run_id}/steer", profile=ctx.profile,
                                      body={"input": message}, timeout=15)
-    if code is None:
-        raise AdapterError(f"Hermes api_server unreachable at {ctx.settings.hermes_api_url}")
+    if code is None:                       # sent, no answer: the text may have reached the agent
+        raise _refuse_control(ctx, AdapterError(f"Hermes api_server unreachable at {ctx.settings.hermes_api_url}"),
+                              "run.steer", run_id, effect="unknown", retry="read_first")
     if code == 409:
         raise ToolError("run_not_running", f"the gateway did not take the steer text for run {run_id!r} "
                         f"({_gateway_message(resp) or 'not accepting steer input'}): it finished, is stopping or waits "
@@ -478,14 +565,19 @@ def _steer(ctx, run_id, message, *, via: str) -> dict:
     if code in (401, 403):
         raise hapi.auth_error(ctx.settings, ctx.profile, code)
     if code != 200 or not isinstance(resp, dict) or not resp.get("accepted"):
-        raise ToolError("api_error", f"Hermes api_server HTTP {code}: {_gateway_message(resp)}".rstrip(": "))
+        exc = ToolError("api_error", f"Hermes api_server HTTP {code}: {_gateway_message(resp)}".rstrip(": "))
+        if code >= 500 or code == 200:     # no usable answer to a request that was sent
+            _refuse_control(ctx, exc, "run.steer", run_id, effect="unknown", retry="read_first")
+        raise exc
     try:
         get_inbox(ctx.settings).note_control(run_id, steered=True)
     except Exception:  # noqa: BLE001 - bookkeeping only
         pass
     return {"applied": True, "mode": "steer", "run_id": run_id, "session_id": sid, "status": "running",
             "accepted": True, "note": "the agent reads the text at its next step; the run keeps its run_id and "
-                                      "reports as usual (chat_run_status, inbox). No new run was queued."}
+                                      "reports as usual (chat_run_status, inbox). No new run was queued.",
+            "outcome": _control_outcome(ctx, "run.steer", run_id, sid, "running", effect="accepted",
+                                        retry="never")}
 
 
 def _send_steer(ctx, message, session_id, client_session=None, force=False) -> dict:
@@ -504,14 +596,23 @@ def _send_steer(ctx, message, session_id, client_session=None, force=False) -> d
 
 
 def _cancel(ctx, run_id, *, control: str) -> dict:
+    try:
+        return _cancel_run(ctx, run_id, control=control)
+    except ToolError as exc:
+        raise _refuse_control(ctx, exc, "run.cancel", run_id)
+
+
+def _cancel_run(ctx, run_id, *, control: str) -> dict:
     st = _read_run(ctx, run_id)
     prev, sid = str(st.get("status") or ""), st.get("session_id")
     if prev.lower() in DONE:
         return {"applied": False, "run_id": run_id, "session_id": sid, "status": prev,
-                "reason": "the run is already finished; nothing to cancel"}
+                "reason": "the run is already finished; nothing to cancel",
+                "outcome": _control_outcome(ctx, "run.cancel", run_id, sid, prev, effect="none", retry="safe")}
     if prev == "stopping":
         return {"applied": False, "run_id": run_id, "session_id": sid, "status": prev,
-                "reason": "a stop was already requested; the run ends as cancelled"}
+                "reason": "a stop was already requested; the run ends as cancelled",
+                "outcome": _control_outcome(ctx, "run.cancel", run_id, sid, prev, effect="none", retry="safe")}
     if prev == "unknown":
         raise ToolError("cannot_cancel", "the gateway lost track of this run's execution (status unknown); it has "
                         "to be resolved on the gateway first", session_id=sid)
@@ -535,17 +636,25 @@ def _cancel(ctx, run_id, *, control: str) -> dict:
             except Exception:  # noqa: BLE001
                 pass
         if code is None:
-            raise AdapterError(f"Hermes api_server unreachable at {ctx.settings.hermes_api_url}")
+            raise _refuse_control(ctx, AdapterError(f"Hermes api_server unreachable at {ctx.settings.hermes_api_url}"),
+                                  "run.cancel", run_id, effect="unknown", retry="read_first")
         if code in (401, 403):
             raise hapi.auth_error(ctx.settings, ctx.profile, code)
         if code == 404:
             raise ToolError("not_found", f"the gateway does not know run {run_id!r}")
+        if code >= 500:
+            _refuse_control(ctx, exc := ToolError("cannot_cancel", f"Hermes api_server HTTP {code}", run_status=prev,
+                                                  session_id=sid),
+                            "run.cancel", run_id, effect="unknown", retry="read_first")
+            raise exc
         raise ToolError("cannot_cancel", f"Hermes api_server HTTP {code}: {_gateway_message(resp)}".rstrip(": "),
                         run_status=prev, session_id=sid)
     status = str(resp.get("status") or expect) if isinstance(resp, dict) else expect
     return {"applied": True, "run_id": run_id, "session_id": sid, "previous_status": prev, "status": status,
             "note": "removed from the queue" if status == "cancelled" else
-                    "stop requested; the run ends as cancelled (run_cancelled in the inbox)"}
+                    "stop requested; the run ends as cancelled (run_cancelled in the inbox)",
+            "outcome": _control_outcome(ctx, "run.cancel", run_id, sid, status,
+                                        effect="applied" if status == "cancelled" else "accepted", retry="safe")}
 
 
 def _interrupt_after_start(ctx, session_id, new_run_id, replayed) -> dict:
@@ -1143,9 +1252,16 @@ def _own_run(ctx, run_id):
                        "only the requested value. The profile must be reachable."),
           properties={"run_id": RUN, "include_context": CT.INCLUDE_CONTEXT}, required=["run_id"])
 def chat_run_status(ctx, run_id, include_context=False):
-    _own_run(ctx, run_id)
-    require_served(ctx.profile)
-    out = hapi.request(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=15)
+    try:
+        _own_run(ctx, run_id)
+        require_served(ctx.profile)
+        out = hapi.request(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=15)
+    except ToolError as exc:
+        # A read changed nothing and may be repeated; a run the gateway no longer knows stays unknown.
+        transient = exc.code == "adapter_error" or (exc.code == "api_error" and "HTTP 5" in exc.message)
+        raise OC.refused(exc, "run.status", {"profile": ctx.profile, "run_id": run_id}, admission="none",
+                         retry="safe" if transient else "never",
+                         next_step=OC.step(ctx, "inbox_poll"))
     # Authority runs report only `pending_controls`, legacy ones an `approval` dict; expose the same `approval`
     # view chat_run_approval answers from. Without the approvals scope neither the prompt nor the raw
     # `pending_controls`/`approval` leaves this call, whatever the status is — the strip does not depend on the
@@ -1168,7 +1284,37 @@ def chat_run_status(ctx, run_id, include_context=False):
                 if usage := CT.status_usage(out):
                     view["run_status_usage"] = usage
                 out["context"] = view
+    if isinstance(out, dict):
+        out["outcome"] = _status_outcome(ctx, run_id, out)
     return out
+
+
+def _status_outcome(ctx, run_id, out: dict) -> dict:
+    """`outcome` of one status read. A watch is named only for the key that owns it (it gets the events)."""
+    execution, completion = OC.from_status(out.get("status"))
+    try:
+        watch = get_inbox(ctx.settings).get_watch(run_id)
+    except Exception:  # noqa: BLE001 - a missing hint, never a failed read
+        state = "unknown"
+    else:
+        state = "not_registered" if not watch or watch.get("key_id") != ctx.principal.id else (
+            "settled" if watch.get("done") else "registered")
+    blocked = None
+    if execution == "waiting":
+        if out.get("clarifications"):
+            nxt = OC.step(ctx, "clarify_pending", run_id=run_id, profile=ctx.profile)
+        else:
+            nxt = OC.step(ctx, "approvals_pending") if _approval_visible(ctx) else None
+        blocked = None if nxt else "the run waits for a decision; this key may not see or answer it"
+    elif completion == "pending":
+        nxt = OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile)
+    else:
+        nxt = None
+    return OC.build("run.status", target={"profile": ctx.profile, "run_id": run_id,
+                                          "session_id": out.get("session_id")},
+                    admission="accepted", execution=execution, completion=completion, effect="none", retry="safe",
+                    evidence="run_status", state_updated_at=out.get("updated_at"), watch=state, next_step=nxt,
+                    next_blocked=blocked)
 
 
 @reg.tool("chat_run_stop", toolset="chat", access="write", profile_aware=True,
