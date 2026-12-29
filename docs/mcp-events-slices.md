@@ -217,6 +217,32 @@ Kanban retains the existing exact card status and comment lifecycle. The board
 review approval advances card status, and the sources checked did not expose a
 verified link between an agent control request and its card. [Board lifecycle](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/hermes_cli/kanban_db.py)
 
+## Delivery health and recovery (#267)
+
+A registered subscription is not a delivery. Three places say what happened; none shows a callback URL,
+signing secret, response body or exception text.
+
+| Where | What it says |
+|---|---|
+| `events/subscribe` answer | `refreshBefore` (expiry). On a refresh of a live subscription also `deliveryStatus`: `active`, `lastDeliveryAt` (null = no endpoint ever accepted one), `lastError`, `failedSince`. |
+| `truncated` in the same answer | A gap. New session or workstream subscription: more than 200 retained matching events existed. Refresh: a delivery was given up since the last `events/subscribe`. |
+| `events_delivery_status` tool | The same per own subscription, plus state (`active`, `expired`, `unsubscribed`, `not_authorized`) and counts: delivered, pending, retrying, abandoned, rejected_410, cancelled. Also for clients without an event bridge. |
+
+- `lastError` is one of `connection_refused`, `timeout`, `tls_error`, `http_4xx`, `http_5xx`. A refused
+  redirect or an unsafe or unresolvable address counts as `connection_refused`. A failed verification is
+  reported by `events/subscribe` itself (`-32015`). hermcp never suspends a subscription, so `active` is true.
+- A network error, `408`, `429` and `5xx` are retried after 5, 15, 60 and 300 seconds; after the fifth
+  attempt the event is abandoned. Other answers are not retried.
+- `410 Gone` means the receiver rejects that one delivery: no retry, no gap, and the subscription stays, as the
+  [MCP Events specification](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx)
+  requires.
+- Renew by calling `events/subscribe` with the same name, arguments and callback URL before `refreshBefore`.
+  An expired subscription is dropped from the status after its outbox is closed.
+- Retries of one event carry the same `eventId`. Events from separate sources (a raw approval event and its
+  session projection) have their own `eventId`s and share the source ID.
+- Recovery, with or without an event bridge: there is no replay cursor. Read `inbox_poll` / `inbox_list`, then
+  the run or session itself (`chat_run_status`, `sessions_messages`). Lists and events grant nothing.
+
 ## Local lifecycle subscriptions (#191, #194)
 
 Two event families describe observations of the installation exposed by this endpoint. Both require an unrestricted administrative key with `status` and `inbox` access; the existing signed durable outbox, expiry, retry, revocation and callback challenge remain unchanged. No raw PID, boot identifier, command arguments, update logs or credentials are delivered.

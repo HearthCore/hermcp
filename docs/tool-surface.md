@@ -7,7 +7,7 @@ The tool catalog, the meta tools, the server instructions a client receives, and
 ---
 
 <!-- tool-counts:tool-surface -->
-**154 tools in the catalog — 149 in 18 toolsets plus 5 meta tools — of which 48 are advertised directly** (43 core tools plus 5 meta tools; a key sees only what its scopes and opt-in flags allow).
+**155 tools in the catalog — 150 in 18 toolsets plus 5 meta tools — of which 48 are advertised directly** (43 core tools plus 5 meta tools; a key sees only what its scopes and opt-in flags allow).
 <!-- /tool-counts:tool-surface --> Models (and especially voice modes) degrade with huge tool
 lists, so the long tail is reachable through meta tools:
 

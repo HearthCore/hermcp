@@ -8,6 +8,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ### Added
 
+- **See whether events arrive** ([#267](https://github.com/HearthCore/hermcp/issues/267)): refreshing a
+  subscription answers with `deliveryStatus` (last accepted delivery, last error category), `truncated` now
+  signals a cut catch-up or an abandoned delivery, and `events_delivery_status` shows the key's own
+  subscriptions with retry and abandon counts ([details](docs/mcp-events-slices.md#delivery-health-and-recovery-267)).
 - **Clear run results** ([#270](https://github.com/HearthCore/hermcp/issues/270)): `chat_send`, `chat_run_status`,
   `chat_run_steer` and `chat_run_cancel` carry an `outcome` block that separates admission, execution and completion
   and names effect, evidence, watch state, safe retry and the next action the key may run
