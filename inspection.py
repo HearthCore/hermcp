@@ -128,6 +128,7 @@ class _Run:
         self.run_id, self.session_id, self.watch, self.queue_state = run_id, session_id, watch, state
         self.status: dict | None = None
         self.own = False
+        self.confirmed = False      # a native source (queue, gateway, watch proof) ties it to the session
 
 
 def _candidates(ctx, segments: list[str]) -> tuple[list[_Run], list[dict] | None, dict[str, int]]:
@@ -140,13 +141,17 @@ def _candidates(ctx, segments: list[str]) -> tuple[list[_Run], list[dict] | None
     for w in get_inbox(ctx.settings).running():
         if w["profile"] != ctx.profile:
             continue
-        sid = next((s for s in (w["native_session_id"], w["session_id"]) if s in ids), None)
-        if sid or w["run_id"] in queued:
-            runs[w["run_id"]] = _Run(w["run_id"], sid or current, w, queued.get(w["run_id"]))
+        native, run_id = w["native_session_id"], w["run_id"]
+        # The requested id only counts while nothing native says where the run really is.
+        sid = native or w["session_id"]
+        if run_id in queued or sid in ids:
+            runs[run_id] = _Run(run_id, sid if sid in ids else current, w, queued.get(run_id))
+            runs[run_id].confirmed = run_id in queued or native in ids
     for run_id, state in queued.items():
         if run_id not in runs:
             watch = get_inbox(ctx.settings).get_watch(run_id)
             runs[run_id] = _Run(run_id, current, watch if watch and watch["profile"] == ctx.profile else None, state)
+            runs[run_id].confirmed = True
     for run in runs.values():
         run.own = bool(run.watch and run.watch["key_id"] == ctx.principal.id)
     others = None if queue is None else [t for t in queue if not t["run_id"]]
@@ -176,6 +181,20 @@ def _read_statuses(ctx, runs: list[_Run]) -> None:
             run.status = body
 
 
+def _of_this_session(runs: list[_Run], segments: list[str]) -> list[_Run]:
+    """Drop a run whose gateway status names a session outside this conversation. The session's own queue
+    outranks that: a turn waiting or running there belongs here."""
+    keep = []
+    for run in runs:
+        live = (run.status or {}).get("session_id")
+        if run.queue_state is None and isinstance(live, str) and live:
+            if live not in segments:
+                continue
+            run.session_id, run.confirmed = live, True
+        keep.append(run)
+    return keep
+
+
 def _run_item(ctx, run: _Run, *, detail: bool, cards: dict) -> dict[str, Any]:
     watch = run.watch or {}
     if detail and run.status is not None:
@@ -187,6 +206,8 @@ def _run_item(ctx, run: _Run, *, detail: bool, cards: dict) -> dict[str, Any]:
     execution, completion = outcome.from_status(status)
     item: dict[str, Any] = {"run_id": run.run_id, "session_id": run.session_id, "execution": execution,
                             "completion": completion, "evidence": {"source": source}, "own": run.own}
+    if not run.confirmed:
+        item["session_confirmed"] = False       # only the requested session id ties the run to this session
     if watch:
         item.update(started_by=watch["key_name"], started_at=watch["started_at"])
         if run.own or ctx.principal.scopes.access == "admin":
@@ -290,6 +311,7 @@ def inspect(ctx, session_id: str, *, named_chat: str | None = None) -> dict[str,
     runs, others, counts = _candidates(ctx, segments)
     if _may(ctx, "chat_run_status") or may_see_decisions(ctx):
         _read_statuses(ctx, runs)
+        runs = _of_this_session(runs, segments)
     runs_view = _runs_section(ctx, runs, others, counts)
     return {"contract": CONTRACT, "profile": ctx.profile, "identity": identity, "runs": runs_view,
             "decisions": _decisions_section(ctx, runs, others), "links": _links_section(ctx, segments, runs),

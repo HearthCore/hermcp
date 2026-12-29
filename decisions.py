@@ -8,11 +8,12 @@ write tools; nothing here answers, claims or changes anything, and an event is o
 """
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import Any
 
 from . import guide, inspection, outcome
-from .adapters import hapi, run_clarify
+from .adapters import run_clarify
 from .adapters.common import list_profile_names
 from .adapters.inbox_store import get_inbox
 from .adapters.served import reachable, served_info
@@ -21,6 +22,11 @@ from .toolsets import scope_view
 
 CONTRACT = 1
 LIMIT = 50
+READ_BUDGET = 15.0      # seconds for every bridge and run status read of one view together
+
+
+def _now() -> float:
+    return time.monotonic()
 
 
 def view(ctx) -> dict[str, Any]:
@@ -36,24 +42,30 @@ def view(ctx) -> dict[str, Any]:
     items: list[dict] = []
     problems: list[dict] = []
     offline: list[str] = []
+    deadline = _now() + READ_BUDGET
     for profile in names:
         sub = replace(ctx, profile=profile)
         sessions: list[dict] = []
         if reachable(profile, info) is False:
             offline.append(profile)
         elif sees_approvals:
-            sessions = _session_approvals(sub, problems)
+            if _now() < deadline:
+                sessions = _session_approvals(sub, problems)
+            else:
+                problems.append({"profile": profile, "door": "session", "state": "unknown",
+                                 "reason": "not read: the read budget of this call was used up"})
         # a prompt the bridge lists is answered through approvals_answer: once, as `approvals_pending` counts it
         items += sessions + _run_decisions(sub, sees_approvals, sees_questions, problems,
-                                           {s["request_id"] for s in sessions})
+                                           {s["request_id"] for s in sessions}, deadline)
 
     hidden = ([] if sees_approvals else ["approval"]) + ([] if sees_questions else ["clarification"])
     # "empty" only when everything this key may see was read; a source that failed is never "nothing waits".
     state = "ok" if items else ("unknown" if problems else "empty")
-    out: dict[str, Any] = {"contract": CONTRACT, "decisions": inspection.section(items, state=state, limit=LIMIT),
-                           "count": len(items)}
+    reason = "incomplete: not every source could be read; see sources" if problems else None
+    out: dict[str, Any] = {"contract": CONTRACT, "count": len(items),
+                           "decisions": inspection.section(items, state=state, limit=LIMIT, reason=reason)}
     if problems:
-        out["sources"] = problems
+        out["sources"] = problems[:LIMIT]
     if offline:
         out["offline_profiles"] = offline       # no running gateway serves them: no session approval can wait there
     if hidden:
@@ -88,17 +100,11 @@ def _session_approvals(ctx, problems: list[dict]) -> list[dict]:
 
 
 def _run_decisions(ctx, sees_approvals: bool, sees_questions: bool, problems: list[dict],
-                   listed: set) -> list[dict]:
+                   listed: set, deadline: float) -> list[dict]:
     """What the profile's chat runs wait for. One status read per run, shared by both kinds."""
-    from .tools.approvals import run_approvals
+    from .tools.approvals import run_approvals, run_reader
     box = get_inbox(ctx.settings)
-    cache: dict[str, tuple] = {}
-
-    def read(run_id: str):
-        if run_id not in cache:
-            cache[run_id] = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile,
-                                                timeout=5)
-        return cache[run_id]
+    read = run_reader(ctx.settings, ctx.profile, problems, deadline=deadline, now=_now)
 
     out: list[dict] = []
     approvals: dict[str, dict] = {}
@@ -107,13 +113,8 @@ def _run_decisions(ctx, sees_approvals: bool, sees_questions: bool, problems: li
     watched = sorted({w["run_id"] for w in box.active_watches() if w.get("profile") == ctx.profile})
     for run_id in sorted(set(watched) | set(approvals)):
         entry = approvals.get(run_id)
-        if not (entry or sees_questions):
-            continue
-        code, st = read(run_id)
-        if code is None or code in (401, 403) or (code == 200 and not isinstance(st, dict)):
-            problems.append({"profile": ctx.profile, "run_id": run_id, "door": "run", "state": "unknown",
-                             "reason": "the run status could not be read"})
-        if code != 200 or not isinstance(st, dict):
+        code, st = read(run_id)                     # also for a key without questions: a failure must show
+        if code != 200 or not isinstance(st, dict) or not st.get("status"):
             st = {}
         elif sees_questions and not run_clarify.projection_supported(st):
             from .tools.clarify import UNSUPPORTED_OLDER

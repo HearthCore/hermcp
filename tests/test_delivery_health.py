@@ -204,3 +204,34 @@ def test_status_tool_is_owner_scoped_and_leaks_nothing(env):  # noqa: F811
     assert ask(keys.get(key.id), subscription_id=filtered)["subscriptions"][0]["reasons"] == ["attention", "failed"]
     box.unsubscribe(sub["id"], owner_key_id=key.id)
     assert ask(keys.get(key.id), subscription_id=sub["id"])["subscriptions"][0]["state"] == "unsubscribed"
+
+
+def test_status_tool_reports_a_permission_the_selector_lost(env):  # noqa: F811
+    from dataclasses import replace
+
+    from hermcp.registry import Principal
+    from hermcp.tools.inbox import events_delivery_status
+
+    rpc, insert, box, keys, key, _sent, _drain = env
+    insert("A")
+    sub = rpc("events/subscribe", subscription("A"))["result"]["id"]
+    (box.settings.data / "keys.json").parent.mkdir(parents=True, exist_ok=True)
+
+    class Ctx:
+        settings = box.settings
+
+        def __init__(self, scopes):
+            self.principal = Principal(key.id, key.name, scopes)
+
+    def ask(scopes):
+        keys.update_scopes(key.id, scopes)
+        (box.settings.data / "keys.json").write_bytes(keys.path.read_bytes())
+        return events_delivery_status(Ctx(scopes))
+
+    before = ask(keys.get(key.id).scopes)["subscriptions"][0]
+    assert before["id"] == sub and before["state"] == "active"
+    no_sessions = replace(keys.get(key.id).scopes, toolsets=["inbox"])
+    assert ask(no_sessions)["subscriptions"][0]["state"] == "not_authorized"
+    elsewhere = replace(keys.get(key.id).scopes, profiles=["researcher"])
+    out = ask(elsewhere)
+    assert out["subscriptions"] == [] and out["hidden_subscriptions"] == 1

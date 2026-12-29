@@ -65,3 +65,10 @@ Approval answers carry `outcome` and clarification answers `operation_outcome` (
 | `replaced` | The run now waits for another request. |
 | `expired`, `cancelled`, `ended` | The request timed out, or the run was cancelled or finished. |
 | `not_pending` | No longer open and nothing recorded says why. |
+
+## Sources that fail
+
+A source that fails is never reported as "nothing waits". A run status that gets no answer or an error (anything
+but 404) puts the run into `sources`; the section is `unknown` when nothing else was found, and otherwise says it
+is incomplete. All bridge and run reads of one view share a 15 second budget, and what was not read is listed too.
+The same failures appear as `unread_runs` in `approvals_pending` and `approvals_unknown` in the `ledger` digest.

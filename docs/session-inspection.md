@@ -68,3 +68,9 @@ Reading the message, command or question text still takes the call named in `nex
 
 Items carry no command or question text. `inspection.decisions_of_run` builds them; other decision views
 ([#271](https://github.com/HearthCore/hermcp/issues/271)) use the same function and shape.
+
+## Which session a run belongs to
+
+The session queue outranks the gateway's run status, which outranks the watch's proven native session, which
+outranks the session id the run was requested with. A run that a native source places in another session is not
+shown. A run that only the requested id ties to this session carries `session_confirmed: false`.

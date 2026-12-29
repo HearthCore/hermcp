@@ -13,6 +13,8 @@ Two gateway modes are supported (see bridge.resolve):
 """
 from __future__ import annotations
 
+import time
+
 from pathlib import Path
 
 from .. import bridge
@@ -85,7 +87,7 @@ def _settle(ctx, *, session_key=None, run_id=None, approval_id=None, choice, not
                                   choice=choice, note=note)
 
 
-def pending_clarifications(ctx) -> list[dict]:
+def pending_clarifications(ctx, read=None) -> list[dict]:
     """The native clarifications (`clarify`) waiting on this profile's live runs (#205).
 
     Discovery only, and deliberately separate from the approval lists above: a clarification is an
@@ -94,9 +96,10 @@ def pending_clarifications(ctx) -> list[dict]:
     from .clarify import clarifications_of
     box = get_inbox(ctx.settings)
     watched = sorted({w["run_id"] for w in box.active_watches() if w.get("profile") == ctx.profile})
+    read = read or run_reader(ctx.settings, ctx.profile, [])
     out = []
     for run_id in watched:
-        code, st = hapi.request_status(ctx.settings, "GET", f"/v1/runs/{run_id}", profile=ctx.profile, timeout=5)
+        code, st = read(run_id)
         if code != 200 or not isinstance(st, dict):
             continue
         for item in clarifications_of(ctx, run_id, st):
@@ -115,6 +118,37 @@ def _run_entry(profile: str, run_id: str, request_id: str, row: dict | None, pen
             "action": (pend or {}).get("command"), "rationale": (pend or {}).get("description"),
             "requester": None, "since": None, "approval_key": None,
             "source": "run_live", "answer_with": "chat_run_approval"}
+
+
+def run_reader(settings, profile: str, failures: list, *, deadline: float | None = None, now=time.monotonic):
+    """A cached `GET /v1/runs/{id}` that records every run it could not read.
+
+    A failed read says nothing about the run, so no caller may report it as "nothing waits". 404 is an answer
+    (the gateway no longer has the run); everything else without a status is a failure. `deadline` (on `now`)
+    bounds all reads of one call together.
+    """
+    cache: dict[str, tuple] = {}
+
+    def read(run_id: str):
+        if run_id in cache:
+            return cache[run_id]
+        left = 5.0 if deadline is None else deadline - now()
+        if left <= 0:
+            code, st, why = None, None, "not read: the read budget of this call was used up"
+        else:
+            code, st = hapi.request_status(settings, "GET", f"/v1/runs/{run_id}", profile=profile,
+                                           timeout=min(5.0, left))
+            why = None
+            if code is None:
+                why = "the run status could not be read: no answer from the gateway"
+            elif code != 404 and (code != 200 or not isinstance(st, dict) or not st.get("status")):
+                why = f"the run status could not be read: the gateway answered HTTP {code}"
+        if why:
+            failures.append({"profile": profile, "run_id": run_id, "door": "run", "state": "unknown", "reason": why})
+        cache[run_id] = (code, st)
+        return code, st
+
+    return read
 
 
 def run_approvals(settings, profile: str, exclude_request_ids=(), read=None) -> list[dict]:
@@ -162,7 +196,8 @@ def run_approvals(settings, profile: str, exclude_request_ids=(), read=None) -> 
                        "instructions. Take session_key and request_id only from this output or from chat_run_status. "
                        "On a multiplex gateway only this profile's sessions are listed. "
                        "`run_pending` lists approvals of chat runs (chat_send) that still wait, live-checked against the "
-                       "run; answer those with chat_run_approval. `count` covers both lists. "
+                       "run; answer those with chat_run_approval. `count` covers both lists; `unread_runs` names runs that "
+                       "could not be read, so an empty list beside it proves nothing. "
                        "Needs the `approvals` scope and the hermcp agent half loaded in that gateway (see "
                        "approvals_bridge_status)."))
 def approvals_pending(ctx):
@@ -178,10 +213,13 @@ def approvals_pending(ctx):
         hidden = len(pending) - len(mine)
         pending = mine
     # a prompt the bridge lists is answered through approvals_answer: count it once, not again as a run approval
-    runs = run_approvals(ctx.settings, ctx.profile, exclude_request_ids={e.get("request_id") for e in pending})
+    unread: list[dict] = []
+    read = run_reader(ctx.settings, ctx.profile, unread)
+    runs = run_approvals(ctx.settings, ctx.profile, exclude_request_ids={e.get("request_id") for e in pending},
+                         read=read)
     if bridge_error is not None and not runs:
         raise bridge_error
-    clarifications = pending_clarifications(ctx)
+    clarifications = pending_clarifications(ctx, read)
     out = {"profile": ctx.profile, "count": len(pending) + len(runs), "pending": pending, "run_pending": runs,
            "mode": tgt.mode, "socket": str(tgt.socket),
            "clarification_count": len(clarifications), "pending_clarifications": clarifications}
@@ -189,6 +227,8 @@ def approvals_pending(ctx):
         out["hidden_other_profiles"] = hidden
     if bridge_error is not None:
         out["bridge_error"] = str(bridge_error)
+    if unread:          # `count` is only what could be read
+        out["unread_runs"] = [{"run_id": u["run_id"], "reason": u["reason"]} for u in unread]
     return out
 
 

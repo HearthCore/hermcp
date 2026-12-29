@@ -208,3 +208,37 @@ def test_output_is_bounded(rig, store):
     v = look(rig, key(rig))
     assert len(v["runs"]["items"]) == 8 and v["runs"]["truncated"] is True
     assert len(json.dumps(v)) < 6000
+
+
+# ---- a proven native session beats the requested one (review of #280) ----------------------------------
+
+OTHER_SID = "20260101_000300_other004"
+
+
+@pytest.mark.parametrize("native_bound", [True, False])
+def test_a_run_another_session_owns_is_not_shown_under_the_requested_one(rig, store, native_bound):
+    store.add(OTHER_SID)
+    t = key(rig)
+    run = send(rig, t)                                              # requested: this conversation
+    box = get_inbox(rig.app.settings)
+    if native_bound:
+        watch = box.get_watch(run)
+        assert box.bind_watch_session(run_id=run, profile="default", key_id=watch["key_id"],
+                                      session_id=OTHER_SID, previous=watch["native_session_id"])
+    GW.runs[run].update(status="waiting_for_approval", session_id=OTHER_SID,
+                        approval={"request_id": "ap-1", "command": "c", "description": "d"})
+    v = look(rig, t)
+    assert v["runs"]["items"] == [] and v["decisions"]["items"] == []
+    assert run not in json.dumps(v)
+
+
+def test_a_run_only_the_request_ties_to_the_session_says_so(rig, store):
+    t = key(rig)
+    run = send(rig, t)
+    GW.runs[run].pop("session_id", None)
+    GW.runs[run].update(status="running")
+    [item] = look(rig, t)["runs"]["items"]
+    assert item["run_id"] == run and item["session_confirmed"] is False
+    GW.runs[run]["session_id"] = TIP
+    [item] = look(rig, t)["runs"]["items"]
+    assert "session_confirmed" not in item

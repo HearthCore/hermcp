@@ -286,3 +286,78 @@ def test_a_run_prompt_the_bridge_already_lists_is_one_decision(env):
     env.watch("run_a")
     items = env.decisions()["decisions"]["items"]
     assert [(i["door"], i["request_id"]) for i in items] == [("session", "rq-1")]
+
+
+# ---- a source that failed is never "nothing waits" (review of #280) ------------------------------------
+
+def _gateway_answers(monkeypatch, answer):
+    from hermcp.adapters import hapi
+    monkeypatch.setattr(hapi, "request_status", lambda *_a, **_k: answer)
+
+
+@pytest.mark.parametrize("answer", [(500, {}), (429, {}), (None, None), (401, {}), (200, None), (200, {})])
+@pytest.mark.parametrize("scope", [{}, {"deny_tools": ["clarify_pending"]}, {"deny_tools": ["approvals_pending"]}])
+def test_an_unreadable_run_is_unknown_for_every_scope(env, monkeypatch, answer, scope):
+    env.bridge("default", [])
+    env.bridge(OTHER, [])
+    env.watch("run_x")
+    _gateway_answers(monkeypatch, answer)
+    out = env.decisions(clarify=True, **scope)
+    assert out["decisions"]["state"] == "unknown" and out["count"] == 0
+    assert [(s["run_id"], s["door"], s["state"]) for s in out["sources"]] == [("run_x", "run", "unknown")]
+
+
+def test_a_run_the_gateway_no_longer_knows_waits_for_nothing(env):
+    env.bridge("default", [])
+    env.bridge(OTHER, [])
+    env.watch("gone")                                             # the fake gateway answers 404
+    assert env.decisions()["decisions"] == {"state": "empty", "items": []}
+
+
+def test_partial_results_say_they_are_incomplete(env, monkeypatch):
+    env.bridge("default", [_session_entry("default")])
+    env.watch("run_x")
+    _gateway_answers(monkeypatch, (500, {}))
+    out = env.decisions()
+    assert out["decisions"]["state"] == "ok" and "incomplete" in out["decisions"]["reason"]
+
+
+def test_the_view_has_one_total_read_budget(env, monkeypatch):
+    from hermcp import decisions
+    from hermcp.adapters import hapi
+    env.bridge("default", [])
+    env.bridge(OTHER, [])
+    for n in range(4):
+        env.watch(f"run_{n}")
+    clock, reads = [0.0], []
+    monkeypatch.setattr(decisions, "_now", lambda: clock[0])
+
+    def slow(_settings, _method, path, *, timeout, **_k):
+        reads.append(timeout)
+        clock[0] += timeout
+        return None, None
+
+    monkeypatch.setattr(hapi, "request_status", slow)
+    out = env.decisions()
+    assert sum(reads) <= decisions.READ_BUDGET and len(reads) == 3
+    assert out["decisions"]["state"] == "unknown"
+    assert {s["run_id"] for s in out["sources"] if "run_id" in s} == {f"run_{n}" for n in range(4)}
+    assert any("budget" in s["reason"] for s in out["sources"])
+
+
+def test_approvals_pending_names_the_runs_it_could_not_read(env, monkeypatch):
+    env.bridge("default", [])
+    env.watch("run_x")
+    _gateway_answers(monkeypatch, (500, {}))
+    res = env.call("approvals_pending", {"profile": "default"}, clarify=True)["result"]
+    assert res["count"] == 0 and [u["run_id"] for u in res["unread_runs"]] == ["run_x"]
+
+
+def test_the_ledger_digest_does_not_report_an_unread_profile_as_quiet(env, monkeypatch):
+    env.bridge("default", [])
+    env.bridge(OTHER, [])
+    env.watch("run_x")
+    _gateway_answers(monkeypatch, (500, {}))
+    digest = env.call("ledger", {})["result"]
+    assert digest["approvals_unknown"] == ["default"]
+    assert "approvals_pending" in digest["next"]
