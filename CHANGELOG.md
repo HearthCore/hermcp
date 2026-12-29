@@ -6,6 +6,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.2.7]
+
 ### Added
 
 - **See whether events arrive** ([#267](https://github.com/HearthCore/hermcp/issues/267)): refreshing a
