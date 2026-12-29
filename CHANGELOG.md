@@ -13,6 +13,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
   and names effect, evidence, watch state, safe retry and the next action the key may run
   ([contract](docs/result-contract.md)). Errors carry it too. `gateway.capabilities` reports the hermcp build and
   whether runs, run watch and MCP events are available for the profile.
+- **Filter session events by reason** ([#268](https://github.com/HearthCore/hermcp/issues/268)):
+  `hermes.session.updated` takes an optional `reasons` list (`attention`, `resolved`, `settled`, `failed`,
+  `cancelled`, `expired`, `lost`). Without it nothing changes
+  ([details](docs/mcp-events-slices.md#filtering-by-reason-268)).
 
 ## [0.2.6]
 

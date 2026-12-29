@@ -155,6 +155,38 @@ unsubscribe. The subscription ID remains stable across compaction.
   roster, ignore-list and full-plugin checks. A legacy policy without the opt-in
   continues to supply exact turn events.
 
+### Filtering by reason (#268)
+
+`hermes.session.updated` takes an optional `reasons` list beside its selector. Without it every event is
+delivered, with unchanged payloads and subscription IDs.
+
+```json
+{"name": "hermes.session.updated",
+ "arguments": {"profile": "default", "session_id": "session_example", "reasons": ["attention", "failed"]}}
+```
+
+| Reason | Projected `status` | Evidence |
+|---|---|---|
+| `attention` | `requested` | An approval or clarification is open. |
+| `resolved` | `decided`, `answered`, `skipped` | That request was answered. A denied approval is `resolved` too. |
+| `settled` | `completed` | A turn or watched run finished successfully. |
+| `failed` | `failed`, `interrupted` | A turn or watched run ended unsuccessfully. |
+| `cancelled` | `cancelled` | A turn, run, approval or clarification was cancelled or stopped. |
+| `expired` | `expired` | An approval or clarification timed out. |
+| `lost` | `lost` | A watched run could no longer be observed; `reason` in the payload says why. |
+
+To follow every way a run can end, ask for `settled`, `failed`, `cancelled` and `lost`. There is no reason for a
+message, an answer, working or idle, because no producer proves one. The list is sorted and de-duplicated, so
+equivalent lists are one subscription; an empty or unknown value is refused. A different list is a different
+subscription, so unsubscribe the old one (with its own list) before replacing it on the same callback. The
+result echoes `reasons`. The filter only removes events: scopes, lineage and delivery checks are unchanged,
+and catch-up counts its 200 newest matching events. A raw subscription such as `hermes.approval.requested`
+and this one deliver separate events with separate `eventId`s for the same source; the source ID
+(`approval_id`, `clarify_id`, `turn_id` or `run_id`) is the same in both.
+
+A build without this filter does not know the argument and refuses the subscribe request. After a rollback to
+such a build, an existing filtered subscription receives every event until it expires.
+
 ### Native evidence and coverage
 
 The merged #169/#172 path binds explicit workstream members and projects their
