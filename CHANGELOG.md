@@ -6,7 +6,13 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **Clear run results** ([#270](https://github.com/HearthCore/hermcp/issues/270)): `chat_send`, `chat_run_status`,
+  `chat_run_steer` and `chat_run_cancel` carry an `outcome` block that separates admission, execution and completion
+  and names effect, evidence, watch state, safe retry and the next action the key may run
+  ([contract](docs/result-contract.md)). Errors carry it too. `gateway.capabilities` reports the hermcp build and
+  whether runs, run watch and MCP events are available for the profile.
 
 ## [0.2.6]
 
