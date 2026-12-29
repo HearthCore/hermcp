@@ -103,7 +103,7 @@ def register(ctx) -> None:
     except Exception:  # noqa: BLE001
         import logging
         logging.getLogger("hermcp").exception("session turn events not registered")
-    # Delegated workers of a workstream run (#274): one observer for a failed worker.
+    # Delegated workers of a workstream (#273): one observer for a failed worker.
     try:
         from .adapters import workstream_events
         workstream_events.register_hooks(ctx)

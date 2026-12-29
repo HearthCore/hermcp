@@ -9,9 +9,9 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 ### Added
 
 - **Workstream subscriptions hear from delegated workers** ([#273](https://github.com/HearthCore/hermcp/issues/273)):
-  when a worker that a workstream run delegated to, at any depth, fails or waits for an approval,
+  when a worker delegated below a workstream run or Kanban card, at any depth, fails or waits for an approval,
   `hermes.workstream.updated` reports it with `member_kind: worker`. No new subscription is needed. Success and
-  deliberate stops stay silent.
+  deliberate stops stay silent. The `hermcp_turn_emitter` plugin now also registers a `subagent_stop` observer.
 
 ## [0.2.6]
 

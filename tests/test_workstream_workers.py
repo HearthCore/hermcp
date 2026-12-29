@@ -9,6 +9,7 @@ the real Hermes hook handler, the approval ledger and the durable outbox on synt
 import json
 import sqlite3
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,6 +25,7 @@ from hermcp.settings import load_settings
 SECRET = "whsec_" + "YWFh" * 8
 CALLBACK = "https://callback.invalid/hook"
 ROOT = "run_root"
+REAL_HOOK_SOURCE = WE._hook_source
 
 
 @pytest.fixture
@@ -35,7 +37,8 @@ def env(home, tmp_path, monkeypatch):
         db.execute("""CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT,
                     end_reason TEXT, started_at REAL, model_config TEXT)""")
     store = KeyStore(tmp_path / "workers-keys.json")
-    key, _ = store.create("subscriber", Scopes(toolsets=["inbox", "sessions"], profiles=["default"], approvals=True))
+    key, _ = store.create("subscriber", Scopes(toolsets=["inbox", "sessions", "kanban"], profiles=["default"],
+                                                approvals=True))
     monkeypatch.setattr(WE, "_hook_source", lambda: (box, "default"))
     sent = []
 
@@ -251,6 +254,99 @@ def test_a_late_subscriber_catches_up(env):
     stop("W1")
     env.subscribe()
     assert [e["status"] for e in env.delivered()] == ["failed"]
+
+
+# -- workers below a Kanban card worker ---------------------------------------------------------------
+CARD = "t_card1234"
+
+
+def card_worker(env, tmp_path, monkeypatch, *, assignee="default", bind=True, task=CARD):
+    """This process is the dispatcher's worker of CARD: a root session that delegated twice."""
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    with sqlite3.connect(tmp_path / "kanban.db") as db:
+        db.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, assignee TEXT)")
+        db.execute("INSERT INTO tasks VALUES (?, 'Card', 'running', ?)", (CARD, assignee))
+    if task:
+        monkeypatch.setenv("HERMES_KANBAN_TASK", task)
+        monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    env.insert("kw_root", source="kanban")
+    env.child("K1", "kw_root")
+    env.child("K2", "K1")
+    env.box.ws_open("ws-alpha-1", env.key.id, env.key.name)
+    if bind:
+        env.box.ws_bind("ws-alpha-1", env.key.id, "card", CARD, scope="default", board="default")
+    env.subscribe()
+
+
+def test_failed_worker_below_a_card_worker_reaches_the_subscriber(env, tmp_path, monkeypatch):
+    card_worker(env, tmp_path, monkeypatch)
+    stop("K2")
+    [event] = env.delivered()
+    assert event == {"workstream_id": "ws-alpha-1", "member_kind": "worker", "status": "failed",
+                     "profile": "default", "board": "default", "card_id": CARD, "session_id": "K2",
+                     "timestamp": event["timestamp"]}
+
+
+def test_nested_delegation_context_still_names_the_card(env, tmp_path, monkeypatch):
+    from agent.delegation_context import delegated_child_context
+
+    card_worker(env, tmp_path, monkeypatch)
+    with delegated_child_context("K1"):              # an orchestrator child ends its own worker
+        stop("K2")
+    assert [e["card_id"] for e in env.delivered()] == [CARD]
+
+
+@pytest.mark.parametrize("change", ["no_task_env", "not_a_member", "subprocess_of_a_child", "cron_context"])
+def test_card_kinship_needs_the_dispatched_worker_and_a_member_card(env, tmp_path, monkeypatch, change):
+    from agent.delegation_context import non_dispatcher_owned_context
+
+    card_worker(env, tmp_path, monkeypatch, bind=change != "not_a_member",
+                task=None if change == "no_task_env" else CARD)
+    if change == "subprocess_of_a_child":
+        monkeypatch.setenv("HERMES_DELEGATED_CHILD_CONTEXT", "1")
+    if change == "cron_context":
+        with non_dispatcher_owned_context():
+            stop("K2")
+    else:
+        stop("K2")
+    assert env.delivered() == []
+
+
+def test_the_card_workers_own_session_is_not_a_delegated_worker(env, tmp_path, monkeypatch):
+    card_worker(env, tmp_path, monkeypatch)
+    stop("kw_root")
+    assert env.delivered() == []
+
+
+def test_card_delivery_follows_the_card_rule(env, tmp_path, monkeypatch):
+    card_worker(env, tmp_path, monkeypatch)
+    stop("K2")
+    with env.box._session() as db:
+        payload = json.loads(db.execute("SELECT event_payload FROM events WHERE kind=?", (WE.UPDATED,)).fetchone()[0])
+
+    def allowed():
+        return WE.authorize_delivery(env.box, env.store.get(env.key.id), {"workstream_id": "ws-alpha-1"},
+                                     WE.UPDATED, payload, time.time())
+
+    assert allowed()
+    env.store.update_scopes(env.key.id, Scopes(toolsets=["inbox", "sessions"], profiles=["default"]))
+    assert not allowed()                                            # no kanban toolset
+    env.store.update_scopes(env.key.id, Scopes(toolsets=["inbox", "kanban"], profiles=["default"]))
+    assert not allowed()                                            # no sessions toolset
+
+
+def test_a_profile_process_writes_to_the_central_ledger(monkeypatch, tmp_path):
+    """A card worker is its own process on a named profile: its local ledger holds no workstream."""
+    from hermcp import emitter_policy
+    from hermcp.adapters import inbox_store, session_events
+
+    seen = []
+    monkeypatch.setattr(session_events, "_profile_name", lambda: "developer")
+    policy = SimpleNamespace(profiles_ignore=frozenset())
+    monkeypatch.setattr(emitter_policy, "read_authoritative", lambda data: seen.append(data) or policy)
+    monkeypatch.setattr(inbox_store, "get_inbox", lambda settings: ("inbox", settings))
+    assert REAL_HOOK_SOURCE() == (("inbox", policy), "developer")
+    assert seen[0].parts[-2:] == ("plugin-data", "hermcp")
 
 
 def test_hook_is_registered_and_never_raises(env, monkeypatch):

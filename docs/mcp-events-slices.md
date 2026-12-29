@@ -112,19 +112,24 @@ A worker that a member run delegated to with `delegate_task`, and every worker b
 - `status=failed`: the `subagent_stop` hook ended the worker with `failed`, `error`, `timeout` or `blocked`. Success, `interrupted` and `cancelled` stay silent.
 - `status=approval_requested`: a new waiting approval row of the worker's session. An approval that already belongs to a member run is reported once, as that run's `approval` event.
 
-The payload adds `session_id` (the worker's logical session) and `run_id` (the anchor run), plus `approval_id` when Hermes supplied a request id. Details stay behind the existing read and approval tools.
+The payload adds `session_id` (the worker's logical session) and its anchor, `run_id` or `board` with `card_id`, plus `approval_id` when Hermes supplied a request id. Details stay behind the existing read and approval tools.
 
-Kinship is proven from the profile's `state.db` only: `_delegate_from` edges between verified compression chains, at most 8 levels. The anchor is a member run that **opened** its native session (nothing named at admission, so the session carries the run id). Delivery reads the proof again and requires the run's ownership rule, plus the `sessions` toolset for a failure or the `approvals` scope for a question.
+Kinship is proven from the profile's `state.db` only: `_delegate_from` edges between verified compression chains, at most 8 levels. The anchor is one of:
+
+- a member run that **opened** its native session (nothing named at admission, so the session carries the run id);
+- a member Kanban card whose dispatched worker process runs the delegation. The evidence is the dispatcher's own `HERMES_KANBAN_TASK` and `HERMES_KANBAN_BOARD`, read by Hermes' ownership rule. A subprocess spawned by a child and a cron run inside the worker do not count.
+
+A named profile's process writes to the central inbox published by the service, never to its own profile ledger. Delivery reads the delegate proof again and requires the anchor's own rule (run ownership, or the `kanban` toolset and live assignee), plus the `sessions` toolset for a failure or the `approvals` scope for a question.
 
 Not covered, and silent:
 
 - workers below a run that continued an existing session or Named Bot Chat, because the turn that spawned them cannot be proven;
 - a conversation that members of two workstreams are bound to;
-- workers below Kanban card workers;
-- profiles that load only `hermcp_turn_emitter` (no `subagent_stop` observer there);
+- open approvals in a card worker on a named profile (only failures are observed there);
+- profiles that load neither `hermcp` nor `hermcp_turn_emitter`, and named profiles the central gateway does not serve when they use the emitter;
 - a worker whose process dies before the hook fires, and clarifications (native delegate workers have no `clarify` tool).
 
-Verification scope: `tests/test_workstream_workers.py` on a synthetic `state.db` and a local Ledger. No deployed build has been exercised.
+Verification scope: `tests/test_workstream_workers.py` and `tests/test_turn_emitter_policy.py` on a synthetic `state.db` and a local Ledger. No deployed build has been exercised.
 
 ## Compatibility and acceptance boundary
 
