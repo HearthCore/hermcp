@@ -117,7 +117,7 @@ def _run_entry(profile: str, run_id: str, request_id: str, row: dict | None, pen
             "source": "run_live", "answer_with": "chat_run_approval"}
 
 
-def run_approvals(settings, profile: str, exclude_request_ids=()) -> list[dict]:
+def run_approvals(settings, profile: str, exclude_request_ids=(), read=None) -> list[dict]:
     """Run-scoped approvals of this profile's chat runs that still wait, live-checked against the run.
 
     Candidates are the runs of this profile's open watches (so a waiting run is listed at once, not only
@@ -127,6 +127,7 @@ def run_approvals(settings, profile: str, exclude_request_ids=()) -> list[dict]:
     prompt is counted once. When the gateway cannot be asked, the open inbox rows are kept and marked
     `verified: false` instead of being dropped; watch-only runs have no request id to show then.
     """
+    read = read or (lambda rid: hapi.request_status(settings, "GET", f"/v1/runs/{rid}", profile=profile, timeout=5))
     box = get_inbox(settings)
     rows: dict[str, list[dict]] = {}
     for row in box.open_approvals([profile]):
@@ -136,7 +137,7 @@ def run_approvals(settings, profile: str, exclude_request_ids=()) -> list[dict]:
     excluded = set(exclude_request_ids)
     out = []
     for run_id in sorted(set(rows) | set(watched)):
-        code, st = hapi.request_status(settings, "GET", f"/v1/runs/{run_id}", profile=profile, timeout=5)
+        code, st = read(run_id)
         if code is None:                                   # gateway unreachable: keep the rows, unverified
             for row in rows.get(run_id, []):
                 if row["approval_id"] not in excluded:
@@ -149,7 +150,8 @@ def run_approvals(settings, profile: str, exclude_request_ids=()) -> list[dict]:
             continue
         row = next((r for r in rows.get(run_id, []) if r["approval_id"] == pend["request_id"]), None)
         out.append({**_run_entry(profile, run_id, pend["request_id"], row, pend),
-                    "verified": True, "choices": pend["choices"]})
+                    "verified": True, "choices": pend["choices"],
+                    "execution_generation": pend["execution_generation"], "session_id": st.get("session_id")})
     return out
 
 
@@ -232,10 +234,13 @@ def approvals_answer(ctx, session_key, request_id, choice, reason=None):
         # (Teil 3) instead of losing the fact that a second surface tried to answer.
         approval_ledger.note_attempt(ctx, session_key=session_key, approval_id=request_id,
                                      outcome=exc.code, choice=choice, note=exc.message)
+        if exc.code == "approval_not_pending":
+            raise approval_ledger.refuse_settled(ctx, exc, session_key=session_key, request_id=request_id) from None
         raise
     settled = _settle(ctx, session_key=session_key, approval_id=request_id, choice=choice, note=reason)
     return {"applied": True, "resolved": resp.get("resolved", 0), "choice": choice, "profile": ctx.profile,
-            "mode": tgt.mode, **({"approval": settled} if settled else {})}
+            "mode": tgt.mode, "outcome": approval_ledger.answered(ctx, session_key=session_key, request_id=request_id),
+            **({"approval": settled} if settled else {})}
 
 
 @reg.tool("approvals_bridge_status", toolset="approvals", profile_aware=True,

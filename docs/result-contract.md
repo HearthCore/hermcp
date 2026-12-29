@@ -15,8 +15,8 @@ sits in the error object (`error.outcome`).
 | Field | Values | Meaning |
 |---|---|---|
 | `contract` | `1` | Version of this block. It changes only when a field changes meaning or goes away. |
-| `operation` | `run.start`, `run.status`, `run.steer`, `run.cancel` | What was asked. |
-| `target` | `profile`, `run_id`, `session_id`, `request_key` | Canonical identity; only what is known. |
+| `operation` | `run.start`, `run.status`, `run.steer`, `run.cancel`, `approval.answer`, `clarify.answer` | What was asked. |
+| `target` | `profile`, `run_id`, `session_id`, `session_key`, `request_id`, `request_key` | Canonical identity; only what is known. |
 | `admission` | `accepted`, `refused`, `unknown`, `none` | Did Hermes take the request this call is about? |
 | `execution` | `not_confirmed`, `queued`, `running`, `waiting`, `stopping`, `ended`, `unknown` | What was seen of the run. `not_confirmed`: accepted, no activity seen. |
 | `completion` | `pending`, `succeeded`, `failed`, `cancelled`, `unknown` | Observed end. Only `succeeded` is a success. |
@@ -68,5 +68,7 @@ hermcp never retries on its own because of this block.
 ## For follow-up work
 
 `outcome.py` holds the shared pieces: `build`, `refused`, `from_status`, `step` and the vocabularies. New
-operations use them; a value outside a vocabulary raises. Decision answers (approval, clarify), Kanban and
-config tools do not carry the block yet.
+operations use them; a value outside a vocabulary raises. Decision answers carry it too: `approval.answer`
+(`approvals_answer`, `chat_run_approval`, under `outcome`) and `clarify.answer` (`clarify_answer`, under
+`operation_outcome`, because its `outcome` field is older), see [open decisions](decisions.md). Kanban and config
+tools do not carry the block yet.

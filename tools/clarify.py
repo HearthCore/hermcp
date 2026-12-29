@@ -24,7 +24,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..adapters import clarify_origin, hapi, run_clarify
+from .. import outcome as OC
+from ..adapters import clarify_events, clarify_origin, hapi, run_clarify
 from ..adapters.inbox_store import get_inbox
 from ..adapters.served import require_served
 from ..registry import AdapterError, ToolError
@@ -148,6 +149,35 @@ def _pick(st: dict, request_id: str) -> dict:
                     "replaced). Read the run again before answering; nothing was sent.", answerable=False)
 
 
+def _block(ctx, *, run_id: str, request_id: str, effect: str, admission: str, retry: str, st: dict | None = None,
+           evidence: str = "none") -> dict:
+    """The result-contract block of one answer. It says nothing about how the run ends."""
+    execution, completion = OC.from_status((st or {}).get("status"))
+    return OC.build("clarify.answer", target={"profile": ctx.profile, "run_id": run_id, "request_id": request_id},
+                    admission=admission, execution=execution, completion=completion, effect=effect, retry=retry,
+                    evidence=evidence,
+                    next_step=OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile))
+
+
+def _gone(ctx, exc: ToolError, run_id: str, request_id: str, st: dict) -> ToolError:
+    """Say why a clarification is no longer open (`decision_state`): answered, skipped, expired or cancelled
+    as the ledger recorded it, else what the run itself shows, else not_pending."""
+    try:
+        payload, terminal = clarify_events._payload_of(get_inbox(ctx.settings), request_id)
+    except Exception:  # noqa: BLE001 - a missing hint, never a second failure
+        payload, terminal = None, False
+    recorded = None
+    if terminal and payload and payload.get("run_id") == run_id and payload.get("profile") == ctx.profile:
+        recorded = payload.get("status")
+    execution, completion = OC.from_status(st.get("status"))
+    exc.extra["decision_state"] = (
+        "already_decided" if recorded in ("answered", "skipped") else recorded or
+        ("cancelled" if completion == "cancelled" else "ended" if execution == "ended" else "not_pending"))
+    return OC.refused(exc, "clarify.answer",
+                      {"profile": ctx.profile, "run_id": run_id, "request_id": request_id},
+                      next_step=OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile))
+
+
 def _session_of(origin: dict, st: dict) -> str | None:
     """The clarification's native session: the run's own answer, never a guess from the chain."""
     sid = st.get("session_id") if isinstance(st, dict) else None
@@ -162,7 +192,6 @@ def _session_of(origin: dict, st: dict) -> str | None:
 
 def _emit_lifecycle(ctx, *, run_id: str, st: dict, clar: dict, origin: dict) -> None:
     """Announce every clarification of this run this call can see (the Ledger claims each transition once)."""
-    from ..adapters import clarify_events
     session_id = _session_of(origin, st)
     if not session_id:
         return
@@ -172,7 +201,6 @@ def _emit_lifecycle(ctx, *, run_id: str, st: dict, clar: dict, origin: dict) -> 
 
 
 def _emit_terminal(ctx, *, run_id: str, st: dict, clar: dict, origin: dict, answer_kind: str) -> None:
-    from ..adapters import clarify_events
     session_id = _session_of(origin, st)
     if not session_id:
         return
@@ -221,10 +249,15 @@ def clarify_answer(ctx, run_id, request_id, execution_generation, answer_kind, a
     require_served(ctx.profile)
     _owned(ctx, run_id)
     st = _read_run(ctx, run_id)
-    clar = _pick(st, request_id)
+    try:
+        clar = _pick(st, request_id)
+    except ToolError as exc:
+        raise _gone(ctx, exc, run_id, request_id, st) from None
     origin = origin_for(ctx, run_id=run_id, session_id=st.get("session_id"), ledger_origin=_origin_input(ctx, run_id))
     if clar.get("execution_generation") is not None and clar["execution_generation"] != execution_generation:
         return {"applied": False, "answered": False, "outcome": "stale", "type": "clarify",
+                "operation_outcome": _block(ctx, run_id=run_id, request_id=request_id, st=st, admission="refused",
+                                            effect="none", retry="never", evidence="run_status"),
                 "run_id": run_id, "request_id": request_id, "origin": origin,
                 "current_execution_generation": clar["execution_generation"],
                 "reason": (f"the run now reports execution generation {clar['execution_generation']} for this "
@@ -233,6 +266,8 @@ def clarify_answer(ctx, run_id, request_id, execution_generation, answer_kind, a
     if not clar.get("answerable"):
         return {"applied": False, "answered": False,
                 "outcome": "expired" if clar.get("status") == "expired" else "unsupported", "type": "clarify",
+                "operation_outcome": _block(ctx, run_id=run_id, request_id=request_id, st=st, admission="refused",
+                                            effect="none", retry="never", evidence="run_status"),
                 "run_id": run_id, "request_id": request_id, "origin": origin,
                 "reason": clar.get("unsupported_reason") or "that clarification is no longer open",
                 "next": _next(run_id=run_id, clar=clar)}
@@ -241,10 +276,13 @@ def clarify_answer(ctx, run_id, request_id, execution_generation, answer_kind, a
     except run_clarify.AnswerError as exc:
         if exc.code == "unsupported":
             return {"applied": False, "answered": False, "outcome": "unsupported", "type": "clarify",
+                    "operation_outcome": _block(ctx, run_id=run_id, request_id=request_id, st=st, admission="none",
+                                                effect="none", retry="never"),
                     "run_id": run_id, "request_id": request_id, "origin": origin, "reason": exc.message,
                     "next": _next(run_id=run_id, clar=clar)}
         extra = {"options": clar["options"]} if clar.get("options") and _text_scope(ctx) else {}
-        raise ToolError(exc.code, exc.message, **extra) from None
+        raise OC.refused(ToolError(exc.code, exc.message, **extra), "clarify.answer",
+                         {"profile": ctx.profile, "run_id": run_id, "request_id": request_id}) from None
     if ctx.dry_run:
         return ctx.plan("answer clarification", run_id=run_id, request_id=request_id,
                         execution_generation=execution_generation, answer_kind=answer_kind,
@@ -275,6 +313,17 @@ def clarify_answer(ctx, run_id, request_id, execution_generation, answer_kind, a
             receipt.update(applied=False, answered=False, outcome="error",
                            reason="the gateway accepted the answer but the run still waits for this "
                                   "clarification; check the gateway log")
+    # `outcome` is taken by this receipt since #205, so the result-contract block is `operation_outcome`.
+    if receipt["applied"]:
+        said = dict(admission="accepted", effect="applied", retry="never", evidence="gateway_receipt",
+                    st={"status": receipt["readback"]["run_status"]})
+    elif code is None or code >= 500:
+        said = dict(admission="unknown", effect="unknown", retry="read_first")
+    elif 200 <= code < 300:
+        said = dict(admission="accepted", effect="unknown", retry="read_first", evidence="gateway_receipt")
+    else:
+        said = dict(admission="refused", effect="none", retry="never", evidence="gateway_receipt")
+    receipt["operation_outcome"] = _block(ctx, run_id=run_id, request_id=request_id, **said)
     return receipt
 
 

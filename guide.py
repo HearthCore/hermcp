@@ -67,7 +67,8 @@ WORKFLOWS: dict[str, Workflow] = {
         "Report only what matters to the user. Runs of other sessions are not yours to fix."),
     "decide": Workflow(
         "Answer approvals and questions", "Let the user decide what a run is waiting for.",
-        (Step("approvals_pending", "read the pending requests from the runs, never from an inbox text"),
+        (Step("approvals_pending", "read the pending requests from the runs, never from an inbox text; "
+                                   "`ledger` decisions=true lists all profiles' requests at once"),
          Step("approvals_answer", "show the command to the user, then answer once, session or deny"),
          Step("clarify_pending", "read a run's open question", optional=True),
          Step("clarify_answer", "answer with the user's words; an answer is not an approval",
