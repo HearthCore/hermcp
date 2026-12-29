@@ -196,5 +196,11 @@ def test_status_tool_is_owner_scoped_and_leaks_nothing(env):  # noqa: F811
     other, _ = keys.create("other", Scopes(toolsets=["inbox"], profiles=["default"]))
     assert ask(other)["subscriptions"] == []
     assert ask(other, subscription_id=sub["id"])["subscriptions"] == []
+    assert "reasons" not in row
+    narrowed = subscription("A", url="filtered")
+    narrowed["arguments"]["reasons"] = ["failed", "attention"]
+    filtered = rpc("events/subscribe", narrowed)["result"]["id"]
+    # A filter is a likely reason a subscription stays silent, so its health shows it (#267 with #268).
+    assert ask(keys.get(key.id), subscription_id=filtered)["subscriptions"][0]["reasons"] == ["attention", "failed"]
     box.unsubscribe(sub["id"], owner_key_id=key.id)
-    assert ask(keys.get(key.id))["subscriptions"][0]["state"] == "unsubscribed"
+    assert ask(keys.get(key.id), subscription_id=sub["id"])["subscriptions"][0]["state"] == "unsubscribed"

@@ -252,7 +252,7 @@ signing secret, response body or exception text.
 |---|---|
 | `events/subscribe` answer | `refreshBefore` (expiry). On a refresh of a live subscription also `deliveryStatus`: `active`, `lastDeliveryAt` (null = no endpoint ever accepted one), `lastError`, `failedSince`. |
 | `truncated` in the same answer | A gap. New session or workstream subscription: more than 200 retained matching events existed. Refresh: a delivery was given up since the last `events/subscribe`. |
-| `events_delivery_status` tool | The same per own subscription, plus state (`active`, `expired`, `unsubscribed`, `not_authorized`) and counts: delivered, pending, retrying, abandoned, rejected_410, cancelled. Also for clients without an event bridge. |
+| `events_delivery_status` tool | The same per own subscription, plus state (`active`, `expired`, `unsubscribed`, `not_authorized`), the `reasons` filter if one is set, and counts: delivered, pending, retrying, abandoned, rejected_410, cancelled. Also for clients without an event bridge. |
 
 - `lastError` is one of `connection_refused`, `timeout`, `tls_error`, `http_4xx`, `http_5xx`. A refused
   redirect or an unsafe or unresolvable address counts as `connection_refused`. A failed verification is

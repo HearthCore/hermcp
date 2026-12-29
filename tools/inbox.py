@@ -13,6 +13,7 @@ writes to the store directly -- no token, and external pushers cannot set its fi
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -192,8 +193,9 @@ def inbox_list(ctx, source=None, kind=None, status="all", limit=50, before_id=No
 @reg.tool("events_delivery_status", toolset="inbox",
           description=("Health of THIS key's MCP event subscriptions: state, expiry (refresh_before), when an endpoint "
                        "last accepted a delivery (null = never proven), the last error category, how many deliveries "
-                       "are pending, retrying or abandoned (abandoned = a gap: read the current state back). "
-                       "A registered subscription is not a delivery. No callback URLs or secrets. Read-only."),
+                       "are pending, retrying or abandoned (abandoned = a gap: read the current state back), and the "
+                       "`reasons` filter if one is set. A registered subscription is not a delivery. No callback URLs "
+                       "or secrets. Read-only."),
           properties={"subscription_id": {"type": "string", "minLength": 1, "maxLength": 80,
                                           "pattern": TOKEN_RE, "description": "The `id` from events/subscribe"},
                       "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}})
@@ -219,6 +221,7 @@ def events_delivery_status(ctx, subscription_id=None, limit=20):
         subscriptions.append({"id": row["id"], "state": state, "selector": row["selector"],
                               "refresh_before": delivery_health.utc(row["expires_at"]),
                               "registered_at": delivery_health.utc(row["created_at"]),
+                              **({"reasons": json.loads(row["reasons"])} if row["reasons"] else {}),
                               "delivery": row["delivery"]})
     return {
         "events": "enabled" if ctx.settings.mcp_events else "disabled",

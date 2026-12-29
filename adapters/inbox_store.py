@@ -1193,7 +1193,7 @@ class Inbox:
         with self._session() as db:
             rows = db.execute(
                 "SELECT id,owner_key_id,key_fingerprint,expires_at,created_at,updated_at,unsubscribed_at,"
-                "selector_kind,selector_keys,event_types FROM subscriptions WHERE owner_key_id=? "
+                "selector_kind,selector_keys,event_types,reasons FROM subscriptions WHERE owner_key_id=? "
                 "AND (? IS NULL OR id=?) ORDER BY updated_at DESC, id LIMIT ?",
                 (owner_key_id, subscription_id, subscription_id, limit)).fetchall()
             return [{**dict(r), "selector": delivery_health.selector(r),

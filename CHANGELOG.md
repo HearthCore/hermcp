@@ -6,11 +6,6 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
-### Fixed
-
-- **`ledger` no longer fails with `invalid_arguments` for clients that add `_meta` to the arguments**
-  ([#266](https://github.com/HearthCore/hermcp/issues/266)): its argument `_meta` used the MCP protocol's own name. It
-  is now `provenance`; `_meta: true` is still accepted. An object or `null` under `_meta` is ignored on every tool.
 ### Added
 
 - **See whether events arrive** ([#267](https://github.com/HearthCore/hermcp/issues/267)): refreshing a
@@ -36,12 +31,16 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
   their scopes are unchanged. Approval and clarification answers carry the result block, a refusal says whether the
   request was already decided, stale, replaced, expired or cancelled, and `chat_run_approval` takes an optional
   `execution_generation`.
-### Added
-
 - **Workstream subscriptions hear from delegated workers** ([#273](https://github.com/HearthCore/hermcp/issues/273)):
   when a worker delegated below a workstream run or Kanban card, at any depth, fails or waits for an approval,
   `hermes.workstream.updated` reports it with `member_kind: worker`. No new subscription is needed. Success and
   deliberate stops stay silent. The `hermcp_turn_emitter` plugin now also registers a `subagent_stop` observer.
+
+### Fixed
+
+- **`ledger` no longer fails with `invalid_arguments` for clients that add `_meta` to the arguments**
+  ([#266](https://github.com/HearthCore/hermcp/issues/266)): its argument `_meta` used the MCP protocol's own name. It
+  is now `provenance`; `_meta: true` is still accepted. An object or `null` under `_meta` is ignored on every tool.
 
 ## [0.2.6]
 

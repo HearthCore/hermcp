@@ -72,6 +72,7 @@ p { margin: 8px 0 0; }
       requests: "Refused calls waiting for the owner", appr: "Agent commands waiting",
       apprHint: "Answer them in the chat: ask the agent to approve or deny.", runs: "Running",
       expires: "expires in", min: "min", profile: "profile", by: "by", unreadable: "The result could not be read.",
+      decisions: "open decisions, listed in the reply",
       denied: "The client did not open the link. Copy it:", more: "more", cancelled: "The call was cancelled." },
     de: { loading: "Warte auf das Ledger…", refresh: "Aktualisieren", open: "Freigabeseite öffnen",
       reachable: "Profile erreichbar", running: "Runs laufen", agents: "Agenten laufen",
@@ -79,6 +80,7 @@ p { margin: 8px 0 0; }
       requests: "Abgelehnte Aufrufe, die auf dich warten", appr: "Wartende Befehle der Agenten",
       apprHint: "Antworte im Chat: Lass den Agenten freigeben oder ablehnen.", runs: "Läuft gerade",
       expires: "läuft ab in", min: "min", profile: "Profil", by: "von", unreadable: "Das Ergebnis ist nicht lesbar.",
+      decisions: "offene Entscheidungen, siehe Antwort",
       denied: "Der Client hat den Link nicht geöffnet. Zum Kopieren:", more: "weitere",
       cancelled: "Der Aufruf wurde abgebrochen." },
   };
@@ -193,7 +195,8 @@ p { margin: 8px 0 0; }
     const extra = res && res._meta && res._meta["hermcp/card"];
     if (extra) card = extra;
     if (!d || !d.verdict) {
-      $("note").textContent = t.unreadable;
+      // `ledger(decisions=true)` is a list, not the digest: the card says so instead of calling it unreadable.
+      $("note").textContent = d && d.decisions ? (d.count || 0) + " " + t.decisions : t.unreadable;
       return;
     }
     digest = d;
