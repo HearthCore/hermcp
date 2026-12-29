@@ -268,11 +268,11 @@ def _agents_visible(ctx, seen_runs: set[str]) -> dict:
               "`attention` (counts and ids only, never text: `failed_runs_24h`, `approvals`, `failed_cron` — paused jobs excluded —, `plugin_host_crash`); `next` "
               "(the tool to open per item, only tools your key may call). A section whose toolset you lack is left "
               "out completely. Details: `runs_active`, `agents_live`, `approvals_pending`, `cron_list`. Replaces "
-              "`hermes_status`, gone with no alias. `_meta=true` adds the provenance block."),
-          properties={"_meta": {"type": "boolean", "default": False,
+              "`hermes_status`, gone with no alias. `provenance=true` adds the `_meta` provenance block."),
+          properties={"provenance": {"type": "boolean", "default": False,
                                 "description": "Also return the provenance block (source, generated_at, gateway "
                                                "state, versions). Off by default to keep the digest small."}})
-def ledger(ctx, _meta=False):
+def ledger(ctx, provenance=False):
     from ..adapters.inbox_store import get_inbox
     from .inbox import _profiles, runs_active
     sc: Scopes = ctx.principal.scopes
