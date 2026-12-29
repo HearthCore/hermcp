@@ -22,6 +22,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
   `inspect=true` (by `session_id` or `named_chat`) answers in one read with the verified root and current session,
   active runs and their owner, open run-bound decisions, linked workstreams and the next read or write steps
   ([contract](docs/session-inspection.md)).
+- **Filter session events by reason** ([#268](https://github.com/HearthCore/hermcp/issues/268)):
+  `hermes.session.updated` takes an optional `reasons` list (`attention`, `resolved`, `settled`, `failed`,
+  `cancelled`, `expired`, `lost`). Without it nothing changes
+  ([details](docs/mcp-events-slices.md#filtering-by-reason-268)).
 
 ## [0.2.6]
 

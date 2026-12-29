@@ -262,6 +262,8 @@ class Inbox:
             db.execute("DROP TABLE subscriptions_run_legacy")
         if "include_context" not in {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}:
             db.execute("ALTER TABLE subscriptions ADD COLUMN include_context INTEGER NOT NULL DEFAULT 0")
+        if "reasons" not in {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}:
+            db.execute("ALTER TABLE subscriptions ADD COLUMN reasons TEXT")  # NULL = unfiltered (#268)
 
         db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_selector "
                    "ON subscriptions(selector_kind,selector_keys)")
@@ -783,14 +785,18 @@ class Inbox:
 
     @staticmethod
     def _enqueue_typed_event(db: sqlite3.Connection, event_id: int, now: float) -> None:
-        db.execute("""INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,next_attempt_at,
+        from . import session_return
+
+        session_return.bind_reason_filter(db)
+        db.execute(f"""INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,next_attempt_at,
                        created_at,updated_at,revocation_generation)
             SELECT s.id,e.id,e.event_payload,?,?,?,s.revocation_generation
             FROM events e JOIN json_each(e.event_selectors) k
             JOIN subscriptions s ON s.selector_kind=k.key AND s.selector_keys=k.value
             WHERE e.id=? AND e.origin='mcp_event' AND s.selector_kind<>'run'
               AND s.expires_at>? AND s.unsubscribed_at IS NULL
-              AND EXISTS (SELECT 1 FROM json_each(s.event_types) t WHERE t.value=e.kind)""",
+              AND EXISTS (SELECT 1 FROM json_each(s.event_types) t WHERE t.value=e.kind)
+              AND {session_return.REASON_SQL}""",
                    (now, now, now, event_id, now))
 
     def push_hook(self, *, kind: str, summary: str, profile: str | None, session_key: str | None,
@@ -1047,7 +1053,8 @@ class Inbox:
                             callback_url: str, signing_secret: str, expires_at: float, now: float | None = None,
                             run_id: str | None = None, profile: str | None = None,
                             selector_kind: str = "run", selector_keys: dict | None = None,
-                            event_types: tuple[str, ...] = ("hermes.run.settled",), include_context: bool = False) -> str:
+                            event_types: tuple[str, ...] = ("hermes.run.settled",), include_context: bool = False,
+                            reasons: list[str] | None = None) -> str:
         """Persist an exact subscription; the legacy run API keeps its watch and uniqueness checks."""
         from . import session_return
         now = time.time() if now is None else now
@@ -1066,6 +1073,9 @@ class Inbox:
             raise ToolError("invalid_subscription", "subscription fields must be non-empty")
         keys_json = json.dumps(selector_keys, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         types_json = json.dumps(sorted(set(event_types)), separators=(",", ":"))
+        if reasons is not None and selector_kind not in session_return.ROOT_KEYS:
+            raise ToolError("invalid_subscription", "reasons apply to session subscriptions only")
+        reasons_json = None if reasons is None else json.dumps(reasons, separators=(",", ":"))
         if len(callback_url) > 2048 or len(key_fingerprint) != 64 or not now < expires_at <= now + 30 * 86400:
             raise ToolError("invalid_subscription", "subscription expiry or field size is invalid")
         with self._session() as db:
@@ -1087,14 +1097,14 @@ class Inbox:
                     # (and include_context) on that single row instead of rejecting a legitimate
                     # refresh as a conflict. Identity stays (run_id, owner_key_id): still one row.
                     subscription_id = old["id"]
-            old = db.execute("SELECT owner_key_id,selector_kind,selector_keys,event_types FROM subscriptions WHERE id=?",
-                             (subscription_id,)).fetchone()
-            if old and tuple(old) != (owner_key_id, selector_kind, keys_json, types_json):
+            old = db.execute("SELECT owner_key_id,selector_kind,selector_keys,event_types,reasons "
+                             "FROM subscriptions WHERE id=?", (subscription_id,)).fetchone()
+            if old and tuple(old) != (owner_key_id, selector_kind, keys_json, types_json, reasons_json):
                 raise ToolError("subscription_conflict", "subscription identity is already in use")
             db.execute("""INSERT INTO subscriptions
                 (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at,
-                 selector_kind,selector_keys,event_types,include_context)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                 selector_kind,selector_keys,event_types,include_context,reasons)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 revocation_generation=subscriptions.revocation_generation + CASE
                     WHEN subscriptions.unsubscribed_at IS NULL AND
                         (subscriptions.key_fingerprint<>excluded.key_fingerprint OR subscriptions.expires_at<=excluded.updated_at)
@@ -1103,7 +1113,7 @@ class Inbox:
                 signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,updated_at=excluded.updated_at,
                 unsubscribed_at=NULL,include_context=excluded.include_context""",
                 (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret,
-                 expires_at, now, now, selector_kind, keys_json, types_json, int(include_context)))
+                 expires_at, now, now, selector_kind, keys_json, types_json, int(include_context), reasons_json))
             if run_id is not None:
                 self._enqueue_watch_terminal(db, run_id, now)
             # Load the retained backlog in the subscription transaction, alongside live fan-out.
