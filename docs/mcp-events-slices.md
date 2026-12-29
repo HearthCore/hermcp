@@ -69,13 +69,13 @@ The producer receives `board`, `card_id`, `kind` (the kernel event kind), `event
 
 ### Workstream updated events (#172, S4)
 
-One opt-in typed event, `hermes.workstream.updated`, under the exact selector kind `workstream` (keys: `workstream_id` only). A subscriber subscribes once per workstream and hears about its **direct members** only:
+One opt-in typed event, `hermes.workstream.updated`, under the exact selector kind `workstream` (keys: `workstream_id` only). Subscribing once per workstream to everything it spawns later is a committed capability (epic #266). A subscriber hears about its members, and about [delegated workers without a card](#delegated-workers-without-a-card-273) when they need attention:
 
 - `member_kind=run`: a watched run of the workstream reaching `completed`, `failed`, `cancelled`, `interrupted` or `lost` (the watcher's own terminal rows, `origin='watcher'`).
 - `member_kind=card`: a Kanban card of the workstream with status `status_changed` or `comment_added` (the Kanban slice's events, filed under the card's `(board, card_id)`).
 - `member_kind=approval`: a run-bound approval of a member run with status `requested`, `decided`, `cancelled` or `expired`. An approval counts only when its own ledger row names the run.
 
-Not included: descendants, session-wide attribution, anything inferred from titles or times, and events that were never observed. Payloads carry `workstream_id`, `member_kind`, one fixed `status`, `timestamp`, and the source scope fields the delivery check needs (`profile`/`run_id`, `board`/`card_id`, optionally `approval_id`). They never carry titles, comment bodies, approval action or rationale, commands or run output.
+Not included: other descendants, session-wide attribution, anything inferred from titles or times, and events that were never observed. Payloads carry `workstream_id`, `member_kind`, one fixed `status`, `timestamp`, and the source scope fields the delivery check needs (`profile`/`run_id`, `board`/`card_id`, optionally `approval_id`). They never carry titles, comment bodies, approval action or rationale, commands or run output.
 
 - **Projection:** written in the transaction of the source row, through `append_typed_event`. The identity is `<workstream_id>/<member_kind>:<source identity>`, so one workstream and one source event give one outbox row per subscription, however often the source write is retried.
 - **Catchup:** a new subscription receives the newest 200 already-retained events of its exact workstream, in the same transaction as the subscription. Events older than the Ledger retention window are not backfilled. The cutoff uses the stored timestamp's microsecond format; a whole-second cutoff would drop events in its own second.
@@ -104,6 +104,27 @@ Rules:
 Not used as evidence, and never inferred: dependency links (`parents`), titles, comments, timestamps, notify subscriptions, and the shared `session_id`. Session-based attribution (exclusive session plus creator profile) is not implemented, because the kernel's session column cannot prove exclusivity; cards outside the two fields stay unlinked.
 
 Verification scope: `tests/test_workstream_lineage.py` (nested chains, decomposition, dependency, title, comment and shared-session negatives, cross-board, ambiguity, expiry, foreign owner, explicit roots, late bind, duplicate and restart delivery, bounds, unreadable board, schema migration) on synthetic kernel databases and a local Ledger. No deployed build has been exercised.
+
+### Delegated workers without a card (#273)
+
+A worker that a member run delegated to with `delegate_task`, and every worker below it, reports to the same workstream subscription as `member_kind=worker`, and only when it needs attention:
+
+- `status=failed`: the `subagent_stop` hook ended the worker with `failed`, `error`, `timeout` or `blocked`. Success, `interrupted` and `cancelled` stay silent.
+- `status=approval_requested`: a new waiting approval row of the worker's session. An approval that already belongs to a member run is reported once, as that run's `approval` event.
+
+The payload adds `session_id` (the worker's logical session) and `run_id` (the anchor run), plus `approval_id` when Hermes supplied a request id. Details stay behind the existing read and approval tools.
+
+Kinship is proven from the profile's `state.db` only: `_delegate_from` edges between verified compression chains, at most 8 levels. The anchor is a member run that **opened** its native session (nothing named at admission, so the session carries the run id). Delivery reads the proof again and requires the run's ownership rule, plus the `sessions` toolset for a failure or the `approvals` scope for a question.
+
+Not covered, and silent:
+
+- workers below a run that continued an existing session or Named Bot Chat, because the turn that spawned them cannot be proven;
+- a conversation that members of two workstreams are bound to;
+- workers below Kanban card workers;
+- profiles that load only `hermcp_turn_emitter` (no `subagent_stop` observer there);
+- a worker whose process dies before the hook fires, and clarifications (native delegate workers have no `clarify` tool).
+
+Verification scope: `tests/test_workstream_workers.py` on a synthetic `state.db` and a local Ledger. No deployed build has been exercised.
 
 ## Compatibility and acceptance boundary
 

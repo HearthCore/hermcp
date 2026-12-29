@@ -13,6 +13,10 @@ and verified native Kanban descendants (S5):
 * the run-bound approval states ``requested``, ``decided``, ``cancelled`` and ``expired`` of a run
   that is a member, when the approval carries that run in its own ``run_id``.
 
+* a delegated worker below a member run's own session failing or waiting for an approval (#274,
+  ``member_kind=worker``). The anchor is a run that opened its native session (no session was named at
+  admission); kinship is the profile's proven delegate chain (:func:`session_lineage.delegate_chain`).
+
 Nothing else: no session-wide attribution, no title/time inference, no backfill of an event that
 was never observed. Late inherited membership replays a bounded retained card-event backlog.
 
@@ -34,6 +38,7 @@ comment body, no approval action/rationale/command, no run output.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import sqlite3
@@ -50,15 +55,18 @@ KEYS = frozenset({"workstream_id"})
 MAX_TEXT = 256
 # How many already-retained events of the exact workstream a new subscription is given, once.
 CATCHUP = 200
-MEMBER_KINDS = ("run", "card", "approval")
+MEMBER_KINDS = ("run", "card", "approval", "worker")
 # The ws_nodes member kind that carries each member kind: an approval is bound to its run.
-NODE_KIND = {"run": "run", "card": "card", "approval": "run"}
+NODE_KIND = {"run": "run", "card": "card", "approval": "run", "worker": "run"}
 # The fixed state vocabulary, per member kind. Never free text, never gateway text.
 STATES = {
     "run": ("completed", "failed", "cancelled", "interrupted", "lost"),
     "card": ("status_changed", "comment_added"),
     "approval": ("requested", "decided", "cancelled", "expired"),
+    "worker": ("failed", "approval_requested"),
 }
+# ``subagent_stop`` statuses that mean the worker did not do its job. A deliberate stop is not an error.
+WORKER_ERRORS = ("failed", "error", "timeout", "blocked")
 # The watcher's own terminal kinds (inbox_store.TERMINAL_KINDS) -> the state they describe.
 RUN_STATE = {"run_finished": "completed", "run_failed": "failed", "run_cancelled": "cancelled",
              "run_interrupted": "interrupted", "run_lost": "lost"}
@@ -69,8 +77,9 @@ BASE = frozenset({"workstream_id", "member_kind", "status", "timestamp"})
 # run it is bound to, and its id when that is a stable identifier).
 SCOPE_KEYS = {"run": frozenset({"profile", "run_id"}),
               "card": frozenset({"board", "card_id"}),
-              "approval": frozenset({"profile", "run_id"})}
-OPTIONAL_KEYS = {"approval": frozenset({"approval_id"})}
+              "approval": frozenset({"profile", "run_id"}),
+              "worker": frozenset({"profile", "run_id", "session_id"})}
+OPTIONAL_KEYS = {"approval": frozenset({"approval_id"}), "worker": frozenset({"approval_id"})}
 
 # Same id rules as the sources: inbox_store.WS_ID_PATTERN for the workstream, the ledger's
 # identifier alphabet for the member's own ids (which may carry '.', ':' and '@').
@@ -184,6 +193,8 @@ def authorize_delivery(inbox, record, keys, event_name, payload, now) -> bool:
         return _run_allowed(inbox, record, payload, now)
     if member_kind == "card":
         return _card_allowed(record, payload)
+    if member_kind == "worker":
+        return _worker_allowed(inbox, record, payload, now)
     return _approval_allowed(record, payload)
 
 
@@ -219,6 +230,45 @@ def _approval_allowed(record, payload) -> bool:
     return approval_events._owned(record, payload["profile"], None)
 
 
+def _worker_allowed(inbox, record, payload, now: float) -> bool:
+    """The anchor run's rule, the native kinship proof read again, and the source's own scope."""
+    if payload["status"] == "approval_requested":
+        if not _approval_allowed(record, payload):
+            return False
+    elif not _holds(record.scopes, "sessions"):
+        return False
+    if not _run_allowed(inbox, record, payload, now):
+        return False
+    anchor = worker_anchor(inbox, payload["profile"], payload["session_id"])
+    return anchor is not None and anchor[1:] == (payload["run_id"], payload["session_id"])
+
+
+def worker_anchor(inbox, profile: str, session_id: str, db=None) -> tuple[str, str, str] | None:
+    """``(workstream_id, run_id, worker_session_id)`` for a delegated worker below a workstream run.
+
+    The nearest delegator that is a member run's own fresh session wins. A fresh native session carries the
+    run id, so no session matching or timing is involved; a conversation the run merely continued is no
+    anchor, and one that members of two workstreams are bound to is ambiguous.
+    """
+    from . import context_telemetry, session_lineage
+
+    if inbox.settings is None:
+        return None
+    path = context_telemetry.session_db_path(inbox.settings, profile)
+    chain = session_lineage.delegate_chain(path, session_id) if path else []
+    for ancestor in chain[1:]:
+        member = inbox.ws_session_admission(profile, ancestor.member, db=db)
+        if not member or member["session_proof"] != "gateway_state_db" or member["requested_session_id"] is not None:
+            continue
+        marks = ",".join("?" * len(ancestor.segments))
+        with (inbox._session() if db is None else contextlib.nullcontext(db)) as conn:
+            owners = conn.execute(f"SELECT COUNT(DISTINCT workstream_id) FROM ws_nodes WHERE kind='run' "  # noqa: S608
+                                  f"AND scope=? AND session_id IN ({marks})",
+                                  (profile, *ancestor.segments)).fetchone()[0]
+        return (member["workstream_id"], ancestor.member, chain[0].member) if owners == 1 else None
+    return None
+
+
 def _holds(scopes, toolset: str) -> bool:
     """Same rule as :func:`hermcp.toolsets.holds`, resolved lazily like the cron slice does."""
     try:
@@ -236,10 +286,12 @@ def _schema() -> dict:
         "workstream_id": text, "member_kind": {"type": "string", "enum": list(MEMBER_KINDS)},
         "status": {"type": "string", "enum": [s for kind in MEMBER_KINDS for s in STATES[kind]]},
         "timestamp": text, "profile": text, "run_id": text, "board": text, "card_id": text, "approval_id": text,
+        "session_id": text,
     }
     return {
         "description": ("A member of one workstream changed: a run reached a terminal state, a card "
-                        "changed status or gained a comment, or a run-bound approval changed state. "
+                        "changed status or gained a comment, or a run-bound approval changed state. A delegated "
+                        "worker below a run reports only a failure or an approval it waits for. "
                         "Identifiers and a fixed state only; never a title, a comment body, a command or output."),
         "inputSchema": {"type": "object", "properties": {"workstream_id": text},
                         "required": ["workstream_id"], "additionalProperties": False},
@@ -407,6 +459,86 @@ def project_run_terminal(inbox, db, event_row_id: int) -> str | None:
     except Exception:  # noqa: BLE001 - a projection must never fail the watcher's write
         log.warning("workstream projection of watcher row %s failed", event_row_id, exc_info=True)
         return None
+
+
+# -- delegated workers without a card (#274) --------------------------------------------------------
+def project_worker(inbox, db, *, profile: str, session_id: str, status: str, marker: str,
+                   observed_at: float, approval_id: str | None = None) -> str | None:
+    """File one worker event when ``session_id`` is a proven delegate below a workstream run."""
+    anchor = worker_anchor(inbox, profile, session_id, db=db)
+    if anchor is None:
+        return None
+    _, run_id, worker = anchor
+    fields = {"profile": profile, "run_id": run_id, "session_id": worker}
+    if _ident(approval_id):
+        fields["approval_id"] = approval_id
+    return _append(inbox, db, member_kind="worker", status=status, fields=fields,
+                   source_id=f"{worker}:{marker}", observed_at=observed_at)
+
+
+def project_worker_approval(inbox, db, row) -> None:
+    """A new waiting approval row. One of a member run is already that run's approval event."""
+    try:
+        if not _ident(row["profile"]) or not _ident(row["session_id"]):
+            return
+        if row["run_id"] and db.execute("SELECT 1 FROM ws_nodes WHERE kind='run' AND scope=? AND ref=?",
+                                        (row["profile"], row["run_id"])).fetchone():
+            return
+        own = not db.in_transaction          # the approval path may run its connection in autocommit
+        if own:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            project_worker(inbox, db, profile=row["profile"], session_id=row["session_id"],
+                           status="approval_requested", marker=row["approval_key"], observed_at=time.time(),
+                           approval_id=row["approval_id"])
+        except BaseException:
+            if own:
+                db.execute("ROLLBACK")
+            raise
+        if own:
+            db.execute("COMMIT")
+    except Exception:  # noqa: BLE001 - a projection must never fail the approval write
+        log.warning("workstream worker approval projection failed", exc_info=True)
+
+
+def _hook_source():
+    """``(inbox, profile)`` of the Hermes process a plugin hook runs in, or None."""
+    from . import session_events
+    from .inbox_store import get_inbox
+
+    profile, settings = session_events._profile_name(), session_events._hook_settings()
+    if profile is None or settings is None:
+        return None
+    return get_inbox(settings), profile
+
+
+def handle_subagent_stop(**kwargs) -> None:
+    """``subagent_stop`` observer: report a failed delegated worker. Fail-open, never reads its output."""
+    try:
+        status, child = kwargs.get("child_status"), kwargs.get("child_session_id")
+        if status not in WORKER_ERRORS or not _ident(child):
+            return
+        source = _hook_source()
+        if source is None:
+            return
+        inbox, profile = source
+        turn = kwargs.get("parent_turn_id")
+        with inbox._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            project_worker(inbox, db, profile=profile, session_id=child, status="failed",
+                           marker=f"failed:{turn if _ident(turn) else ''}", observed_at=time.time())
+    except Exception as exc:  # noqa: BLE001 - an observer never breaks the delegation it observes
+        log.warning("workstream worker failure not appended (%s)", type(exc).__name__)
+
+
+def register_hooks(ctx) -> bool:
+    """Attach the one worker observer. Returns True when the hook is registered."""
+    try:
+        ctx.register_hook("subagent_stop", handle_subagent_stop)
+        return True
+    except Exception:  # noqa: BLE001
+        log.exception("workstream worker hook not registered")
+        return False
 
 
 # -- catchup of an already-retained backlog -------------------------------------------------------

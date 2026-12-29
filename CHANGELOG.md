@@ -6,7 +6,12 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **Workstream subscriptions hear from delegated workers** ([#273](https://github.com/HearthCore/hermcp/issues/273)):
+  when a worker that a workstream run delegated to, at any depth, fails or waits for an approval,
+  `hermes.workstream.updated` reports it with `member_kind: worker`. No new subscription is needed. Success and
+  deliberate stops stay silent.
 
 ## [0.2.6]
 
