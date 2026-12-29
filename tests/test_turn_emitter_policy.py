@@ -361,6 +361,33 @@ def test_profile_with_only_the_emitter_enabled_is_accepted(central):
     assert _turns(central) == ["t_ok"]
 
 
+def test_emitter_reports_a_failed_delegated_worker_to_the_central_workstream(central):
+    """#273: a card worker's process loads only the emitter; its failed subagent reaches the central ledger."""
+    from hermcp.adapters.inbox_store import Inbox
+    from hermcp.adapters.workstream_events import UPDATED
+
+    env = {"HERMCP_MCP_EVENTS": "1"}
+    _publish(central, env)
+    with sqlite3.connect(central.home / "state.db") as db:
+        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, source TEXT, "
+                   "end_reason TEXT, started_at REAL, model_config TEXT)")
+        db.execute("INSERT INTO sessions VALUES ('root', NULL, 'api', NULL, 1, '{}')")
+        db.execute("INSERT INTO sessions VALUES ('child', 'root', 'subagent', NULL, 2, ?)",
+                   (json.dumps({"_delegate_from": "root"}),))
+    box = Inbox(central.data / "inbox.db")
+    box.ws_open("ws-emit-1", "key1", "subscriber")
+    box.ws_reserve("ws-emit-1", "key1", "idem-1", PROFILE, request_scope="new")
+    box.ws_admit("ws-emit-1", "key1", "idem-1", PROFILE, "root", False)
+    box.ws_bind("ws-emit-1", "key1", "run", "root", scope=PROFILE, profile=PROFILE)
+    box.ws_bind_session("ws-emit-1", "key1", "root", "root", scope=PROFILE, session_scope="new")
+    ctx = _served_and_registered(central)
+    (fn,) = [f for name, f in ctx.hooks if name == "subagent_stop"]
+    fn(child_session_id="child", child_status="failed", parent_turn_id="t1")
+    [event] = [json.loads(raw) for kind, raw in _central_rows(central) if kind == UPDATED]
+    assert (event["member_kind"], event["session_id"], event["run_id"]) == ("worker", "child", "root")
+    assert not (central.home / "plugin-data").exists()      # nothing landed in a profile-local ledger
+
+
 def test_default_profile_is_refused_at_registration(central, monkeypatch):
     import hermes_constants
     monkeypatch.setattr(hermes_constants, "profile_name_for_home", lambda h: "default")

@@ -368,6 +368,15 @@
   },
   "title": "Dashboard status"
  },
+ "events_delivery_status": {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "title": "Events delivery status"
+ },
  "gateway": {
   "annotations": {
    "destructiveHint": false,

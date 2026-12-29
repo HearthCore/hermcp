@@ -63,11 +63,14 @@ WORKFLOWS: dict[str, Workflow] = {
          Step("inbox_ack", "acknowledge what you reported (ids, or all=true)"),
          Step("runs_active", "see what is still running", optional=True),
          Step("chat_run_status", "open one run by run_id", optional=True),
-         Step("sessions_messages", "open one session by session_id", optional=True)),
+         Step("sessions_messages", "open one session by session_id", optional=True),
+         Step("events_delivery_status", "check an MCP event subscription that stayed silent; then read back above",
+              optional=True)),
         "Report only what matters to the user. Runs of other sessions are not yours to fix."),
     "decide": Workflow(
         "Answer approvals and questions", "Let the user decide what a run is waiting for.",
-        (Step("approvals_pending", "read the pending requests from the runs, never from an inbox text"),
+        (Step("approvals_pending", "read the pending requests from the runs, never from an inbox text; "
+                                   "`ledger` decisions=true lists all profiles' requests at once"),
          Step("approvals_answer", "show the command to the user, then answer once, session or deny"),
          Step("clarify_pending", "read a run's open question", optional=True),
          Step("clarify_answer", "answer with the user's words; an answer is not an approval",
@@ -78,7 +81,8 @@ WORKFLOWS: dict[str, Workflow] = {
         "Resume earlier work", "Recover the context of an earlier session.",
         (Step("sessions_search", "search by words from the earlier conversation", optional=True),
          Step("sessions_list", "or list recent sessions"),
-         Step("sessions_get", "check the session's metadata", optional=True),
+         Step("sessions_get", "check the session: inspect=true shows where it continues, open runs and decisions",
+              optional=True),
          Step("sessions_messages", "read the end of the session (latest=true)"),
          Step("session_cards_list", "find your own client_session again", optional=True),
          Step("clients_overview", "see which client session started what", optional=True),
@@ -119,7 +123,7 @@ CLIENT_KIND = {"type": "string", "enum": list(KINDS),
 
 
 def runnable(reg: Any, scopes: Scopes, name: str) -> bool:
-    return all(_route(reg, scopes, s.tool) for s in WORKFLOWS[name].steps if not s.optional)
+    return all(route(reg, scopes, s.tool) for s in WORKFLOWS[name].steps if not s.optional)
 
 
 def _allowed(reg: Any, scopes: Scopes, tool: str) -> bool:
@@ -127,7 +131,8 @@ def _allowed(reg: Any, scopes: Scopes, tool: str) -> bool:
     return t is not None and scopes.tool_allowed(t)[0]
 
 
-def _route(reg: Any, scopes: Scopes, name: str) -> str | None:
+def route(reg: Any, scopes: Scopes, name: str) -> str | None:
+    """How this key reaches the tool: direct, hermes_call or None."""
     if not _allowed(reg, scopes, name):
         return None
     tool = reg.tools[name]
@@ -152,14 +157,14 @@ def plan(reg: Any, scopes: Scopes, name: str, client_kind: str | None = None) ->
     steps = []
     included = set()
     for s in wf.steps:
-        route = _route(reg, scopes, s.tool)
-        if route is None or (s.after is not None and s.after not in included):
+        how = route(reg, scopes, s.tool)
+        if how is None or (s.after is not None and s.after not in included):
             continue
         t = reg.tools[s.tool]
         schema = t.input_schema()
         need = list(schema.get("required", []))
         step: dict[str, Any] = {"step": len(steps) + 1, "tool": s.tool, "do": s.do, "required": need,
-                                "call": route}
+                                "call": how}
         if s.optional:
             step["optional"] = True
         if step["call"] == "hermes_call":   # not in tools/list: save the search and describe round trip

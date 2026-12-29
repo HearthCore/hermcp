@@ -93,7 +93,7 @@ class Tool:
     requires_approvals: bool = False  # needs the explicit `approvals` scope (never implied by '*')
     dangerous: bool = False        # exfiltration/irreversible: needs the explicit `dangerous` scope
     requires_inbox_push: bool = False  # needs the explicit `inbox_push` scope (never implied by '*')
-    meta_opt_in: bool = False      # `_meta` only when the call asks for it (args `_meta: true`); the registry adds it
+    meta_opt_in: bool = False      # `_meta` only when the call asks for it (args `provenance: true`); the registry adds it
     suppress_meta: bool = False    # never attach the registry provenance block, not even on an explicit `_meta: true`
     annotations: "_annotations.ToolAnnotations | None" = None  # title + MCP hints; filled in Registry.add
     descriptor_meta: dict[str, Any] | None = None   # the descriptor's `_meta` (MCP Apps: which view renders it)
@@ -197,6 +197,13 @@ class Registry:
             ok, why = principal.scopes.tool_allowed(tool)
             if not ok:
                 raise ToolError("forbidden", f"{name}: {why}")
+            # `_meta` is the protocol's name, not an argument of any tool: some client wrappers put their
+            # metadata object into `arguments` (#266). Dropped unread. The boolean `_meta` that `ledger`
+            # used to declare still works as `provenance`.
+            if isinstance(args.get("_meta"), (dict, type(None))):
+                args.pop("_meta", None)
+            elif tool.meta_opt_in and isinstance(args["_meta"], bool):
+                args["provenance"] = args.pop("_meta") or args.get("provenance", False)
             # `dry_run` is accepted on every tool: models attach it habitually. A read tool applies
             # nothing either way, so there it is a no-op — dropped before validation (its schema does
             # not advertise the flag) and never passed to the handler.
@@ -234,11 +241,11 @@ class Registry:
             result = redact_result(tool.toolset, tool.name, tool.handler(ctx, **args), call_args, tool.access)   # output only, never data
             decision = ctx.decision      # a tool whose call IS a decision recorded which one; local, not ctx
             out_meta = None
-            # `meta_opt_in` (the compact `ledger` digest, #152) gets the block from HERE only when its `_meta`
+            # `meta_opt_in` (the compact `ledger` digest, #152) gets the block from HERE only when its `provenance`
             # argument is true: this call's collector and start, so the sources and duration are the real ones.
             # A per-tool flag, not a wrapper around every tool.
             want_meta = not tool.meta and not tool.suppress_meta and (
-                not tool.meta_opt_in or args.get("_meta") is True)
+                not tool.meta_opt_in or args.get("provenance") is True)
             if want_meta and result is not None and not (isinstance(result, dict) and "_meta" in result):
                 from . import __version__
                 # added AFTER redaction (nothing in it is secret) and as an extra field: old clients ignore it

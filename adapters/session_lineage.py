@@ -41,6 +41,7 @@ from urllib.parse import quote
 
 MAX_HOPS = 64  # compression segments followed forward from the member session
 MAX_CHILDREN = 200  # direct children read per session (more than this is ``truncated``)
+MAX_DELEGATE_DEPTH = 8  # delegate edges followed upwards from a nested worker
 MARKERS = ("_branched_from", "_delegate_from", "_reset_from")
 
 OK = "ok"
@@ -232,32 +233,68 @@ def _resolve(con: sqlite3.Connection, member: str) -> Lineage:
 
 def _logical_session(con: sqlite3.Connection, session_id: str) -> Lineage | None:
     """Find the start of this compression chain, then prove it is unique forwards."""
+    lineage, _ = _logical(con, session_id)
+    return lineage
+
+
+def _logical(con: sqlite3.Connection, session_id: str) -> tuple[Lineage | None, str]:
+    """(proven logical session or None, why): ``ok``, or what stopped the proof."""
     row = read_row(con, session_id)
+    if row is None:
+        return None, MISSING
     seen = set()
     while row and row.config_ok and row.session_id not in seen and len(seen) < MAX_HOPS:
         seen.add(row.session_id)
         if row.source == "tool":
-            return None
+            return None, "tool_session"
         if not row.parent_session_id or row.parent_session_id in row.markers.values():
             break
         parent = read_row(con, row.parent_session_id)
         if parent is None or not parent.config_ok:
-            return None
+            return None, UNREADABLE
         if not is_compression_child(row, parent):
             # A contradictory marker on a compression edge is ambiguous, not a new root.
             if parent.end_reason == "compression":
-                return None
+                return None, AMBIGUOUS
             break
         row = parent
     else:
-        return None
+        return None, UNREADABLE
     lineage = _resolve(con, row.session_id)
-    if lineage.status != OK or session_id not in lineage.segments:
-        return None
+    if lineage.status != OK:
+        return None, lineage.status
+    if session_id not in lineage.segments:
+        return None, AMBIGUOUS
     # Native rotation can end the predecessor before publishing its successor.
     # An ended compression segment is not a verified current session.
     tip = read_row(con, lineage.segments[-1])
-    return lineage if tip.end_reason != "compression" else None
+    return (lineage, OK) if tip.end_reason != "compression" else (None, "rotating")
+
+
+def describe(db_path: "str | Path", session_id: str) -> tuple[Lineage | None, str, str, str | None]:
+    """(logical session or None, why, relationship of its first segment, parent id), from one snapshot.
+
+    ``relationship`` is how the logical session hangs off another one: ``root`` (nothing above it),
+    ``branch``, ``delegate``, ``reset`` (a native marker names the parent) or ``unknown``.
+    """
+    con = open_readonly(db_path, timeout=1)
+    if con is None:
+        return None, UNREADABLE, "unknown", None
+    try:
+        con.execute("BEGIN")
+        lineage, why = _logical(con, session_id)
+        row = read_row(con, lineage.member if lineage else session_id)
+        if row is None:
+            return lineage, why, "unknown", None
+        parent = row.parent_session_id
+        for marker, kind in (("_branched_from", "branch"), ("_delegate_from", "delegate"), ("_reset_from", "reset")):
+            if parent and row.markers.get(marker) == parent:
+                return lineage, why, kind, parent
+        return lineage, why, "unknown" if parent else "root", parent
+    except (sqlite3.Error, TypeError, ValueError, OverflowError):
+        return None, UNREADABLE, "unknown", None
+    finally:
+        con.close()
 
 
 def resolve_return(db_path: Path, session_id: str, *, include_parent: bool = False
@@ -293,6 +330,42 @@ def resolve_return(db_path: Path, session_id: str, *, include_parent: bool = Fal
         return leaf, parent
     except (sqlite3.Error, TypeError, ValueError, OverflowError):
         return None, None
+    finally:
+        con.close()
+
+
+def delegate_chain(db_path: Path, session_id: str) -> list[Lineage]:
+    """The source's logical session followed by each proven delegator, nearest first, from one snapshot.
+
+    Every step is a marked delegate edge between two proven compression chains. A transcript a user adopted
+    as a chat is its own conversation, so the walk ends there. An unreadable store, a missing row, a cycle or
+    a chain deeper than :data:`MAX_DELEGATE_DEPTH` yields no more ancestors than are proven; an unreadable
+    source yields an empty list.
+    """
+    con = open_readonly(db_path, timeout=0.1)
+    if con is None:
+        return []
+    chain: list[Lineage] = []
+    try:
+        con.execute("BEGIN")
+        current = _logical_session(con, session_id)
+        seen: set[str] = set()
+        while current is not None and not seen & set(current.segments):
+            chain.append(current)
+            seen |= set(current.segments)
+            if len(chain) > MAX_DELEGATE_DEPTH or any(read_row(con, sid).chat_adopted for sid in current.segments):
+                break
+            row = read_row(con, current.member)
+            parent_id = row.parent_session_id
+            if not parent_id or not is_delegate_child(row, parent_id):
+                break
+            parent = _logical_session(con, parent_id)
+            if parent is None or current.member not in parent.delegates:
+                break
+            current = parent
+        return chain
+    except (sqlite3.Error, TypeError, ValueError, OverflowError):
+        return []
     finally:
         con.close()
 

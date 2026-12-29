@@ -20,7 +20,35 @@ INTERACTION_ID = {**dict.fromkeys(approval_events.EVENT_NAMES, "approval_id"),
 SOURCE_ID = {**INTERACTION_ID, TURN: "turn_id", RUN_SETTLED: "run_id"}
 LOST_REASONS = ("watch_expired", "gateway_status_unavailable")
 CATCHUP = 200
+# The optional subscription filter (#268): one reason per projected status, named only where a producer proves it.
+REASON_BY_STATUS = {"requested": "attention", "decided": "resolved", "answered": "resolved", "skipped": "resolved",
+                    "completed": "settled", "failed": "failed", "interrupted": "failed", "cancelled": "cancelled",
+                    "expired": "expired", "lost": "lost"}
+REASONS = tuple(dict.fromkeys(REASON_BY_STATUS.values()))
+MAX_REASONS = 16  # request bound, duplicates included
+# Fan-out condition shared by live events and catch-up; needs `bind_reason_filter` on the connection.
+REASON_SQL = ("(s.reasons IS NULL OR EXISTS (SELECT 1 FROM json_each(s.reasons) r "
+              "WHERE r.value=session_reason(e.event_payload)))")
 log = logging.getLogger("hermcp.events")
+
+
+def normalize_reasons(value):
+    """The sorted, unique filter for a subscription, or ValueError. Omitting the argument means no filter."""
+    if (not isinstance(value, list) or not 0 < len(value) <= MAX_REASONS
+            or not all(isinstance(reason, str) and reason in REASONS for reason in value)):
+        raise ValueError("reasons must be a non-empty list of: " + ", ".join(REASONS))
+    return sorted(set(value))
+
+
+def _reason_of(payload_json):
+    try:
+        return REASON_BY_STATUS.get(json.loads(payload_json)["status"])
+    except (ValueError, KeyError, TypeError):
+        return None  # not a session projection: a filtered subscription does not match it
+
+
+def bind_reason_filter(db):
+    db.create_function("session_reason", 1, _reason_of, deterministic=True)
 
 
 def _selector(profile, root, kind):
@@ -82,9 +110,16 @@ def _schema():
         reason={"type": "string", "enum": list(LOST_REASONS)},
         decision={"type": "string", "enum": list(approval_events.DECISIONS)},
     )
+    arguments = dict.fromkeys(("profile", *ROOT_KEYS.values()), ident)
+    arguments["reasons"] = {
+        "type": "array", "items": {"type": "string", "enum": list(REASONS)}, "minItems": 1, "maxItems": MAX_REASONS,
+        "description": "Optional. Deliver only these reasons; omit for every event.",
+    }
     return {
-        "description": "Return events for one verified logical session, optionally including direct worker interactions.",
-        "inputSchema": {"type": "object", "properties": dict.fromkeys(("profile", *ROOT_KEYS.values()), ident),
+        "description": "Return events for one verified logical session, optionally including direct worker interactions. "
+                       'Example arguments: {"profile": "default", "session_id": "session_example", '
+                       '"reasons": ["attention", "failed"]}.',
+        "inputSchema": {"type": "object", "properties": arguments,
                         "required": ["profile"], "oneOf": [{"required": [field]} for field in ROOT_KEYS.values()],
                         "additionalProperties": False},
         "payloadSchema": {"type": "object", "properties": properties, "additionalProperties": False,
@@ -135,7 +170,7 @@ def observe_watch(inbox, watch, status):
         run_id=run_id, profile=profile, key_id=watch["key_id"], session_id=session_id, previous=prior)
 
 
-def _bound_session(inbox, watch, db=None):
+def bound_session(inbox, watch, db=None):
     """Prefer the watch proof and reuse exact S6b evidence for watches that predate it."""
     if watch["native_session_id"]:
         return watch["native_session_id"]
@@ -175,7 +210,7 @@ def _can_deliver(inbox, key, keys, event_name, payload, now, kind):
         return True
     watch = inbox.get_watch(payload["run_id"])
     return bool(watch and watch["key_id"] == key.id and watch["profile"] == profile
-                and _bound_session(inbox, watch) == payload["source_session_id"])
+                and bound_session(inbox, watch) == payload["source_session_id"])
 
 
 def registrations():
@@ -238,7 +273,7 @@ def project_run_terminal(inbox, db, event_row_id, *, expired=False):
             "WHERE e.id=? AND e.origin='watcher'", (event_row_id,)).fetchone()
         if row is None:
             return
-        sid = _bound_session(inbox, row, db)
+        sid = bound_session(inbox, row, db)
         if sid is None:
             return
         status = RUN_STATE.get(row["kind"])
@@ -259,7 +294,7 @@ def project_run_terminal(inbox, db, event_row_id, *, expired=False):
 def has_active_watch_route(inbox, db, watch, now):
     if inbox.settings is None or not inbox.settings.mcp_events:
         return False
-    leaf, _ = _resolve(inbox, watch["profile"], _bound_session(inbox, watch, db))
+    leaf, _ = _resolve(inbox, watch["profile"], bound_session(inbox, watch, db))
     if leaf is None:
         return False
     for kind in ROOT_KEYS:
@@ -276,11 +311,12 @@ def enqueue_catchup(inbox, db, *, subscription_id, selector_kind, now):
         return
     cutoff = datetime.fromtimestamp(now - inbox.retention_days * 86400, timezone.utc).isoformat(
         timespec="microseconds").replace("+00:00", "Z")
-    db.execute("""INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,next_attempt_at,
+    bind_reason_filter(db)
+    db.execute(f"""INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,next_attempt_at,
                    created_at,updated_at,revocation_generation)
         SELECT s.id,e.id,e.event_payload,?,?,?,s.revocation_generation
         FROM events e JOIN json_each(e.event_selectors) k
         JOIN subscriptions s ON s.selector_kind=k.key AND s.selector_keys=k.value
         WHERE s.id=? AND e.origin='mcp_event' AND e.kind=? AND e.ts>=?
-          AND s.expires_at>? AND s.unsubscribed_at IS NULL
+          AND s.expires_at>? AND s.unsubscribed_at IS NULL AND {REASON_SQL}
         ORDER BY e.id DESC LIMIT ?""", (now, now, now, subscription_id, UPDATED, cutoff, now, CATCHUP))

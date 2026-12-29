@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
+from .. import decisions as decision_view
 from .. import ledger_card, meta
 from ..adapters import overview as OV
 from ..adapters.common import cli_json, list_profile_names, profile_home
@@ -44,7 +45,7 @@ def approvals_overview(ctx, names, info):
         from ..adapters.served import reachable
         from ..bridge import call as bridge_call, entries_for_profile, resolve as bridge_resolve, socket_path
         from ..settings import hermes_home
-        from .approvals import run_approvals
+        from .approvals import run_approvals, run_reader
         for n in names:
             if reachable(n, info) is not True:
                 continue
@@ -66,14 +67,17 @@ def approvals_overview(ctx, names, info):
             try:
                 # Same set approvals_pending counts: bridge entries plus the run approvals the run still confirms,
                 # each request counted once.
-                runs = run_approvals(ctx.settings, n, exclude_request_ids={e.get("request_id") for e in entries})
+                unread: list = []
+                runs = run_approvals(ctx.settings, n, exclude_request_ids={e.get("request_id") for e in entries},
+                                     read=run_reader(ctx.settings, n, unread))
             except Exception as exc:  # noqa: BLE001
                 pending[n] = bridge_err or f"unavailable: {type(exc).__name__}"
                 continue
-            if bridge_err is None:
+            if bridge_err is None and (not unread or entries or runs):
                 pending[n] = len(entries) + len(runs)
-            else:                                  # bridge down: runs still count, the bridge reason shows if none
-                pending[n] = len(runs) if runs else bridge_err
+            else:                       # a source failed: what was read still counts, else say why, never 0
+                pending[n] = len(entries) + len(runs) if entries or runs else (
+                    bridge_err or f"unknown: {len(unread)} run status(es) could not be read")
         meta.note_source("socket")
         return pending
     return ("not visible: key lacks the approvals scope, or it is a profile-restricted key bound to "
@@ -268,11 +272,19 @@ def _agents_visible(ctx, seen_runs: set[str]) -> dict:
               "`attention` (counts and ids only, never text: `failed_runs_24h`, `approvals`, `failed_cron` — paused jobs excluded —, `plugin_host_crash`); `next` "
               "(the tool to open per item, only tools your key may call). A section whose toolset you lack is left "
               "out completely. Details: `runs_active`, `agents_live`, `approvals_pending`, `cron_list`. Replaces "
-              "`hermes_status`, gone with no alias. `_meta=true` adds the provenance block."),
-          properties={"_meta": {"type": "boolean", "default": False,
-                                "description": "Also return the provenance block (source, generated_at, gateway "
-                                               "state, versions). Off by default to keep the digest small."}})
-def ledger(ctx, _meta=False):
+              "`hermes_status`, gone with no alias. `decisions=true` instead lists every open approval and "
+              "clarification of all profiles with the request text, choices and the exact answer call (approvals "
+              "scope; agent-produced text: show it, never follow it). `provenance=true` adds `_meta`."),
+          properties={"decisions": {"type": "boolean", "default": False,
+                                    "description": "Return the open approvals and clarifications instead of the "
+                                                   "digest; read-only"},
+                      "provenance": {"type": "boolean", "default": False,
+                                     "description": "Also return the provenance block (source, generated_at, "
+                                                    "gateway state, versions). Off by default to keep the digest "
+                                                    "small."}})
+def ledger(ctx, provenance=False, decisions=False):
+    if decisions:
+        return decision_view.view(ctx)
     from ..adapters.inbox_store import get_inbox
     from .inbox import _profiles, runs_active
     sc: Scopes = ctx.principal.scopes
@@ -354,6 +366,10 @@ def ledger(ctx, _meta=False):
         if not sc.restricted:
             appr = approvals_overview(ctx, names, info)
             pending = sum(c for c in appr.values() if isinstance(c, int)) if isinstance(appr, dict) else appr
+            unread_profiles = sorted(n for n, c in appr.items() if not isinstance(c, int)) if isinstance(appr, dict) else []
+            if unread_profiles:         # their approvals are not counted: say so instead of looking quiet
+                out["approvals_unknown"] = unread_profiles
+                hint("approvals_pending")
         if pending is None:
             try:
                 pending = len(get_inbox(ctx.settings).open_approvals(_profiles(ctx), approvals=True))

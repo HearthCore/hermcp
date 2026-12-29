@@ -271,3 +271,121 @@ def test_replay_is_bounded_and_refresh_does_not_resend(env, monkeypatch):
     assert rpc("events/subscribe", params)["result"]["id"] == sub["id"]
     drain()
     assert [msg["data"]["turn_id"] for _, msg in sent] == ["newer", "latest"]
+
+
+def filtered(sid, reasons, *, url="filtered", workflow=False):
+    params = subscription(sid, url=url, workflow=workflow)
+    params["arguments"]["reasons"] = reasons
+    return params
+
+
+def _to(sent, url):
+    return [msg for target, msg in sent if target.endswith(f"/{url}")]
+
+
+def test_reason_filter_selects_by_verified_evidence_and_leaves_unfiltered_alone(env):
+    rpc, insert, box, _, key, sent, drain = env
+    insert("A")
+    box.add_watch(run_id="watched", profile=PROFILE, session_id="A", key_id=key.id, key_name=key.name)
+    assert "reasons" not in rpc("events/subscribe", subscription("A", url="all"))["result"]
+    one = rpc("events/subscribe", filtered("A", ["failed", "attention", "failed"]))["result"]
+    assert one["reasons"] == ["attention", "failed"]
+    assert rpc("events/subscribe", filtered("A", ["attention", "failed"]))["result"]["id"] == one["id"]
+    assert rpc("events/subscribe", filtered("A", ["settled"], url="settled"))["result"]["reasons"] == ["settled"]
+    assert "result" in rpc("events/subscribe", filtered("A", ["resolved", "cancelled", "expired", "lost"], url="rest"))
+
+    approval(box, "A", "ap1")
+    box.settle_approval(approval_key="ap1", decision="deny")
+    clarify(box, "A", "cl1")
+    turn(box, "A", "t-ok")
+    turn(box, "A", "t-failed", "failed")
+    turn(box, "A", "t-int", "interrupted")
+    turn(box, "A", "t-cancel", "cancelled")
+    RunWatcher(box.settings, fetch=lambda profile, run_id: (
+        200, {"run_id": run_id, "session_id": "A", "status": "completed"})).tick()
+    drain()
+
+    def statuses(url):
+        return [(e["data"]["source_event"].split(".")[1], e["data"]["status"]) for e in _to(sent, url)]
+
+    assert statuses("filtered") == [("approval", "requested"), ("clarify", "requested"),
+                                    ("session", "failed"), ("session", "interrupted")]
+    assert statuses("settled") == [("session", "completed"), ("run", "completed")]
+    assert statuses("rest") == [("approval", "decided"), ("session", "cancelled")]
+    everything = {e["eventId"] for e in _to(sent, "all")}
+    assert len(everything) == 8
+    matched = [e["eventId"] for url in ("filtered", "settled", "rest") for e in _to(sent, url)]
+    assert sorted(matched) == sorted(everything)  # one reason per event, same stable IDs, no new events
+    unfiltered = {e["eventId"]: e for e in _to(sent, "all")}
+    assert all(e == unfiltered[e["eventId"]] for url in ("filtered", "settled", "rest") for e in _to(sent, url))
+
+
+@pytest.mark.parametrize("reasons", [[], "failed", None, ["done"], ["failed", 1], [["failed"]], ["failed"] * 33])
+def test_invalid_reason_filters_are_refused_with_the_allowed_values(env, reasons):
+    rpc, insert, box, _, _, sent, drain = env
+    insert("A")
+    error = rpc("events/subscribe", filtered("A", reasons))["error"]
+    assert "reasons" in error["message"] and "attention" in error["message"]
+    turn(box, "A", "t1")
+    drain()
+    assert sent == []
+
+
+def test_reason_filter_exists_only_on_the_session_event(env):
+    rpc, insert, *_ = env
+    insert("A")
+    turn_params = subscription("A", name=route.TURN)
+    turn_params["arguments"]["reasons"] = ["failed"]
+    assert "error" in rpc("events/subscribe", turn_params)
+    typed = {"selector": {"kind": route.SESSION, "keys": {"profile": PROFILE, "session_id": "A", "reasons": "failed"}},
+             "eventTypes": [route.UPDATED], "delivery": subscription("A")["delivery"]}
+    assert "error" in rpc("events/subscribe", typed)
+    catalog = {event["name"]: event for event in rpc("events/list", {})["result"]["events"]}
+    declared = catalog[route.UPDATED]["inputSchema"]["properties"]["reasons"]
+    assert declared["items"]["enum"] == list(route.REASONS) and declared["minItems"] == 1
+    assert catalog[route.UPDATED]["inputSchema"]["required"] == ["profile"]
+
+
+def test_filtered_catchup_restart_unsubscribe_and_revocation(env, monkeypatch):
+    rpc, insert, box, keys, key, sent, drain = env
+    monkeypatch.setattr(route, "CATCHUP", 2)
+    insert("A")
+    for n, status in enumerate(("failed", "failed", "completed", "completed", "completed")):
+        turn(box, "A", f"t{n}", status)
+    params = filtered("A", ["failed"])
+    assert "result" in rpc("events/subscribe", params)
+    drain()  # the bound counts matching events: newer non-matching ones do not crowd them out
+    assert [e["data"]["turn_id"] for e in _to(sent, "filtered")] == ["t0", "t1"]
+    assert "result" in rpc("events/subscribe", params)
+    drain()
+    assert len(sent) == 2
+
+    assert rpc("events/unsubscribe", params)["result"] == {}
+    turn(box, "A", "after", "failed")
+    drain()
+    assert len(sent) == 2
+
+    assert "result" in rpc("events/subscribe", filtered("A", ["failed"], url="revoked"))
+    drain()
+    sent.clear()
+    turn(box, "A", "queued", "failed")
+    keys.revoke(key.name)
+    drain()
+    assert sent == []
+
+
+def test_filter_does_not_grant_control_scopes(env):
+    rpc, insert, box, keys, _, sent, drain = env
+    insert("A")
+    _, token = keys.create("reader", Scopes(toolsets=["inbox", "sessions"], profiles=[PROFILE]))
+    assert "result" in rpc("events/subscribe", filtered("A", ["attention"]), token)
+    approval(box, "A", "ap1")
+    clarify(box, "A", "cl1")
+    drain()
+    assert sent == []
+
+
+def test_every_projected_status_has_exactly_one_reason():
+    statuses = {status for source in route.SOURCE_ID for status in route._statuses(source)}
+    assert statuses <= set(route.REASON_BY_STATUS)
+    assert set(route.REASON_BY_STATUS.values()) == set(route.REASONS)

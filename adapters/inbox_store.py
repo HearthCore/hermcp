@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterator
 
 from ..redact import redact_text
 from ..registry import ToolError
-from . import approval_events
+from . import approval_events, delivery_health
 from . import workstream_events
 
 MAX_SOURCE, MAX_KIND, MAX_SUMMARY, MAX_REF = 64, 48, 500, 200
@@ -262,6 +262,8 @@ class Inbox:
             db.execute("DROP TABLE subscriptions_run_legacy")
         if "include_context" not in {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}:
             db.execute("ALTER TABLE subscriptions ADD COLUMN include_context INTEGER NOT NULL DEFAULT 0")
+        if "reasons" not in {r[1] for r in db.execute("PRAGMA table_info(subscriptions)")}:
+            db.execute("ALTER TABLE subscriptions ADD COLUMN reasons TEXT")  # NULL = unfiltered (#268)
 
         db.execute("CREATE INDEX IF NOT EXISTS ix_subscriptions_selector "
                    "ON subscriptions(selector_kind,selector_keys)")
@@ -294,7 +296,8 @@ class Inbox:
             PRIMARY KEY(subscription_id,event_id))""")
         outbox_cols = {r[1] for r in db.execute("PRAGMA table_info(event_outbox)")}
         for name, decl in (("lease_token", "TEXT"), ("lease_until", "REAL"), ("admitted_at", "REAL"),
-                           ("revocation_generation", "INTEGER NOT NULL DEFAULT 0")):
+                           ("revocation_generation", "INTEGER NOT NULL DEFAULT 0"),
+                           ("last_error", "TEXT"), ("failed_since", "REAL")):
             if name not in outbox_cols:
                 db.execute(f"ALTER TABLE event_outbox ADD COLUMN {name} {decl}")
         db.execute("CREATE INDEX IF NOT EXISTS ix_event_outbox_due ON event_outbox(state,next_attempt_at)")
@@ -783,14 +786,18 @@ class Inbox:
 
     @staticmethod
     def _enqueue_typed_event(db: sqlite3.Connection, event_id: int, now: float) -> None:
-        db.execute("""INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,next_attempt_at,
+        from . import session_return
+
+        session_return.bind_reason_filter(db)
+        db.execute(f"""INSERT OR IGNORE INTO event_outbox(subscription_id,event_id,payload,next_attempt_at,
                        created_at,updated_at,revocation_generation)
             SELECT s.id,e.id,e.event_payload,?,?,?,s.revocation_generation
             FROM events e JOIN json_each(e.event_selectors) k
             JOIN subscriptions s ON s.selector_kind=k.key AND s.selector_keys=k.value
             WHERE e.id=? AND e.origin='mcp_event' AND s.selector_kind<>'run'
               AND s.expires_at>? AND s.unsubscribed_at IS NULL
-              AND EXISTS (SELECT 1 FROM json_each(s.event_types) t WHERE t.value=e.kind)""",
+              AND EXISTS (SELECT 1 FROM json_each(s.event_types) t WHERE t.value=e.kind)
+              AND {session_return.REASON_SQL}""",
                    (now, now, now, event_id, now))
 
     def push_hook(self, *, kind: str, summary: str, profile: str | None, session_key: str | None,
@@ -864,6 +871,8 @@ class Inbox:
             if row is not None:                       # #131: a new waiting approval, inside this transaction
                 approval_events.emit_requested(self, db, row)
                 approval_events.pin_waiting(self, db, row)   # #131: keep it out of the sweep it triggers
+                if self.settings is not None:            # #274: a nested worker's open question
+                    workstream_events.project_worker_approval(self, db, row)
             self._rotate(db)
             row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
         return self._row(row) if row else None
@@ -1047,7 +1056,8 @@ class Inbox:
                             callback_url: str, signing_secret: str, expires_at: float, now: float | None = None,
                             run_id: str | None = None, profile: str | None = None,
                             selector_kind: str = "run", selector_keys: dict | None = None,
-                            event_types: tuple[str, ...] = ("hermes.run.settled",), include_context: bool = False) -> str:
+                            event_types: tuple[str, ...] = ("hermes.run.settled",), include_context: bool = False,
+                            reasons: list[str] | None = None) -> str:
         """Persist an exact subscription; the legacy run API keeps its watch and uniqueness checks."""
         from . import session_return
         now = time.time() if now is None else now
@@ -1066,6 +1076,9 @@ class Inbox:
             raise ToolError("invalid_subscription", "subscription fields must be non-empty")
         keys_json = json.dumps(selector_keys, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         types_json = json.dumps(sorted(set(event_types)), separators=(",", ":"))
+        if reasons is not None and selector_kind not in session_return.ROOT_KEYS:
+            raise ToolError("invalid_subscription", "reasons apply to session subscriptions only")
+        reasons_json = None if reasons is None else json.dumps(reasons, separators=(",", ":"))
         if len(callback_url) > 2048 or len(key_fingerprint) != 64 or not now < expires_at <= now + 30 * 86400:
             raise ToolError("invalid_subscription", "subscription expiry or field size is invalid")
         with self._session() as db:
@@ -1087,14 +1100,14 @@ class Inbox:
                     # (and include_context) on that single row instead of rejecting a legitimate
                     # refresh as a conflict. Identity stays (run_id, owner_key_id): still one row.
                     subscription_id = old["id"]
-            old = db.execute("SELECT owner_key_id,selector_kind,selector_keys,event_types FROM subscriptions WHERE id=?",
-                             (subscription_id,)).fetchone()
-            if old and tuple(old) != (owner_key_id, selector_kind, keys_json, types_json):
+            old = db.execute("SELECT owner_key_id,selector_kind,selector_keys,event_types,reasons "
+                             "FROM subscriptions WHERE id=?", (subscription_id,)).fetchone()
+            if old and tuple(old) != (owner_key_id, selector_kind, keys_json, types_json, reasons_json):
                 raise ToolError("subscription_conflict", "subscription identity is already in use")
             db.execute("""INSERT INTO subscriptions
                 (id,run_id,profile,owner_key_id,key_fingerprint,callback_url,signing_secret,expires_at,created_at,updated_at,
-                 selector_kind,selector_keys,event_types,include_context)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                 selector_kind,selector_keys,event_types,include_context,reasons)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 revocation_generation=subscriptions.revocation_generation + CASE
                     WHEN subscriptions.unsubscribed_at IS NULL AND
                         (subscriptions.key_fingerprint<>excluded.key_fingerprint OR subscriptions.expires_at<=excluded.updated_at)
@@ -1103,7 +1116,7 @@ class Inbox:
                 signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,updated_at=excluded.updated_at,
                 unsubscribed_at=NULL,include_context=excluded.include_context""",
                 (subscription_id, run_id, profile, owner_key_id, key_fingerprint, callback_url, signing_secret,
-                 expires_at, now, now, selector_kind, keys_json, types_json, int(include_context)))
+                 expires_at, now, now, selector_kind, keys_json, types_json, int(include_context), reasons_json))
             if run_id is not None:
                 self._enqueue_watch_terminal(db, run_id, now)
             # Load the retained backlog in the subscription transaction, alongside live fan-out.
@@ -1151,6 +1164,40 @@ class Inbox:
                 WHERE id=? AND owner_key_id=? AND unsubscribed_at IS NULL""",
                 (time.time(), subscription_id, owner_key_id)).rowcount
             return changed == 1
+
+    # -- delivery health, read-only (#267) ----------------------------------------------
+    def delivery_health(self, subscription_id: str) -> dict[str, Any]:
+        with self._session() as db:
+            return delivery_health.summary(db, subscription_id)
+
+    def refresh_point(self, *, owner_key_id: str, subscription_id: str, run_id: str | None = None,
+                      now: float) -> float | None:
+        """When the live subscription this call would refresh was last written, or None for a new one."""
+        with self._session() as db:
+            row = db.execute("SELECT updated_at FROM subscriptions WHERE owner_key_id=? AND (id=? OR run_id=?) "
+                             "AND expires_at>? AND unsubscribed_at IS NULL",
+                             (owner_key_id, subscription_id, run_id, now)).fetchone()
+            return row["updated_at"] if row else None
+
+    def delivery_gap(self, subscription_id: str, *, since: float | None, now: float) -> bool:
+        """New subscription: the catch-up was cut. Refresh: a delivery was given up since the last one."""
+        with self._session() as db:
+            if since is None:
+                return delivery_health.catchup_truncated(db, subscription_id, now=now,
+                                                         retention_days=self.retention_days)
+            return delivery_health.abandoned_since(db, subscription_id, since)
+
+    def owner_subscriptions(self, owner_key_id: str, *, subscription_id: str | None = None,
+                            limit: int = 20) -> list[dict[str, Any]]:
+        """The key's own subscriptions with their health, newest refresh first. No URL, no secret."""
+        with self._session() as db:
+            rows = db.execute(
+                "SELECT id,owner_key_id,key_fingerprint,expires_at,created_at,updated_at,unsubscribed_at,"
+                "selector_kind,selector_keys,event_types,reasons FROM subscriptions WHERE owner_key_id=? "
+                "AND (? IS NULL OR id=?) ORDER BY updated_at DESC, id LIMIT ?",
+                (owner_key_id, subscription_id, subscription_id, limit)).fetchall()
+            return [{**dict(r), "selector": delivery_health.selector(r),
+                     "delivery": delivery_health.summary(db, r["id"])} for r in rows]
 
     # -- durable callback delivery ------------------------------------------------------
     def claim_delivery(self, *, now: float, lease_s: float = 120.0) -> dict[str, Any] | None:
@@ -1237,7 +1284,7 @@ class Inbox:
                         response_code: int | None = None, retry_at: float | None = None,
                         retry_authorize: Callable[[dict[str, Any], float], bool] | None = None,
                         expected: dict[str, Any] | None = None,
-                        retry_clock: Callable[[], float] | None = None) -> bool:
+                        retry_clock: Callable[[], float] | None = None, error: str | None = None) -> bool:
         """Record a terminal receipt or schedule retry, exclusively under the leased token."""
         if outcome not in ("delivered", "failed", "cancelled", "retry"):
             raise ValueError("Invalid delivery outcome")
@@ -1260,6 +1307,15 @@ class Inbox:
                 fresh = self._eligible_delivery_subscription(db, claim, now, retry_authorize)
                 if fresh is None or (expected is not None and not self._same_delivery_generation(fresh, expected)):
                     outcome = "cancelled"
+            # Health (#267): a category of the latest failed attempt, cleared by an accepted one. A retry
+            # without an attempt (error None) keeps what the last attempt saw.
+            key = (claim["subscription_id"], claim["event_id"])
+            if outcome == "delivered":
+                db.execute("UPDATE event_outbox SET last_error=NULL,failed_since=NULL "
+                           "WHERE subscription_id=? AND event_id=?", key)
+            elif error is not None:
+                db.execute("UPDATE event_outbox SET last_error=?,failed_since=COALESCE(failed_since,?) "
+                           "WHERE subscription_id=? AND event_id=?", (error, now, *key))
             if outcome == "retry":
                 if retry_at is None or retry_at <= now:
                     raise ValueError("Retry time must be in the future")
@@ -1584,6 +1640,30 @@ class Inbox:
                     (root["id"], key_id, members)).fetchall()
                 out.append({"id": root["id"], "last_seen": root["last_seen"], "members": [dict(r) for r in rows]})
         return out
+
+    def ws_links(self, key_id: str, profile: str, *, session_ids: list[str], run_ids: list[str],
+                 limit: int = 10, now: float | None = None) -> list[dict[str, Any]]:
+        """This key's live workstreams with a run that provably belongs to the session: an exact active run id,
+        or a gateway-proven session binding. Returns their ids with all members, newest first."""
+        sids, rids = list(session_ids)[:200], list(run_ids)[:200]
+        match, args = [], []
+        if sids:
+            match.append(f"(n.session_proof IS NOT NULL AND n.session_id IN ({','.join('?' * len(sids))}))")
+            args += sids
+        if rids:
+            match.append(f"n.ref IN ({','.join('?' * len(rids))})")
+            args += rids
+        if not match:
+            return []
+        with self._session() as db:
+            found = [r["id"] for r in db.execute(
+                "SELECT DISTINCT w.id, w.last_seen FROM ws_nodes n JOIN workstreams w ON w.id=n.workstream_id "
+                "WHERE w.owner_key_id=? AND w.expires_at>? AND n.kind='run' AND n.scope=? "
+                f"AND ({' OR '.join(match)}) ORDER BY w.last_seen DESC LIMIT ?",
+                (key_id, time.time() if now is None else now, profile, *args, limit + 1))]
+            return [{"id": ws_id, "members": [dict(r) for r in db.execute(
+                "SELECT kind, ref, board, scope FROM ws_nodes WHERE workstream_id=? ORDER BY bound_at DESC "
+                "LIMIT 100", (ws_id,))]} for ws_id in found]
 
     def ws_open(self, ws_id: str, key_id: str, key_name: str) -> dict[str, Any]:
         """Create the workstream for this key, or confirm an existing one owned by the same key.

@@ -69,13 +69,13 @@ The producer receives `board`, `card_id`, `kind` (the kernel event kind), `event
 
 ### Workstream updated events (#172, S4)
 
-One opt-in typed event, `hermes.workstream.updated`, under the exact selector kind `workstream` (keys: `workstream_id` only). A subscriber subscribes once per workstream and hears about its **direct members** only:
+One opt-in typed event, `hermes.workstream.updated`, under the exact selector kind `workstream` (keys: `workstream_id` only). Subscribing once per workstream to everything it spawns later is a committed capability (epic #266). A subscriber hears about its members, and about [delegated workers without a card](#delegated-workers-without-a-card-273) when they need attention:
 
 - `member_kind=run`: a watched run of the workstream reaching `completed`, `failed`, `cancelled`, `interrupted` or `lost` (the watcher's own terminal rows, `origin='watcher'`).
 - `member_kind=card`: a Kanban card of the workstream with status `status_changed` or `comment_added` (the Kanban slice's events, filed under the card's `(board, card_id)`).
 - `member_kind=approval`: a run-bound approval of a member run with status `requested`, `decided`, `cancelled` or `expired`. An approval counts only when its own ledger row names the run.
 
-Not included: descendants, session-wide attribution, anything inferred from titles or times, and events that were never observed. Payloads carry `workstream_id`, `member_kind`, one fixed `status`, `timestamp`, and the source scope fields the delivery check needs (`profile`/`run_id`, `board`/`card_id`, optionally `approval_id`). They never carry titles, comment bodies, approval action or rationale, commands or run output.
+Not included: other descendants, session-wide attribution, anything inferred from titles or times, and events that were never observed. Payloads carry `workstream_id`, `member_kind`, one fixed `status`, `timestamp`, and the source scope fields the delivery check needs (`profile`/`run_id`, `board`/`card_id`, optionally `approval_id`). They never carry titles, comment bodies, approval action or rationale, commands or run output.
 
 - **Projection:** written in the transaction of the source row, through `append_typed_event`. The identity is `<workstream_id>/<member_kind>:<source identity>`, so one workstream and one source event give one outbox row per subscription, however often the source write is retried.
 - **Catchup:** a new subscription receives the newest 200 already-retained events of its exact workstream, in the same transaction as the subscription. Events older than the Ledger retention window are not backfilled. The cutoff uses the stored timestamp's microsecond format; a whole-second cutoff would drop events in its own second.
@@ -104,6 +104,32 @@ Rules:
 Not used as evidence, and never inferred: dependency links (`parents`), titles, comments, timestamps, notify subscriptions, and the shared `session_id`. Session-based attribution (exclusive session plus creator profile) is not implemented, because the kernel's session column cannot prove exclusivity; cards outside the two fields stay unlinked.
 
 Verification scope: `tests/test_workstream_lineage.py` (nested chains, decomposition, dependency, title, comment and shared-session negatives, cross-board, ambiguity, expiry, foreign owner, explicit roots, late bind, duplicate and restart delivery, bounds, unreadable board, schema migration) on synthetic kernel databases and a local Ledger. No deployed build has been exercised.
+
+### Delegated workers without a card (#273)
+
+A worker that a member run delegated to with `delegate_task`, and every worker below it, reports to the same workstream subscription as `member_kind=worker`, and only when it needs attention:
+
+- `status=failed`: the `subagent_stop` hook ended the worker with `failed`, `error`, `timeout` or `blocked`. Success, `interrupted` and `cancelled` stay silent.
+- `status=approval_requested`: a new waiting approval row of the worker's session. An approval that already belongs to a member run is reported once, as that run's `approval` event.
+
+The payload adds `session_id` (the worker's logical session) and its anchor, `run_id` or `board` with `card_id`, plus `approval_id` when Hermes supplied a request id. Details stay behind the existing read and approval tools.
+
+Kinship is proven from the profile's `state.db` only: `_delegate_from` edges between verified compression chains, at most 8 levels. The anchor is one of:
+
+- a member run that **opened** its native session (nothing named at admission, so the session carries the run id);
+- a member Kanban card whose dispatched worker process runs the delegation. The evidence is the dispatcher's own `HERMES_KANBAN_TASK` and `HERMES_KANBAN_BOARD`, read by Hermes' ownership rule. A subprocess spawned by a child and a cron run inside the worker do not count.
+
+A named profile's process writes to the central inbox published by the service, never to its own profile ledger. Delivery reads the delegate proof again and requires the anchor's own rule (run ownership, or the `kanban` toolset and live assignee), plus the `sessions` toolset for a failure or the `approvals` scope for a question.
+
+Not covered, and silent:
+
+- workers below a run that continued an existing session or Named Bot Chat, because the turn that spawned them cannot be proven;
+- a conversation that members of two workstreams are bound to;
+- open approvals in a card worker on a named profile (only failures are observed there);
+- profiles that load neither `hermcp` nor `hermcp_turn_emitter`, and named profiles the central gateway does not serve when they use the emitter;
+- a worker whose process dies before the hook fires, and clarifications (native delegate workers have no `clarify` tool).
+
+Verification scope: `tests/test_workstream_workers.py` and `tests/test_turn_emitter_policy.py` on a synthetic `state.db` and a local Ledger. No deployed build has been exercised.
 
 ## Compatibility and acceptance boundary
 
@@ -155,6 +181,38 @@ unsubscribe. The subscription ID remains stable across compaction.
   roster, ignore-list and full-plugin checks. A legacy policy without the opt-in
   continues to supply exact turn events.
 
+### Filtering by reason (#268)
+
+`hermes.session.updated` takes an optional `reasons` list beside its selector. Without it every event is
+delivered, with unchanged payloads and subscription IDs.
+
+```json
+{"name": "hermes.session.updated",
+ "arguments": {"profile": "default", "session_id": "session_example", "reasons": ["attention", "failed"]}}
+```
+
+| Reason | Projected `status` | Evidence |
+|---|---|---|
+| `attention` | `requested` | An approval or clarification is open. |
+| `resolved` | `decided`, `answered`, `skipped` | That request was answered. A denied approval is `resolved` too. |
+| `settled` | `completed` | A turn or watched run finished successfully. |
+| `failed` | `failed`, `interrupted` | A turn or watched run ended unsuccessfully. |
+| `cancelled` | `cancelled` | A turn, run, approval or clarification was cancelled or stopped. |
+| `expired` | `expired` | An approval or clarification timed out. |
+| `lost` | `lost` | A watched run could no longer be observed; `reason` in the payload says why. |
+
+To follow every way a run can end, ask for `settled`, `failed`, `cancelled` and `lost`. There is no reason for a
+message, an answer, working or idle, because no producer proves one. The list is sorted and de-duplicated, so
+equivalent lists are one subscription; an empty or unknown value is refused. A different list is a different
+subscription, so unsubscribe the old one (with its own list) before replacing it on the same callback. The
+result echoes `reasons`. The filter only removes events: scopes, lineage and delivery checks are unchanged,
+and catch-up counts its 200 newest matching events. A raw subscription such as `hermes.approval.requested`
+and this one deliver separate events with separate `eventId`s for the same source; the source ID
+(`approval_id`, `clarify_id`, `turn_id` or `run_id`) is the same in both.
+
+A build without this filter does not know the argument and refuses the subscribe request. After a rollback to
+such a build, an existing filtered subscription receives every event until it expires.
+
 ### Native evidence and coverage
 
 The merged #169/#172 path binds explicit workstream members and projects their
@@ -184,6 +242,32 @@ approval producer also requires a native request ID, which some hook paths lack.
 Kanban retains the existing exact card status and comment lifecycle. The board
 review approval advances card status, and the sources checked did not expose a
 verified link between an agent control request and its card. [Board lifecycle](https://github.com/NousResearch/hermes-agent/blob/d946607cac6e7b23ddd1e4d1103f359b5ca72ecc/hermes_cli/kanban_db.py)
+
+## Delivery health and recovery (#267)
+
+A registered subscription is not a delivery. Three places say what happened; none shows a callback URL,
+signing secret, response body or exception text.
+
+| Where | What it says |
+|---|---|
+| `events/subscribe` answer | `refreshBefore` (expiry). On a refresh of a live subscription also `deliveryStatus`: `active`, `lastDeliveryAt` (null = no endpoint ever accepted one), `lastError`, `failedSince`. |
+| `truncated` in the same answer | A gap. New session or workstream subscription: more than 200 retained matching events existed. Refresh: a delivery was given up since the last `events/subscribe`. |
+| `events_delivery_status` tool | The same per own subscription, plus state (`active`, `expired`, `unsubscribed`, `not_authorized`: the key or this selector no longer passes the delivery check), a count of `hidden_subscriptions` on profiles the key lost, the `reasons` filter if one is set, and counts: delivered, pending, retrying, abandoned, rejected_410, cancelled. Also for clients without an event bridge. |
+
+- `lastError` is one of `connection_refused`, `timeout`, `tls_error`, `http_4xx`, `http_5xx`. A refused
+  redirect or an unsafe or unresolvable address counts as `connection_refused`. A failed verification is
+  reported by `events/subscribe` itself (`-32015`). hermcp never suspends a subscription, so `active` is true.
+- A network error, `408`, `429` and `5xx` are retried after 5, 15, 60 and 300 seconds; after the fifth
+  attempt the event is abandoned. Other answers are not retried.
+- `410 Gone` means the receiver rejects that one delivery: no retry, no gap, and the subscription stays, as the
+  [MCP Events specification](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx)
+  requires.
+- Renew by calling `events/subscribe` with the same name, arguments and callback URL before `refreshBefore`.
+  An expired subscription is dropped from the status after its outbox is closed.
+- Retries of one event carry the same `eventId`. Events from separate sources (a raw approval event and its
+  session projection) have their own `eventId`s and share the source ID.
+- Recovery, with or without an event bridge: there is no replay cursor. Read `inbox_poll` / `inbox_list`, then
+  the run or session itself (`chat_run_status`, `sessions_messages`). Lists and events grant nothing.
 
 ## Local lifecycle subscriptions (#191, #194)
 

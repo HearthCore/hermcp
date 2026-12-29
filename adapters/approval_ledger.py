@@ -5,6 +5,8 @@ best effort: an answer that went through must never fail because the ledger coul
 """
 from __future__ import annotations
 
+from .. import outcome as OC
+from ..registry import ToolError
 from .inbox_store import get_inbox
 
 
@@ -76,3 +78,40 @@ def note_attempt(ctx, *, run_id=None, session_key=None, approval_id=None, outcom
                             decision=choice, actor=ctx.principal.name, note=note, run_id=run_id)
     except Exception:  # noqa: BLE001
         pass
+
+
+def refuse_settled(ctx, exc: ToolError, *, run_id=None, session_key=None, request_id: str,
+                   run_status: str | None = None) -> ToolError:
+    """Say why an approval can no longer be answered (`decision_state`) and attach the outcome block.
+
+    already_decided (a recorded answer exists: an exact replay or another surface won), expired, cancelled
+    (the run was cancelled), ended (the run finished), replaced (the run waits for another request) or
+    not_pending (nothing recorded says why)."""
+    try:
+        row = get_inbox(ctx.settings).find_approval(run_id=run_id, session_key=session_key,
+                                                    approval_id=request_id, waiting_only=False)
+    except Exception:  # noqa: BLE001 - a missing hint, never a second failure
+        row = None
+    recorded = row.get("approval_state") if row and row.get("approval_id") == request_id else None
+    execution, completion = OC.from_status(run_status)
+    state = ("already_decided" if recorded in ("approved", "denied") else
+             "expired" if recorded == "expired" else
+             "cancelled" if completion == "cancelled" else
+             "ended" if execution == "ended" else
+             "replaced" if exc.extra.get("pending_request_id") else "not_pending")
+    exc.extra["decision_state"] = state
+    return OC.refused(exc, "approval.answer",
+                      {"profile": ctx.profile, "run_id": run_id, "session_key": session_key,
+                       "request_id": request_id},
+                      next_step=OC.step(ctx, "ledger", decisions=True) or OC.step(ctx, "approvals_pending",
+                                                                                  profile=ctx.profile))
+
+
+def answered(ctx, *, run_id=None, session_key=None, request_id: str) -> dict:
+    """The outcome block of an approval the gateway took. The answer is no statement about the run's end."""
+    return OC.build("approval.answer",
+                    target={"profile": ctx.profile, "run_id": run_id, "session_key": session_key,
+                            "request_id": request_id},
+                    admission="accepted", execution="unknown", completion="unknown", effect="applied", retry="never",
+                    evidence="gateway_receipt",
+                    next_step=OC.step(ctx, "chat_run_status", run_id=run_id, profile=ctx.profile) if run_id else None)

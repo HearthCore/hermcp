@@ -8,10 +8,11 @@ import time
 from pathlib import Path
 
 from .. import meta
+from .. import outcome as OC
 from ..adapters import overview as OV
 from ..adapters import plugin_hosts
 from ..adapters.common import cli_text, hermes_scope, list_profile_names, profile_home  # noqa: F401
-from ..adapters.served import served_info, split_profiles
+from ..adapters.served import reachable, served_info, split_profiles
 from ..scopes import ACCESS_LEVELS
 from ..settings import ignored_profiles
 from . import reg
@@ -73,9 +74,9 @@ def _version_facts(code_version=None) -> dict:
                        "updated_at and `profiles`: model, fallback chain, toolsets, platform_toolsets and "
                        "served/parked per profile (no MCP set, no skill counts — those are their toolsets). "
                        "debug=true (admin) adds PIDs, writer PIDs, stale platform leftovers and the sources with "
-                       "their ages. Replaces `hermes_health`, `status_gateway` and `status_version`, gone with no "
-                       "alias. Read-only, and it carries no provenance block. `agents_running` (the number of live "
-                       "agents) is in `ledger`."),
+                       "their ages. Replaces `hermes_health`, `status_gateway` and `status_version`. "
+                       "Read-only, and it carries no provenance block. `agents_running` (the number of live "
+                       "agents) is in `ledger`. `capabilities`: per `profile`."),
           properties={"detail": {"type": "boolean", "default": False},
                       "debug": DEBUG_PROP})
 def gateway(ctx, detail=False, debug=False):
@@ -103,6 +104,8 @@ def gateway(ctx, detail=False, debug=False):
                    **({"not_reachable": sorted(set(names) - set(reach))} if set(names) - set(reach) else {})},
         "update": _version_facts(gw.get("code_version")),
     }
+    out["capabilities"] = OC.capabilities(ctx, gateway_state=gw.get("state"),
+                                          profile_reachable=reachable(ctx.profile, served_info()))
     if "plugin_hosts" in gw:
         out["plugin_hosts"] = gw["plugin_hosts"]
     if detail or debug:

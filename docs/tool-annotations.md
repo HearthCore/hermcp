@@ -6,7 +6,7 @@ Every tool carries a `title` and the four MCP `ToolAnnotations` hints (`readOnly
 
 **Hints are advisory; scopes enforce.** The hints tell a client what kind of prompt to show before it calls a tool. What a key may actually call is decided by its scopes (`access`, `toolsets`, `deny_tools`, plus the explicit `approvals`, `dangerous`, `secrets_write`, `inbox_push` flags), and `tools/list` only advertises what that key may use. Never read a permission out of a hint.
 
-102 of 154 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 52 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
+103 of 155 tools take the four hints straight from their registry tier (`read` → `R`, `write` → `C`, `admin` → `D`, any `dangerous` tool → `D`); the other 52 are named one by one in `hermcp/annotations.py` `OVERRIDES` because the tier alone would be a wrong hint.
 
 Class codes (the four booleans, so they cannot drift apart):
 
@@ -82,6 +82,7 @@ The registry tags a tool `read` / `write` / `admin`; the hint says what the call
 | `cron_status` | cron | read | `R` | yes | no | yes | no | Cron status |
 | `approval_detail` | inbox | read | `R` | yes | no | yes | no | Approval detail |
 | `clients_overview` | inbox | read | `R` | yes | no | yes | no | Sessions by client |
+| `events_delivery_status` | inbox | read | `R` | yes | no | yes | no | Events delivery status |
 | `inbox_ack` | inbox | read | `C-i` | no | no | yes | no | Acknowledge inbox events |
 | `inbox_attention` | inbox | read | `R` | yes | no | yes | no | Inbox attention |
 | `inbox_list` | inbox | read | `R` | yes | no | yes | no | Inbox list |

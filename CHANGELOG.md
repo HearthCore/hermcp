@@ -6,7 +6,43 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **See whether events arrive** ([#267](https://github.com/HearthCore/hermcp/issues/267)): refreshing a
+  subscription answers with `deliveryStatus` (last accepted delivery, last error category), `truncated` now
+  signals a cut catch-up or an abandoned delivery, and `events_delivery_status` shows the key's own
+  subscriptions with retry and abandon counts ([details](docs/mcp-events-slices.md#delivery-health-and-recovery-267)).
+- **Clear run results** ([#270](https://github.com/HearthCore/hermcp/issues/270)): `chat_send`, `chat_run_status`,
+  `chat_run_steer` and `chat_run_cancel` carry an `outcome` block that separates admission, execution and completion
+  and names effect, evidence, watch state, safe retry and the next action the key may run
+  ([contract](docs/result-contract.md)). Errors carry it too. `gateway.capabilities` reports the hermcp build and
+  whether runs, run watch and MCP events are available for the profile.
+- **Session inspection** ([#269](https://github.com/HearthCore/hermcp/issues/269)): `sessions_get` with
+  `inspect=true` (by `session_id` or `named_chat`) answers in one read with the verified root and current session,
+  active runs and their owner, open run-bound decisions, linked workstreams and the next read or write steps
+  ([contract](docs/session-inspection.md)).
+- **Filter session events by reason** ([#268](https://github.com/HearthCore/hermcp/issues/268)):
+  `hermes.session.updated` takes an optional `reasons` list (`attention`, `resolved`, `settled`, `failed`,
+  `cancelled`, `expired`, `lost`). Without it nothing changes
+  ([details](docs/mcp-events-slices.md#filtering-by-reason-268)).
+- **All open decisions in one call** ([#271](https://github.com/HearthCore/hermcp/issues/271)): `ledger` with
+  `decisions=true` lists open approvals and clarifications of every profile the key may see, with the request text,
+  eligible choices and the exact typed answer call ([contract](docs/decisions.md)). Read-only; the write tools and
+  their scopes are unchanged. Approval and clarification answers carry the result block, a refusal says whether the
+  request was already decided, stale, replaced, expired or cancelled, and `chat_run_approval` takes an optional
+  `execution_generation`.
+- **Workstream subscriptions hear from delegated workers** ([#273](https://github.com/HearthCore/hermcp/issues/273)):
+  when a worker delegated below a workstream run or Kanban card, at any depth, fails or waits for an approval,
+  `hermes.workstream.updated` reports it with `member_kind: worker`. No new subscription is needed. Success and
+  deliberate stops stay silent. The `hermcp_turn_emitter` plugin now also registers a `subagent_stop` observer.
+
+### Fixed
+
+- **A source that fails no longer looks like an empty result**: `approvals_pending` names `unread_runs`, and the
+  `ledger` digest names `approvals_unknown` profiles, instead of counting what could not be read as nothing.
+- **`ledger` no longer fails with `invalid_arguments` for clients that add `_meta` to the arguments**
+  ([#266](https://github.com/HearthCore/hermcp/issues/266)): its argument `_meta` used the MCP protocol's own name. It
+  is now `provenance`; `_meta: true` is still accepted. An object or `null` under `_meta` is ignored on every tool.
 
 ## [0.2.6]
 

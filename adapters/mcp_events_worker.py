@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 from typing import Callable
 
-from . import context_events, mcp_events, mcp_events_transport
+from . import context_events, delivery_health, mcp_events, mcp_events_transport
 from .subscriptions import revalidate_key, revalidate_subscription
 
 log = logging.getLogger("hermcp.events")
@@ -116,11 +116,12 @@ class DeliveryWorker:
             return True
         if can_send_context:
             body, headers = enriched
-        status = None
+        status = failure = None
         try:
             status, _ = self.post(sub["callback_url"], body, headers, timeout=5.0, max_response=4096)
-        except Exception:  # noqa: BLE001 - never emit network exception details or response bodies
-            pass
+        except Exception as exc:  # noqa: BLE001 - never emit network exception details or response bodies
+            failure = exc
+        error = delivery_health.category(status, failure)
         now = self.clock()
         if type(status) is int and 200 <= status < 300:
             self.inbox.finish_delivery(claim, now=now, outcome="delivered", response_code=status)
@@ -130,9 +131,10 @@ class DeliveryWorker:
                 now = self.clock()
                 self.inbox.finish_delivery(claim, now=now, outcome="retry",
                                            retry_at=now + RETRY_DELAYS_S[claim["attempts"] - 1],
-                                           retry_authorize=authorize, expected=sub, retry_clock=self.clock)
+                                           retry_authorize=authorize, expected=sub, retry_clock=self.clock,
+                                           error=error)
         else:
-            self.inbox.finish_delivery(claim, now=now, outcome="failed",
+            self.inbox.finish_delivery(claim, now=now, outcome="failed", error=error,
                                        response_code=status if type(status) is int else None)
         return True
 

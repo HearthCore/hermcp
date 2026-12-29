@@ -13,15 +13,18 @@ writes to the store directly -- no token, and external pushers cannot set its fi
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from datetime import datetime, timezone
 
 from ..adapters.inbox_store import (is_reserved_kind, MAX_KIND, MAX_REF, MAX_SOURCE, MAX_SUMMARY, NOTICE, SEVERITIES, TOKEN_RE,
                                     get_inbox)
-from ..adapters import context_telemetry as CT, session_queue
+from ..adapters import context_telemetry as CT, delivery_health, mcp_events, session_queue
+from ..adapters.subscriptions import revalidate_key, revalidate_subscription
 from ..adapters import session_meta
 from ..client_id import clean_handle
+from ..keys import KeyStore
 from ..registry import ToolError
 from ..toolsets import holds
 from . import reg
@@ -185,6 +188,69 @@ def inbox_list(ctx, source=None, kind=None, status="all", limit=50, before_id=No
                                               consumer=_consumer(ctx, consumer), attention_only=attention_only,
                                               approval_key=approval_key, run_id=run_id,
                                               session_key=session_key, approvals=_approvals(ctx)), ctx)
+
+
+def _still_authorized(inbox, keystore, row, now) -> bool:
+    """The checks the delivery worker applies, for the subscription as a whole: the key's event permission and
+    this selector's own (scope, ownership, a source that can prove it). Single events may still be withheld."""
+    selector = row["selector"]
+    keys = selector["keys"]
+    sub = {**row, "selector_kind": selector["kind"], "profile": keys.get("profile"), "run_id": keys.get("run_id")}
+    record = revalidate_key(sub, keystore, now=now)
+    if record is None:
+        return False
+    if selector["kind"] == "run":
+        return revalidate_subscription(sub, keystore, inbox, now=now) is not None
+    types = tuple(selector["eventTypes"])
+    try:
+        definition = mcp_events.validated_selector(selector["kind"], keys, types)
+    except (ValueError, TypeError):
+        return False
+    return mcp_events.authorized(definition.authorize_subscribe, inbox, record, keys, types, now)
+
+
+@reg.tool("events_delivery_status", toolset="inbox",
+          description=("Health of THIS key's MCP event subscriptions: state, expiry (refresh_before), when an endpoint "
+                       "last accepted a delivery (null = never proven), the last error category, how many deliveries "
+                       "are pending, retrying or abandoned (abandoned = a gap: read the current state back), and the "
+                       "`reasons` filter if one is set. A registered subscription is not a delivery. No callback URLs "
+                       "or secrets. `not_authorized`: the key or this selector no longer passes, nothing is sent. Read-only."),
+          properties={"subscription_id": {"type": "string", "minLength": 1, "maxLength": 80,
+                                          "pattern": TOKEN_RE, "description": "The `id` from events/subscribe"},
+                      "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}})
+def events_delivery_status(ctx, subscription_id=None, limit=20):
+    now = time.time()
+    keystore = KeyStore(ctx.settings.data / "keys.json")
+    subscriptions, hidden = [], 0
+    inbox = get_inbox(ctx.settings)
+    rows = inbox.owner_subscriptions(ctx.principal.id, subscription_id=subscription_id, limit=limit)
+    for row in rows:
+        profile = row["selector"]["keys"].get("profile")
+        if profile and not ctx.principal.scopes.profile_allowed(profile):
+            hidden += 1                     # a narrowed key sees nothing of that profile, only that there is one
+            continue
+        if row["unsubscribed_at"]:
+            state = "unsubscribed"
+        elif row["expires_at"] <= now:
+            state = "expired"
+        elif not _still_authorized(inbox, keystore, row, now):
+            state = "not_authorized"        # key rotated, or a permission this selector needs is gone
+        else:
+            state = "active"
+        subscriptions.append({"id": row["id"], "state": state, "selector": row["selector"],
+                              "refresh_before": delivery_health.utc(row["expires_at"]),
+                              "registered_at": delivery_health.utc(row["created_at"]),
+                              **({"reasons": json.loads(row["reasons"])} if row["reasons"] else {}),
+                              "delivery": row["delivery"]})
+    return {
+        "events": "enabled" if ctx.settings.mcp_events else "disabled",
+        "subscriptions": subscriptions,
+        **({"hidden_subscriptions": hidden} if hidden else {}),
+        "catch_up": "A new session or workstream subscription gets at most the newest 200 retained events; "
+                    "`truncated` in its events/subscribe answer says more were left out. There is no replay cursor.",
+        "renew": "Call events/subscribe again with the same name, arguments and callback URL before refresh_before.",
+        "recover": "No event bridge, or a gap: read inbox_poll / inbox_list, then the run or session itself.",
+    }
 
 
 @reg.tool("approval_detail", toolset="inbox", requires_approvals=True,

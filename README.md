@@ -322,17 +322,17 @@ The server runs Streamable HTTP MCP at `/mcp`. Use a securely published URL such
 ## Tool surface and security
 
 > <!-- tool-counts:readme-status -->
-> Today's catalog is **154 tools** — 149 in 18 toolsets plus 5 meta tools — of which
+> Today's catalog is **155 tools** — 150 in 18 toolsets plus 5 meta tools — of which
 > **48 are advertised in `tools/list`** (a key sees only what its scopes and opt-in flags allow);
 > the rest is reachable through `hermes_search_tools` → `hermes_describe_tool` → `hermes_call`.
 > <!-- /tool-counts:readme-status -->
 
 | Catalog | Discovery |
 |---|---|
-| <!-- tool-counts:readme-features-tools -->154 tools, 18 toolsets<!-- /tool-counts:readme-features-tools --> | <!-- tool-counts:readme-features-advertised -->48 advertised<!-- /tool-counts:readme-features-advertised --> directly; the rest through scoped discovery. |
+| <!-- tool-counts:readme-features-tools -->155 tools, 18 toolsets<!-- /tool-counts:readme-features-tools --> | <!-- tool-counts:readme-features-advertised -->48 advertised<!-- /tool-counts:readme-features-advertised --> directly; the rest through scoped discovery. |
 
 <!-- tool-counts:readme-surface -->
-**154 tools — 149 in 18 toolsets plus 5 meta tools — of which 48 are advertised directly.**
+**155 tools — 150 in 18 toolsets plus 5 meta tools — of which 48 are advertised directly.**
 <!-- /tool-counts:readme-surface -->
 
 The recommended workflow starts with `ledger`, then follows the suggested next tool. Use `hermes_search_tools` → `hermes_describe_tool` → `hermes_call` for capabilities not advertised directly. The live key's authorization, not the global catalog count, is the ceiling.
@@ -353,7 +353,7 @@ Start with the guide that fits what you need.
 |---|---|
 | Install, upgrade or operate the server | [Installation](docs/install.md) · [CLI](docs/cli.md) · [Deployment](docs/deployment.md) |
 | Connect a client safely | [OAuth / OIDC](docs/oauth.md) · [Keys and scopes](docs/keys-and-scopes.md) |
-| Work with agents, sessions and Kanban | [Inbox and runs](docs/inbox-and-runs.md) · [Client sessions](docs/client-sessions.md) · [Approvals](docs/approvals.md) · [Clarification controls](docs/clarify-controls.md) · [Ledger card](docs/ledger-card.md) · [Workboard](docs/workboard.md) |
+| Work with agents, sessions and Kanban | [Inbox and runs](docs/inbox-and-runs.md) · [Result contract](docs/result-contract.md) · [Session inspection](docs/session-inspection.md) · [Open decisions](docs/decisions.md) · [Client sessions](docs/client-sessions.md) · [Approvals](docs/approvals.md) · [Clarification controls](docs/clarify-controls.md) · [Ledger card](docs/ledger-card.md) · [Workboard](docs/workboard.md) |
 | Subscribe to native events | [MCP Events contract](docs/mcp-events-slices.md) · [Inbox and runs](docs/inbox-and-runs.md) |
 | Understand the Ledger | [Tool surface and Ledger digest](docs/tool-surface.md) · [Optional experimental web UI](#ledger-web-ui-optional-experimental) |
 | Discover exact tools | [Tool surface](docs/tool-surface.md) · [Schemas](docs/tools.html) |
@@ -366,7 +366,7 @@ The status interface is smaller: `hermes_status` is replaced by `ledger`; `herme
 
 ## Roadmap
 
-- [x] Scoped access, audit and <!-- tool-counts:readme-roadmap -->149 tools across 18 toolsets<!-- /tool-counts:readme-roadmap -->
+- [x] Scoped access, audit and <!-- tool-counts:readme-roadmap -->150 tools across 18 toolsets<!-- /tool-counts:readme-roadmap -->
 - [x] Native MCP Events, OAuth/DCR and optional Hermes OIDC, named-chat routing
 - [x] Compact Ledger and Gateway summaries; workstream foundations and text attachments
 - [ ] Complete session/delegation continuity and remaining tool-surface streamlining ([#177](https://github.com/HearthCore/hermcp/issues/177), [#151](https://github.com/HearthCore/hermcp/issues/151))

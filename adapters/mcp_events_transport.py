@@ -163,10 +163,10 @@ def post(url: str, body: bytes, headers: dict[str, str], *, timeout: float = DEF
             return response.status, b"".join(chunks)
         except TransportError:
             raise
-        except (OSError, ssl.SSLError, http.client.HTTPException):
+        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
             if expired.is_set() or time.monotonic() >= deadline:
                 raise TransportError("Callback request timed out") from None
-            error = "Callback request failed"
+            error = "Callback TLS failed" if isinstance(exc, ssl.SSLError) else "Callback request failed"
         finally:
             if timer is not None:
                 timer.cancel()
