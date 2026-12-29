@@ -1585,6 +1585,30 @@ class Inbox:
                 out.append({"id": root["id"], "last_seen": root["last_seen"], "members": [dict(r) for r in rows]})
         return out
 
+    def ws_links(self, key_id: str, profile: str, *, session_ids: list[str], run_ids: list[str],
+                 limit: int = 10, now: float | None = None) -> list[dict[str, Any]]:
+        """This key's live workstreams with a run that provably belongs to the session: an exact active run id,
+        or a gateway-proven session binding. Returns their ids with all members, newest first."""
+        sids, rids = list(session_ids)[:200], list(run_ids)[:200]
+        match, args = [], []
+        if sids:
+            match.append(f"(n.session_proof IS NOT NULL AND n.session_id IN ({','.join('?' * len(sids))}))")
+            args += sids
+        if rids:
+            match.append(f"n.ref IN ({','.join('?' * len(rids))})")
+            args += rids
+        if not match:
+            return []
+        with self._session() as db:
+            found = [r["id"] for r in db.execute(
+                "SELECT DISTINCT w.id, w.last_seen FROM ws_nodes n JOIN workstreams w ON w.id=n.workstream_id "
+                "WHERE w.owner_key_id=? AND w.expires_at>? AND n.kind='run' AND n.scope=? "
+                f"AND ({' OR '.join(match)}) ORDER BY w.last_seen DESC LIMIT ?",
+                (key_id, time.time() if now is None else now, profile, *args, limit + 1))]
+            return [{"id": ws_id, "members": [dict(r) for r in db.execute(
+                "SELECT kind, ref, board, scope FROM ws_nodes WHERE workstream_id=? ORDER BY bound_at DESC "
+                "LIMIT 100", (ws_id,))]} for ws_id in found]
+
     def ws_open(self, ws_id: str, key_id: str, key_name: str) -> dict[str, Any]:
         """Create the workstream for this key, or confirm an existing one owned by the same key.
 
