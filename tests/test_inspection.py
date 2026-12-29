@@ -23,6 +23,9 @@ def store(rig):
         path = rig.home / "state.db"
 
         def add(self, sid, parent=None, config=None, end=None, title=None):
+            # Hermes migrates its own queue table when a writer opens the store, so the reduced one must be gone.
+            with sqlite3.connect(self.path) as con:
+                con.execute("DROP TABLE IF EXISTS session_admissions")
             db = SessionDB(db_path=self.path)
             db.create_session(sid, "cli", model="m")
             db.close()
@@ -30,6 +33,7 @@ def store(rig):
                 con.execute("UPDATE sessions SET parent_session_id=?, model_config=?, end_reason=?, "
                             "title=? WHERE id=?",
                             (parent, json.dumps(config) if config else None, end, title, sid))
+            self.queue(sid)                                 # an empty, readable queue again
 
         def queue(self, sid, *turns):
             """The gateway's session FIFO, with only the columns hermcp reads (as test_run_control builds it)."""
@@ -44,7 +48,6 @@ def store(rig):
     s = Store()
     s.add(ROOT, end="compression")
     s.add(TIP, parent=ROOT)
-    s.queue(TIP)
     return s
 
 
