@@ -871,6 +871,8 @@ class Inbox:
             if row is not None:                       # #131: a new waiting approval, inside this transaction
                 approval_events.emit_requested(self, db, row)
                 approval_events.pin_waiting(self, db, row)   # #131: keep it out of the sweep it triggers
+                if self.settings is not None:            # #274: a nested worker's open question
+                    workstream_events.project_worker_approval(self, db, row)
             self._rotate(db)
             row = db.execute("SELECT * FROM events WHERE id=?", (cur.lastrowid,)).fetchone()
         return self._row(row) if row else None

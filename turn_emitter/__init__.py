@@ -1,8 +1,9 @@
-"""Opt-in turn-end emitter (#149): one ``on_session_end`` observer that writes to the central H.E.R.MCP inbox.
+"""Opt-in emitter (#149): two observers that write to the central H.E.R.MCP inbox.
 
 Enable it per profile by listing ``hermcp_turn_emitter`` in that profile's ``plugins.enabled``. It
-registers exactly one hook (``on_session_end``) and nothing else: no tool, CLI command, socket, approval
-bridge or second store. The producer is the shared ``hermcp.adapters.session_events`` module of the
+registers two hooks and nothing else: ``on_session_end`` (settled turns) and ``subagent_stop`` (a failed
+delegated worker of a workstream, #273). No tool, CLI command, socket, approval
+bridge or second store. The producers are the shared ``hermcp.adapters`` modules of the
 central checkout ``<default root>/plugins/hermcp``; it is imported by name only after that checkout is
 on ``sys.path``, and nothing else from it is loaded.
 
@@ -141,8 +142,27 @@ def _make_handler(shared, profile: str, home: Path) -> Callable[..., None]:
     return _on_session_end
 
 
+def _make_worker_handler(workstreams, profile: str, home: Path) -> Callable[..., None]:
+    def _on_subagent_stop(**kwargs: Any) -> None:
+        try:
+            if kwargs.get("child_status") not in workstreams.WORKER_ERRORS:
+                return
+            try:
+                policy = _eligible_policy(profile, home)
+            except _Refused as refused:
+                log.info("worker failure not appended: %s", refused)
+                return
+            from hermcp.adapters.inbox_store import get_inbox
+
+            workstreams.report_failed_worker(get_inbox(policy), profile, kwargs)
+        except Exception as exc:  # noqa: BLE001 - never break the delegation it observes
+            log.warning("worker failure not appended (%s)", type(exc).__name__)
+
+    return _on_subagent_stop
+
+
 def register(ctx) -> None:
-    """Register the single ``on_session_end`` observer. Roster, policy and config are checked per event."""
+    """Register the two observers. Roster, policy and config are checked per event."""
     try:
         from hermes_constants import get_hermes_home, profile_name_for_home
 
@@ -153,5 +173,8 @@ def register(ctx) -> None:
             return
         shared = _load_shared(_central_root() / "plugins" / _SHARED_PLUGIN_NAME)
         ctx.register_hook("on_session_end", _make_handler(shared, profile, home))
+        from hermcp.adapters import workstream_events
+
+        ctx.register_hook("subagent_stop", _make_worker_handler(workstream_events, profile, home))
     except Exception as exc:  # noqa: BLE001 - a plugin must never break the agent
         log.warning("turn emitter not registered (%s)", type(exc).__name__)

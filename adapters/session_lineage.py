@@ -41,6 +41,7 @@ from urllib.parse import quote
 
 MAX_HOPS = 64  # compression segments followed forward from the member session
 MAX_CHILDREN = 200  # direct children read per session (more than this is ``truncated``)
+MAX_DELEGATE_DEPTH = 8  # delegate edges followed upwards from a nested worker
 MARKERS = ("_branched_from", "_delegate_from", "_reset_from")
 
 OK = "ok"
@@ -329,6 +330,42 @@ def resolve_return(db_path: Path, session_id: str, *, include_parent: bool = Fal
         return leaf, parent
     except (sqlite3.Error, TypeError, ValueError, OverflowError):
         return None, None
+    finally:
+        con.close()
+
+
+def delegate_chain(db_path: Path, session_id: str) -> list[Lineage]:
+    """The source's logical session followed by each proven delegator, nearest first, from one snapshot.
+
+    Every step is a marked delegate edge between two proven compression chains. A transcript a user adopted
+    as a chat is its own conversation, so the walk ends there. An unreadable store, a missing row, a cycle or
+    a chain deeper than :data:`MAX_DELEGATE_DEPTH` yields no more ancestors than are proven; an unreadable
+    source yields an empty list.
+    """
+    con = open_readonly(db_path, timeout=0.1)
+    if con is None:
+        return []
+    chain: list[Lineage] = []
+    try:
+        con.execute("BEGIN")
+        current = _logical_session(con, session_id)
+        seen: set[str] = set()
+        while current is not None and not seen & set(current.segments):
+            chain.append(current)
+            seen |= set(current.segments)
+            if len(chain) > MAX_DELEGATE_DEPTH or any(read_row(con, sid).chat_adopted for sid in current.segments):
+                break
+            row = read_row(con, current.member)
+            parent_id = row.parent_session_id
+            if not parent_id or not is_delegate_child(row, parent_id):
+                break
+            parent = _logical_session(con, parent_id)
+            if parent is None or current.member not in parent.delegates:
+                break
+            current = parent
+        return chain
+    except (sqlite3.Error, TypeError, ValueError, OverflowError):
+        return []
     finally:
         con.close()
 
