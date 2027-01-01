@@ -277,6 +277,17 @@ class EventsService:
             raise ValueError("unsupported event or arguments") from exc
 
     @staticmethod
+    def _approval_selector_hint(name):
+        """Static key alternatives only: never reflect request values or change validation."""
+        if not isinstance(name, str) or not name.startswith("hermes.approval."):
+            return ""
+        alternatives = mcp_events.FLAT_SELECTORS.get(name)
+        if not alternatives:
+            return ""
+        keys = " or ".join(" + ".join(keys) for keys in alternatives)
+        return f"; accepted approval selector keys: {keys} (nonempty string identifiers, no wildcards)"
+
+    @staticmethod
     def _parse_selection(record, params):
         """``(name, arguments, typed)``; ``typed`` is ``(kind, keys, types, definition, argued)``.
 
@@ -286,6 +297,10 @@ class EventsService:
         selector, the subscription identity or the filed-event mapping.
         """
         name, args = params.get("name"), params.get("arguments")
+        # Only the catalog-shaped approval request gets this hint. The legacy typed selector
+        # and mixed-envelope errors keep their existing diagnostic and authorization paths.
+        approval_hint = (EventsService._approval_selector_hint(name)
+                         if "selector" not in params and "eventTypes" not in params else "")
         reasons = None
         if name == session_return.UPDATED and isinstance(args, dict) and "reasons" in args:
             # A filter, not a selector key: normalized here so equivalent lists are one subscription.
@@ -297,7 +312,7 @@ class EventsService:
         # absent (typed requests carry no ``arguments`` at all), True/False = present with that value.
         labels = mcp_events.selector_labels(args) if isinstance(args, dict) else (args, None)
         if labels is None:
-            raise ValueError("unsupported event or arguments")
+            raise ValueError("unsupported event or arguments" + approval_hint)
         argued, labelled = labels
         if kind and "selector" not in params and "eventTypes" not in params:
             # Same identity, authorization, storage and revocation as the typed request.
@@ -311,7 +326,12 @@ class EventsService:
             # The raw selector slot is semantic: a label there is not what the catalog advertises.
             if mcp_events.OPT_IN_KEY in keys:
                 raise ValueError("unsupported selector or event types")
-            definition = mcp_events.validated_selector(kind, keys, types)
+            try:
+                definition = mcp_events.validated_selector(kind, keys, types)
+            except ValueError as exc:
+                if approval_hint:
+                    raise ValueError(str(exc) + approval_hint) from exc
+                raise
             types = tuple(sorted(set(types)))
             identity = {"selector": {"kind": kind, "keys": keys}, "eventTypes": types}
             if reasons is not None:
@@ -319,7 +339,7 @@ class EventsService:
             return None, identity, (
                 kind, keys, types, definition, labelled)
         if name != mcp_events.RUN_SETTLED or set(argued) != {"run_id", "profile"}:
-            raise ValueError("unsupported event or arguments")
+            raise ValueError("unsupported event or arguments" + approval_hint)
         run_id, profile = args["run_id"], args["profile"]
         if not isinstance(run_id, str) or not isinstance(profile, str) or not record.scopes.profile_allowed(profile):
             raise PermissionError("event arguments are not authorized")

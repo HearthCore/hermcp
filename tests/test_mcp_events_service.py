@@ -14,10 +14,10 @@ from hermcp.scopes import Scopes
 SECRET = "whsec_" + base64.b64encode(b"synthetic-key-for-callback-challenge").decode()
 
 
-def _setup(tmp_path, *, post=None, profiles=None):
+def _setup(tmp_path, *, post=None, profiles=None, approvals=False):
     box = Inbox(tmp_path / "inbox.db")
     keys = KeyStore(tmp_path / "keys.json")
-    rec, token = keys.create("events", Scopes(toolsets=["inbox"], profiles=profiles or ["default"]))
+    rec, token = keys.create("events", Scopes(toolsets=["inbox"], profiles=profiles or ["default"], approvals=approvals))
     box.add_watch(run_id="run_owned", profile="default", session_id="session", key_id=rec.id, key_name=rec.name)
     calls = []
 
@@ -82,6 +82,61 @@ def test_foreign_profile_and_non_owned_run_are_denied(tmp_path):
     with pytest.raises(PermissionError):
         service.subscribe(principal, _params(arguments={"run_id": "run_foreign", "profile": "default"}))
     assert not calls
+
+def test_flat_approval_selector_errors_are_actionable_without_changing_auth(happ, tmp_path):
+    from hermcp.adapters import approval_events, mcp_events_diag
+
+    box, keys, _rec, token, calls, service, _principal = _setup(tmp_path, approvals=True)
+    happ.keystore = keys
+    happ.events_service = service
+    client = TestClient(happ.app)
+
+    def subscribe(params):
+        return client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "events/subscribe",
+                                        "params": params}, headers={"Authorization": f"Bearer {token}"}).json()
+
+    for name in approval_events.EVENT_NAMES:
+        for arguments in (
+            {"profile": "synthetic-private"},
+            {"profile": "default", "run_id": "synthetic-private"},
+            {"profile": "default", "session_key": "synthetic-private"},
+            {"profile": "default", "session_id": "synthetic-private*"},
+            {"approval_id": "", "include_context": False},
+            None,
+        ):
+            error = subscribe(_params(name=name, arguments=arguments))["error"]
+            assert error["code"] == -32602
+            assert "profile + session_id or approval_id" in error["message"]
+            assert "synthetic-private" not in error["message"]
+            assert mcp_events_diag.categorise(error["message"]) in {"unsupported_shape", "selector_invalid"}
+
+    requested = approval_events.REQUESTED
+    # Neither a foreign profile nor an unknown exact approval becomes authorized by the hint.
+    for arguments in ({"profile": "other", "session_id": "session"}, {"approval_id": "missing"}):
+        assert subscribe(_params(name=requested, arguments=arguments))["error"]["code"] == -32003
+    # Known but unrelated events, unknown approval events and invalid legacy typed input retain their errors.
+    for name in ("hermes.run.settled", "hermes.approval.not_registered"):
+        error = subscribe(_params(name=name, arguments={"profile": "default"}))["error"]
+        assert error["code"] == -32602 and error["message"] == "unsupported event or arguments"
+    delivery = _params()["delivery"]
+    typed = {"selector": {"kind": "approval_session", "keys": {"profile": "default"}},
+             "eventTypes": [requested], "delivery": delivery}
+    error = subscribe(typed)["error"]
+    assert error["code"] == -32602 and error["message"] == "unsupported selector or event types"
+    assert not calls
+    with box._session() as db:
+        assert db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0] == 0
+
+    # Valid flat/typed requests still map to the same subscription; the legacy run selector is distinct.
+    arguments = {"profile": "default", "session_id": "session"}
+    result = subscribe(_params(name=requested, arguments=arguments))["result"]
+    typed["selector"]["keys"] = arguments
+    assert subscribe(typed)["result"]["id"] == result["id"]
+    box.open_approval(approval_key="synthetic-key", summary="synthetic", profile="default",
+                      origin="hook", session_id="session", approval_id="approval_example")
+    assert subscribe(_params(name=requested, arguments={"approval_id": "approval_example"}))["result"]["id"].startswith("sub_")
+    assert subscribe(_params())["result"]["id"] != result["id"]
+
 
 def test_refresh_secret_change_reverifies(tmp_path):
     _box, _keys, _rec, _token, calls, service, principal = _setup(tmp_path)
