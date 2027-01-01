@@ -662,3 +662,17 @@ dialog.peek::backdrop { background: rgba(3, 6, 4, 0.72); backdrop-filter: blur(2
 .ap .btn.ghost, .nav .btn.ghost { background: transparent; color: var(--dim); border-color: var(--line); }
 .ap .btn.red { background: rgba(255, 92, 92, 0.1); color: var(--red); border-color: rgba(255, 92, 92, 0.35); }
 .nav-right form { margin: 0; }
+
+/* The panel is adjacent to details so closed details never hides it. */
+.session-help { position: relative; margin: 4px 0 8px; color: var(--dim); font-size: 11px; }
+.session-help summary { cursor: pointer; width: fit-content; }
+.session-help-text { display: none; padding: 8px; border: 1px solid var(--line); background: var(--panel-dark); color: var(--ink); white-space: normal; }
+.session-help:has(summary:focus-visible) .session-help-text,
+.session-help details[open] + .session-help-text { display: block; }
+@media (hover: hover) {
+  .session-help:hover .session-help-text { display: block; }
+}
+.session-help th { text-align: left; vertical-align: top; padding-right: 10px; }
+.session-help td { padding-bottom: 4px; }
+.lrow > .session-status { white-space: normal; overflow-wrap: anywhere; }
+.peek-facts .v { overflow-wrap: anywhere; white-space: normal; }
