@@ -6,6 +6,8 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+## [0.2.8]
+
 ### Changed
 
 - Ledger session status labels and field help clarify recency, origin and client attribution in German or English ([#257](https://github.com/HearthCore/hermcp/issues/257)).
