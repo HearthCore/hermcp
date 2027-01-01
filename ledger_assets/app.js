@@ -252,6 +252,26 @@ function mergeUrlState(base, patch){
   return st;
 }
 
+// Presentation only: server status codes and filters are unchanged.
+function sessionLanguage(languages){ return /^en(?:-|$)/i.test((languages && languages[0]) || "") ? "en" : "de"; }
+function sessionStatus(value, lang){
+  var labels = {aktiv: ["Kürzlich aktiv", "Recently active"], offen: ["Inaktiv", "Inactive"], beendet: ["Beendet", "Ended"]};
+  return labels[value] ? labels[value][lang === "en" ? 1 : 0] : (value || "—");
+}
+function sessionHelpText(lang){
+  return lang === "en" ? [
+    ["Status", "Ended means an end time is recorded. Otherwise, Recently active means numeric last activity at most 600 seconds ago; all others are Inactive. Status does not establish that a session is running, unread, using runtime or resources, or proof of unfinished work."],
+    ["Client", "The resolved starter, or the source as a fallback; a fallback does not identify a person."],
+    ["Source", "The stored Hermes origin, not the runtime host."],
+    ["Time", "List recency is Hermes' latest trusted activity or stored message, falling back to start time. Detail uses the stored activity timestamp, which can be missing. Time is not runtime; absolute timestamps include their timezone."]
+  ] : [
+    ["Status", "Beendet bedeutet, dass eine Endzeit gespeichert ist. Sonst bedeutet Kürzlich aktiv eine numerische letzte Aktivität vor höchstens 600 Sekunden; alle anderen Sessions sind Inaktiv. Der Status belegt weder eine laufende oder ungelesene Session noch Laufzeit, Ressourcenverbrauch oder unerledigte Arbeit."],
+    ["Client", "Der ermittelte Starter oder ersatzweise die Quelle; die Ersatzangabe identifiziert keine Person."],
+    ["Quelle", "Der gespeicherte Hermes-Ursprung, nicht der Laufzeit-Host."],
+    ["Zeit", "Die Listenaktualität ist die neueste vertrauenswürdige Aktivität oder gespeicherte Nachricht von Hermes, ersatzweise die Startzeit. Details verwenden den gespeicherten Aktivitätszeitpunkt, der fehlen kann. Zeit ist keine Laufzeit; absolute Zeitstempel enthalten ihre Zeitzone."]
+  ];
+}
+
 // -- formatting -------------------------------------------------------------
 
 function pad(n){ return n < 10 ? "0" + n : String(n); }
@@ -362,7 +382,7 @@ var HELPERS = {
   sessionPath: sessionPath, peekUrl: peekUrl, listUrl: listUrl, LIST_KEYS: LIST_KEYS,
   parseQuery: parseQuery, parsePeek: parsePeek, buildPeek: buildPeek, readUrlState: readUrlState,
   buildSearch: buildSearch, mergeUrlState: mergeUrlState, URL_ORDER: URL_ORDER, FILTER_KEYS: FILTER_KEYS,
-  sortToggle: sortToggle,
+  sortToggle: sortToggle, sessionLanguage: sessionLanguage, sessionStatus: sessionStatus, sessionHelpText: sessionHelpText,
   clock: clock, dayClock: dayClock, ago: ago, dur: dur, tone: tone, symbolFor: symbolFor,
   askLink: askLink, askButtons: askButtons, askUrl: askUrl, copyLinkButton: copyLinkButton,
   truncate: truncate, countLabel: countLabel, fetchNotice: fetchNotice, showFetchError: showFetchError
@@ -426,6 +446,37 @@ function el(tag, cls, text){
   if(cls) n.className = cls;
   if(text !== undefined && text !== null) n.textContent = String(text);
   return n;
+}
+var sessionLang = sessionLanguage(typeof navigator === "undefined" ? [] : (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language]));
+function sessionText(text){
+  var n = el("span", null, text);
+  if(sessionLang === "en") n.lang = "en";
+  return n;
+}
+var sessionHelpId = 0;
+function sessionHelp(){
+  var wrap = el("div", "session-help");
+  if(sessionLang === "en") wrap.lang = "en";
+  var disclosure = el("details");
+  var summary = el("summary", null, sessionLang === "en" ? "Session field help" : "Hilfe zu Session-Feldern");
+  var panel = el("div", "session-help-text");
+  var table = el("table");
+  var ids = [];
+  sessionHelpText(sessionLang).forEach(function(pair, index){
+    var row = el("tr"), heading = el("th", null, pair[0]), description = el("td", null, pair[1]);
+    heading.scope = "row";
+    row.id = "session-help-" + sessionHelpId + "-" + index;
+    ids.push(row.id);
+    row.appendChild(heading); row.appendChild(description); table.appendChild(row);
+  });
+  sessionHelpId++;
+  summary.setAttribute("aria-describedby", ids.join(" "));
+  disclosure.appendChild(summary); wrap.appendChild(disclosure);
+  panel.appendChild(table); wrap.appendChild(panel);
+  return wrap;
+}
+function sessionHelpInUse(){
+  return !!root.querySelector(".session-help:hover, .session-help:focus-within, .session-help details[open]");
 }
 function button(cls, label, onClick){
   var b = el("button", cls, label);
@@ -751,10 +802,11 @@ function renderPeek(dlg, d){
     return;
   }
 
+  if(d.kind === "session") body.appendChild(sessionHelp());
   var facts = d.facts || {};
   var grid = el("div", "peek-facts");
   [["Modell", facts.model], ["Profil", facts.profile], ["Oberfläche", facts.surface],
-   ["Letzte Aktivität", facts.last_active ? dayClock(facts.last_active) : null]].forEach(function(pair){
+   ["Letzte Aktivität", facts.last_active ? (d.kind === "session" ? facts.last_active : dayClock(facts.last_active)) : null]].forEach(function(pair){
     var f = el("div", "f");
     f.appendChild(el("div", "k", pair[0]));
     f.appendChild(el("div", "v", pair[1] || "—"));
@@ -778,8 +830,8 @@ function renderPeek(dlg, d){
   });
   if(d.live){
     var live = el("div", "live");
-    live.appendChild(el("span", "blink", "●"));
-    live.appendChild(document.createTextNode("Session läuft gerade"));
+    live.appendChild(el("span", d.kind === "session" ? "sym ok" : "blink", "●"));
+    live.appendChild(d.kind === "session" ? sessionText(sessionStatus("aktiv", sessionLang)) : document.createTextNode("Session läuft gerade"));
     wrap.appendChild(live);
   }
   body.appendChild(wrap);
@@ -1023,8 +1075,9 @@ function renderAttention(d){
   var s = panel("03", "sessions", "sessions_list", {id: "panel-sessions"});
   var sBody = s.body;
   if(sessions.length){
+    sBody.appendChild(sessionHelp());
     var head3 = el("div", "lhead");
-    head3.style.gridTemplateColumns = "1fr 118px 84px 74px 70px";
+    head3.style.gridTemplateColumns = "1fr 118px 84px 140px 70px";
     ["Profil · Titel", "Client", "Plattform", "Status", "zuletzt"].forEach(function(t){ head3.appendChild(el("span", null, t)); });
     sBody.appendChild(head3);
     sessions.forEach(function(x){
@@ -1036,13 +1089,16 @@ function renderAttention(d){
         x.source || "—",
         "",
         ago(x.last_active) || "—"
-      ], "1fr 118px 84px 74px 70px", function(ev){
+      ], "1fr 118px 84px 140px 70px", function(ev){
         openPeek("session", x.session_id, {profile: x.profile}, ev.currentTarget);
       }, label + (x.started_by ? " · " + x.started_by : ""));
+      b.children[3].className = "session-status";
+      if(x.last_active) b.title += " · " + x.last_active;
       var st = b.children[3];
       st.textContent = "";
       st.appendChild(el("span", "sym " + tone(x.status), symbolFor(tone(x.status))));
-      st.appendChild(document.createTextNode(" " + (x.status || "—")));
+      st.appendChild(document.createTextNode(" "));
+      st.appendChild(sessionText(sessionStatus(x.status, sessionLang)));
       sBody.appendChild(b);
     });
     var smb = moreButton(sessionMeta, "sessions");
@@ -1164,6 +1220,7 @@ function filterBar(kind, options, state, onChange){
     statuses.forEach(function(s){
       var o = el("option", null, s.label || s);
       o.value = s.value || s;
+      if(kind === "sessions" && sessionLang === "en") o.lang = "en";
       if((state.filters.status || "") === o.value) o.selected = true;
       sel.appendChild(o);
     });
@@ -1296,6 +1353,7 @@ function listPage(title, subtitle, kind, columns, widths, drawRow, opts){
       if(Array.isArray(d.profiles) && d.profiles.length) opts.options.profiles = d.profiles;
       if(Array.isArray(d.agents) && d.agents.length) opts.options.agents = d.agents;
       holder.appendChild(filterBar(kind, opts.options || {}, listState, onChange));
+      if(kind === "sessions") holder.appendChild(sessionHelp());
       var p = panel("01", title.toLowerCase(), "api/list?kind=" + kind, {flush: true});
       if(d.items && d.items.length){
         var sorting = d.sort || {};
@@ -1354,22 +1412,24 @@ function renderSessions(){
   listPage("Sessions", "alle Sessions, nach Aktivität — Profil, Titel und Client sortier- und filterbar", "sessions",
     [{label: "Session", sort: "title"}, {label: "Profil", sort: "profile"}, {label: "Client / Agent", sort: "agent"},
      "Oberfläche", "Status", "Nachrichten", {label: "zuletzt", sort: "last_active"}],
-    "1fr 100px 140px 100px 92px 92px 92px",
+    "1fr 100px 140px 100px 140px 92px 92px",
     function(item){
-      return rowButton([
+      var row = rowButton([
         item.session_title || item.title || item.session_id || "—",
         item.profile || "—",
         item.started_by || "—",
         item.surface || "—",
-        item.status || "—",
+        sessionText(sessionStatus(item.status, sessionLang)),
         item.message_count === null || item.message_count === undefined ? "—" : String(item.message_count),
         ago(item.last_active) || "—"
-      ], "1fr 100px 140px 100px 92px 92px 92px", function(ev){
+      ], "1fr 100px 140px 100px 140px 92px 92px", function(ev){
         openPeek("session", item.session_id, {profile: item.profile}, ev.currentTarget);
       }, (item.session_title || item.title || item.session_id) +
-         (item.started_by ? " · " + item.started_by : ""));
+         (item.started_by ? " · " + item.started_by : "") + (item.last_active ? " · " + item.last_active : ""));
+      row.children[4].className = "session-status";
+      return row;
     },
-    {options: {status: ["aktiv", "offen", "beendet"]}});
+    {options: {status: ["aktiv", "offen", "beendet"].map(function(value){ return {value: value, label: sessionStatus(value, sessionLang)}; })}});
 }
 
 function renderRuns(){
@@ -1569,7 +1629,8 @@ function renderSession(){
     var h1 = el("h1", "page-title", s.title || s.id);
     head.appendChild(h1);
     var t = tone(s.state);
-    var c = chip(s.state || "?", t === "ok" ? "green" : t === "bad" ? "red" : t === "warn" ? "amber" : "");
+    var c = chip("", t === "ok" ? "green" : t === "bad" ? "red" : t === "warn" ? "amber" : "");
+    c.appendChild(sessionText(sessionStatus(s.state || "?", sessionLang)));
     c.insertBefore(el("span", "sym " + t, symbolFor(t)), c.firstChild);
     head.appendChild(c);
     head.appendChild(el("span", "spacer"));
@@ -1584,16 +1645,19 @@ function renderSession(){
     if(links.desktop) head.appendChild(extLink(links.desktop, "In Desktop-App"));
     if(links.web) head.appendChild(extLink(links.web, "In Web-App"));
     holder.appendChild(head);
+    holder.appendChild(sessionHelp());
 
     var strip = el("div", "stat-strip");
-    [["Zustand", st.state || "—"], ["Nachrichten", st.messages === null || st.messages === undefined ? "—" : st.messages],
+    [["Zustand", sessionStatus(st.state, sessionLang)], ["Nachrichten", st.messages === null || st.messages === undefined ? "—" : st.messages],
      ["Tool-Aufrufe", st.tool_calls === null || st.tool_calls === undefined ? "—" : st.tool_calls],
      ["Laufzeit", st.runtime_s === null || st.runtime_s === undefined ? "—" : dur(st.runtime_s)],
      ["offene Freigaben", st.open_approvals === null || st.open_approvals === undefined ? 0 : st.open_approvals]
-    ].forEach(function(pair){
+    ].forEach(function(pair, index){
       var cell = el("div", "cell");
       cell.appendChild(el("div", "k", pair[0]));
-      cell.appendChild(el("div", "v", String(pair[1])));
+      var value = el("div", "v", String(pair[1]));
+      if(index === 0 && sessionLang === "en") value.lang = "en";
+      cell.appendChild(value);
       strip.appendChild(cell);
     });
     holder.appendChild(strip);
@@ -1634,7 +1698,7 @@ function renderSession(){
     var meta = panel("02", "metadaten", "sessions_get", {});
     var dl = el("dl", "meta-list");
     [["Session", s.id], ["Profil", s.profile], ["Oberfläche", s.surface], ["Modell", s.model],
-     ["gestartet", dayClock(s.started_at)], ["letzte Aktivität", dayClock(s.last_active)],
+     ["gestartet", dayClock(s.started_at)], ["letzte Aktivität", s.last_active],
      ["Runs", d.runs_hint || (d.runs || []).length]].forEach(function(pair){
       dl.appendChild(el("dt", null, pair[0]));
       dl.appendChild(el("dd", null, pair[1] || "—"));
@@ -1723,9 +1787,9 @@ function loadOverview(){
 function load(){
   loadOverview().then(function(d){
     lastOverview = d;
-    render(d);
+    if(!sessionHelpInUse()) render(d);
   }).catch(function(e){
-    showFetchError(root, e);
+    if(!sessionHelpInUse()) showFetchError(root, e);
   });
 }
 

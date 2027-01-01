@@ -649,3 +649,15 @@ One `/ledger/overview` is a handful of read calls (`gateway` is the slow one at 
 `hermes --version` subprocess plus file reads; it replaced the two calls, `status_gateway` and
 `hermes_status`, that each paid for the same work; `sessions_list` is ~0.05–0.5 s per profile). With 9 profiles a cold build
 is ~4 s, and the 8 s cache means a 15 s poll costs nothing extra.
+
+## Ledger session display
+
+The session display uses the browser's preferred language for German or English labels and help
+(German is the fallback). A recorded end time takes precedence; otherwise a numeric last activity
+at most 600 seconds old is recently active, and other sessions are inactive. These labels do not
+assert that a session is running. The API and filter values remain `aktiv`, `offen`, and `beendet`.
+The client is the resolved starter or, if unavailable, the stored source; the latter does not identify
+who started it. The source is the stored Hermes origin, not a runtime host. List recency comes from
+Hermes' latest trusted activity or stored message, falling back to the start time; session detail uses
+the stored activity timestamp, which can be absent. The session peek and detail show the existing
+absolute timestamp with its timezone.

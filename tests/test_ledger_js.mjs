@@ -462,3 +462,19 @@ test("a plain failure draws the same box without the budget sub line", () => {
   assert.equal(box.children[1].textContent, "Error: 500 Internal Server Error");
   assert.equal(box.children.length, 2);                          // no `sub`
 });
+
+test("session status labels localize without changing filter values", () => {
+  const H = load();
+  assert.equal(H.sessionLanguage(["en-US"]), "en");
+  assert.equal(H.sessionLanguage(["de-DE"]), "de");
+  assert.equal(H.sessionLanguage(["fr"]), "de");
+  for (const [value, de, en] of [["aktiv", "Kürzlich aktiv", "Recently active"],
+    ["offen", "Inaktiv", "Inactive"], ["beendet", "Beendet", "Ended"]]) {
+    assert.equal(H.sessionStatus(value, "de"), de);
+    assert.equal(H.sessionStatus(value, "en"), en);
+    assert.ok(H.listUrl("sessions", { status: value }).includes("status=" + value));
+  }
+  assert.equal(H.sessionStatus(null, "en"), "—");
+  assert.match(H.sessionHelpText("en")[0][1], /600 seconds/);
+  assert.match(H.sessionHelpText("de")[0][1], /600 Sekunden/);
+});
