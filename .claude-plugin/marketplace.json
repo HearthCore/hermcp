@@ -11,7 +11,7 @@
       "name": "hermcp",
       "source": "./claude-plugin",
       "description": "Add a compact, read-only H.E.R.MCP status summary to the session context.",
-      "version": "0.2.8"
+      "version": "0.2.9"
     }
   ]
 }

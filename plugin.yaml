@@ -1,13 +1,14 @@
 name: hermcp
 label: H.E.R.MCP
 manifest_version: 1
-version: 0.2.8
+version: 0.2.9
 kind: standalone
-description: >
-  Remote MCP server exposing the Hermes control surface (config, sessions, models,
-  cron, kanban, ...) with per-key scopes. Registers the `hermes hermcp` CLI,
-  a setup skill and gateway observers; the server runs as a separate process
-  (`python -m hermcp serve`).
+description: >-
+  Connect MCP clients to your self-hosted Hermes agents with scoped access to
+  sessions, workstreams, and approvals. Invalid approval event selectors explain
+  which keys to use. The optional Hermes WebApp Ledger preview shows read-only
+  connection status; the standalone Ledger and its sign-in remain separate.
+homepage: https://github.com/HearthCore/hermcp#readme
 author: HearthCore
 platforms:
   - linux
