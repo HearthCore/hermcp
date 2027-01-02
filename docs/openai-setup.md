@@ -1,5 +1,9 @@
 # Connect H.E.R.MCP to OpenAI Dots and Codex
 
+**Start with your Dot.** Open [ChatGPT Dots](https://chatgpt.com/dots) in the workspace where you want to use Hermes. Create or select your Dot. This guide enables [MCP Events](https://developers.openai.com/plugins/build/mcp-events) so your Dot can follow a task and bring the result back to you. Your workspace must allow Dots, custom plugins and event-triggered tasks.
+
+**Codex or on-demand calls only?** Skip Dot setup, use the opt-out in step 1 and follow the on-demand path in step 4.
+
 Start with [H.E.R.MCP installed](../README.md#1-local-cli-setup), a working HTTPS hostname and permission to add a custom MCP server in ChatGPT. Replace `hermcp.example.com` with your hostname throughout.
 
 **Already using Pangolin, Cloudflare Tunnel or another reverse proxy?** Keep it. Choose how OpenAI should reach Hermes.
@@ -21,7 +25,13 @@ HERMCP_PORT=9230
 HERMCP_PUBLIC_URL=https://hermcp.example.com/mcp
 HERMCP_ALLOWED_HOSTS=127.0.0.1,localhost,hermcp.example.com
 HERMCP_OAUTH_DCR=1
+HERMCP_MCP_EVENTS=1
+HERMCP_INBOX_WATCHER=1
 ```
+
+**Dot updates are on in this example.** The server ships with MCP Events off. The watcher tracks runs and H.E.R.MCP sends signed updates for authorized subscriptions over outbound HTTPS. Both connection options use the same settings. No extra inbound callback route is needed.
+
+**Opt out** by setting `HERMCP_MCP_EVENTS=0` on a dedicated installation. Keep the watcher for inbox and status checks. On a shared installation, leave other clients’ settings intact and skip creating a Dot subscription.
 
 Run `hermes hermcp oauth status`. If uninitialized, run `hermes hermcp oauth init --client-id hermcp-openai` once and store the static secret privately. Version 0.2.9 needs this initialization even with dynamic client registration (DCR). Restart **hermcp.service** using `sudo systemctl restart hermcp.service` or `systemctl --user restart hermcp.service` for a user unit.
 
@@ -150,17 +160,35 @@ Leave the client running. For persistent use, supply these settings through a se
 2. Choose **Server URL** and enter `https://hermcp.example.com/mcp` for A, or **Tunnel** and select the OpenAI tunnel from step 3 for B.
 3. Select **OAuth** with **Dynamic Client Registration** when offered. Use scope `hermes` if asked. Leave static credentials empty for DCR. Review the warning, choose **Create as a plugin**, review the tools and install.
 4. When prompted, confirm your own HTTPS hostname and enter the **H.E.R.MCP API key** from step 1. Authorize and return to ChatGPT.
-5. For **Codex in the ChatGPT desktop app**, open **Plugins** in the same workspace and enable the plugin if available. The tunnel management plugin is separate.
 
-Start a new Dot or Codex conversation, select the plugin with `@` where available and try this read-only request.
+### Follow your first run with a Dot
 
-> Use H.E.R.MCP to read gateway status and list the profiles I can access. Report what you found. Do not start a run, change settings or restart services.
+Open your Dot in the same workspace and select H.E.R.MCP in the conversation. If prompted, connect the plugin and review its allowed actions. On mobile, use [your Dot’s profile → Customize → Plugins](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot). For an existing connection, use **Refresh tools** in the plugin settings after enabling events, then start a fresh conversation.
 
-Expect gateway status and the profiles allowed by your key. [Event subscriptions](mcp-events-slices.md) are optional and require separate client support.
+Both example keys include `chat` and `inbox`. Choose a profile served by the Hermes gateway and try this prompt. It starts one real run.
+
+> Use H.E.R.MCP to start a fresh Hermes session on the default profile. Ask it to draft a three-item release checklist without tools or file changes. Subscribe to completion or failure for this run only. Confirm whether the subscription succeeded. When it finishes, read back the result and send me the checklist or explain the failure. If you cannot subscribe, tell me and check the same run without starting another.
+
+**What to expect** · Your Dot should confirm the watch and report the outcome in the conversation. A run can finish before the subscription is ready. A direct result in that case confirms execution only. For longer projects, ask separately for supported approval or clarification notifications. Each decision still requires authorization.
+
+### On-demand calls and Codex
+
+In Codex in the ChatGPT desktop app, open **Plugins** in the same workspace and enable H.E.R.MCP if available. The tunnel management plugin is separate. In a new conversation, select H.E.R.MCP with `@` where available and try this request.
+
+> Use H.E.R.MCP to read gateway status and list the profiles I can access. Do not start a run or change settings.
 
 [Plugin creation](https://developers.openai.com/plugins/deploy/connect-chatgpt) · [OAuth and callbacks](https://developers.openai.com/plugins/build/auth/) · [Codex plugin availability](https://learn.chatgpt.com/docs/plugins)
 
 ## Troubleshooting
+
+<details>
+<summary>Tools work but your Dot gets no updates</summary>
+
+- **No Events section:** Check both flags in the effective service environment, restart H.E.R.MCP and refresh the plugin’s tools. See the [illustrated troubleshooting guide](troubleshooting.md#chatgpt--dots-tools-work-but-events-or-the-event-bridge-are-missing).
+- **Subscription refused:** Use the same key that started the run. Check `chat_send` returned `watch.registered=true`. The `hermes.run.settled` subscription needs that exact `profile` and `run_id`. A run watch alone does not subscribe your Dot.
+- **No notification:** Ask your Dot to check `events_delivery_status` and read `chat_run_status` for the same run. Check outbound HTTPS to the client’s callback. [Delivery and recovery](mcp-events-slices.md#delivery-health-and-recovery-267)
+
+</details>
 
 <details>
 <summary>Connection or login failed? Check the affected route</summary>

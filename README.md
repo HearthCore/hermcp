@@ -311,7 +311,7 @@ Do not log or publish secrets.
 
 ## Connect an AI client
 
-**OpenAI Dots and Codex** · [Connect with your existing HTTPS proxy or OpenAI Secure MCP Tunnel](docs/openai-setup.md). Choose Pangolin, Cloudflare Tunnel, Caddy or another proxy, then sign in with OAuth.
+**OpenAI Dots and Codex** · [Connect with your existing HTTPS proxy or OpenAI Secure MCP Tunnel](docs/openai-setup.md). The guide enables Dot updates by default and includes an opt-out for on-demand use. Choose Pangolin, Cloudflare Tunnel, Caddy or another proxy.
 
 The server runs Streamable HTTP MCP at `/mcp`. Use a securely published URL such as `https://mcp.example.com/mcp`, or `http://127.0.0.1:9230/mcp` locally.
 
