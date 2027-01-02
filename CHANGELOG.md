@@ -2,7 +2,7 @@
 
 Changes by release, newest first. Dates follow GitHub publication in UTC. For earlier milestones, see the [pre-0.2.0 history](docs/CHANGELOG-pre-0.2.0.md).
 
-[0.2.0–0.2.9 timeline](docs/release-notes-0.2.9.md#changes-since-020) · [Troubleshoot a delegated task](docs/release-notes-0.2.9.md#when-a-delegated-task-goes-quiet) · [Upgrade guidance](docs/release-notes-0.2.9.md#upgrading-from-an-earlier-02-release)
+[Highlights since 0.2.0](docs/release-notes-0.2.9.md#changes-since-020) · [Release timeline](docs/release-notes-0.2.9.md#release-timeline) · [Troubleshoot a delegated task](docs/release-notes-0.2.9.md#when-a-delegated-task-goes-quiet) · [Upgrade guidance](docs/release-notes-0.2.9.md#upgrading-from-an-earlier-02-release)
 
 ## [Unreleased]
 

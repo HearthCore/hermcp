@@ -1,25 +1,31 @@
-# H.E.R.MCP 0.2.9 — From delegating work to tracking the outcome
+# H.E.R.MCP 0.2.9 — Manage Hermes and your projects with OpenAI Dots
 
-A specialist takes your task, delegates a step and then goes quiet. Did the worker fail, ask a question or stop for approval? Did your client miss an update?
+**Let your Dot or another MCP agent run projects and manage your self-hosted Hermes installation from the conversation you already use.** Hermes does the work on your infrastructure. You control which profiles and tools the agent can access.
 
-Since 0.2.0, H.E.R.MCP has added ways to answer each question. You can inspect the run, find a pending decision, follow a delegated worker through its workstream and check delivery of supported events. Each read and decision stays within the permissions of your key.
+## Three ways to run a project
+
+Imagine you are preparing a release. You can ask your Dot to use all three workflows in one conversation.
+
+| Workflow | Try asking your Dot |
+|---|---|
+| **Named Bot Chats** keep an ongoing conversation with a specialist. Hermes resolves the current session by name each time. | “Pick up our release plan in the existing Release Bot chat. What did we leave open?” |
+| **Separate sessions** give a focused task its own conversation, much like delegating to a subagent. | “Start a fresh Hermes session to review the migration plan. Give me the three biggest risks.” |
+| **Native Hermes Kanban** keeps work visible across conversations. | “Create a card for each confirmed risk on our release board. Show me which cards are still blocked.” |
+
+A fresh session has its own conversation history. Starting one does not automatically create a parent–child relationship in Hermes. Link the run and its related cards to a workstream to track them together.
+
+## Manage the installation from chat
+
+Ask your agent to check gateway health, identify a repeatedly crashing plugin or inspect failed scheduled jobs. With the appropriate permissions, it can also change a schedule. Give a monitoring client read-only access and reserve changes for a separately scoped key.
 
 ## Changes since 0.2.0
 
-Dates are GitHub publication dates in UTC. The first release is included as a baseline.
+OpenAI Dots compatibility and scoped MCP access shipped in 0.2.0. The releases since then made it easier to follow work after you hand it off.
 
-| Released | Milestone | What changed for you |
-|---|---|---|
-| 24 Dec 2026 · [0.2.0](https://github.com/HearthCore/hermcp/releases/tag/v0.2.0) | **Delegate from your client** | Connect OpenAI Dots or another compatible MCP client with OAuth or a scoped key. Send work to Hermes and follow runs, sessions and direct workstream members through supported events. |
-| 27 Dec · [0.2.1](https://github.com/HearthCore/hermcp/releases/tag/v0.2.1) | **Keep configuration changes within scope** | Remote MCP setup became HTTP-only. Command-running configuration was locked down. Operators gained durable gateway recovery and update notifications, and workstreams retained evidence linking a run to its session. |
-| 27 Dec · [0.2.2](https://github.com/HearthCore/hermcp/releases/tag/v0.2.2) | **Unblock a waiting run** | Answer a clarification on the original run. Separately, an opt-in approval request lets an owner review a call that needs admin access. A clarification answer grants no approval. |
-| 27 Dec · [0.2.3](https://github.com/HearthCore/hermcp/releases/tag/v0.2.3) | **Review decisions in the browser** | Owners gained optional Hermes OIDC sign-in and a dedicated `/approvals` page. The mapped key still needs explicit permission to decide requests. |
-| 27 Dec · [0.2.4](https://github.com/HearthCore/hermcp/releases/tag/v0.2.4) | **See work in chat** | Clients with MCP Apps can display a read-only Workboard for ongoing work and a Ledger card for a quick summary. Other clients can still read the tool results. |
-| 28 Dec · [0.2.5](https://github.com/HearthCore/hermcp/releases/tag/v0.2.5) | **Restore sign-in and speed up discovery** | Configured browser sign-in started working on both standalone pages. `tools_list` stopped launching the CLI on every request, and diagnostics learned to recognize a gateway-hosted dashboard. |
-| 28 Dec · [0.2.6](https://github.com/HearthCore/hermcp/releases/tag/v0.2.6) | **Find the right tool and diagnose failures** | `hermes_guide` and MCP prompts help clients choose tools. Workboard gained health and failure information. Gateway checks flag repeated plugin crashes, and paused jobs no longer inflate failure counts. |
-| 29 Dec · [0.2.7](https://github.com/HearthCore/hermcp/releases/tag/v0.2.7) | **Trace a task through delegation** | Run results distinguish acceptance, execution and completion. Workstreams surface verified worker failures and approval waits. You can inspect session context, list open decisions and check event delivery. Failed reads no longer look like an empty queue. |
-| 1 Jan 2027 · [0.2.8](https://github.com/HearthCore/hermcp/releases/tag/v0.2.8) | **Understand session activity** | English and German labels explain when a session was active, where it started and which client was involved. |
-| 2 Jan · [0.2.9](https://github.com/HearthCore/hermcp/releases/tag/v0.2.9) | **Correct subscription errors** | Approval subscription errors now spell out the accepted identifiers. An optional WebApp tab also checks the standalone Ledger connection. |
+- **See when a delegated worker needs you.** Workstream updates can surface failures and approval waits from verified workers beneath linked runs and Kanban cards. Supported clients can receive signed notifications. Other clients can query status.
+- **Unblock work without handing over admin access.** Answer a clarification on the original run or route an eligible request to an authorized owner. Each approval requires its own decision.
+- **Know what actually finished.** Run outcomes distinguish acceptance, execution and completion. Delivery diagnostics help you tell a missed notification from a stalled task.
+- **Review work inside your client.** Clients with MCP Apps can display a read-only Workboard and Ledger card. Tool results remain available without those views.
 
 ## When a delegated task goes quiet
 
@@ -59,3 +65,20 @@ With the dashboard plugin enabled, sign in with access to the primary profile an
 The integrated preview was tested in a native Hermes WebApp, including refusal of anonymous access. Desktop transport and a packaged production deployment were not verified. The preview does not provide single sign-on to the standalone Ledger.
 
 [Architecture](https://github.com/HearthCore/hermcp/blob/main/docs/architecture.svg) · [Preview #290](https://github.com/HearthCore/hermcp/pull/290) · [Validation fix #289](https://github.com/HearthCore/hermcp/pull/289) · [Integration #291](https://github.com/HearthCore/hermcp/pull/291) · [All changes since 0.2.8](https://github.com/HearthCore/hermcp/compare/v0.2.8...v0.2.9)
+
+## Release timeline
+
+Dates are GitHub publication dates in UTC. The first release is included as a baseline.
+
+| Released | Milestone | What changed for you |
+|---|---|---|
+| 24 Dec 2026 · [0.2.0](https://github.com/HearthCore/hermcp/releases/tag/v0.2.0) | **Delegate from your client** | Connect OpenAI Dots or another compatible MCP client with OAuth or a scoped key. Send work to Hermes and follow runs, sessions and direct workstream members through supported events. |
+| 27 Dec · [0.2.1](https://github.com/HearthCore/hermcp/releases/tag/v0.2.1) | **Keep configuration changes within scope** | Remote MCP setup became HTTP-only. Command-running configuration was locked down. Operators gained durable gateway recovery and update notifications, and workstreams retained evidence linking a run to its session. |
+| 27 Dec · [0.2.2](https://github.com/HearthCore/hermcp/releases/tag/v0.2.2) | **Unblock a waiting run** | Answer a clarification on the original run. Separately, an opt-in approval request lets an owner review a call that needs admin access. A clarification answer grants no approval. |
+| 27 Dec · [0.2.3](https://github.com/HearthCore/hermcp/releases/tag/v0.2.3) | **Review decisions in the browser** | Owners gained optional Hermes OIDC sign-in and a dedicated `/approvals` page. The mapped key still needs explicit permission to decide requests. |
+| 27 Dec · [0.2.4](https://github.com/HearthCore/hermcp/releases/tag/v0.2.4) | **See work in chat** | Clients with MCP Apps can display a read-only Workboard for ongoing work and a Ledger card for a quick summary. Other clients can still read the tool results. |
+| 28 Dec · [0.2.5](https://github.com/HearthCore/hermcp/releases/tag/v0.2.5) | **Restore sign-in and speed up discovery** | Configured browser sign-in started working on both standalone pages. `tools_list` stopped launching the CLI on every request, and diagnostics learned to recognize a gateway-hosted dashboard. |
+| 28 Dec · [0.2.6](https://github.com/HearthCore/hermcp/releases/tag/v0.2.6) | **Find the right tool and diagnose failures** | `hermes_guide` and MCP prompts help clients choose tools. Workboard gained health and failure information. Gateway checks flag repeated plugin crashes, and paused jobs no longer inflate failure counts. |
+| 29 Dec · [0.2.7](https://github.com/HearthCore/hermcp/releases/tag/v0.2.7) | **Trace a task through delegation** | Run results distinguish acceptance, execution and completion. Workstreams surface verified worker failures and approval waits. You can inspect session context, list open decisions and check event delivery. Failed reads no longer look like an empty queue. |
+| 1 Jan 2027 · [0.2.8](https://github.com/HearthCore/hermcp/releases/tag/v0.2.8) | **Understand session activity** | English and German labels explain when a session was active, where it started and which client was involved. |
+| 2 Jan · [0.2.9](https://github.com/HearthCore/hermcp/releases/tag/v0.2.9) | **Correct subscription errors** | Approval subscription errors now spell out the accepted identifiers. An optional WebApp tab also checks the standalone Ledger connection. |

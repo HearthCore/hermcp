@@ -1,12 +1,19 @@
-# H.E.R.MCP — keep your Hermes agent within reach
+# H.E.R.MCP — Manage Hermes and your projects with OpenAI Dots or other MCP agents
 
 [![CI](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml/badge.svg)](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-0.2.9-green.svg)](CHANGELOG.md)
 
-**H.E.R.MCP (Hermes Environment Remote MCP)** connects your personal or specialist Hermes agents to MCP clients, without giving those clients direct shell access to the host. Ask from ChatGPT, your Dot, Claude, Codex or another compatible client; Hermes does the authorized work on your own infrastructure.
+**H.E.R.MCP (Hermes Environment Remote MCP)** lets your Dot, Claude, Codex or another MCP agent manage your self-hosted Hermes installation and coordinate ongoing projects. You choose which profiles, tools and actions each client can use. Hermes runs the work on your infrastructure.
 
-> **H.E.R.MCP 0.2.9.** Follow delegated work from the first request to the final result. See when a worker needs input, answer a clarification and check whether an event reached your client. [Release timeline since 0.2.0](docs/release-notes-0.2.9.md#changes-since-020) · [Upgrade guide](docs/release-notes-0.2.9.md#upgrading-from-an-earlier-02-release)
+| When you want to… | Ask your agent to… |
+|---|---|
+| Continue a long-running conversation | Resume a **Named Bot Chat** by name so your specialist can pick up where you left off. |
+| Get a second opinion | Start a **separate Hermes session** for a focused review and bring the findings back to your conversation. |
+| Coordinate a project over time | Break a milestone into **native Hermes Kanban** cards and follow each card as work progresses. |
+| Manage the installation | Check gateway health, inspect profiles and manage scheduled jobs within the permissions you grant. |
+
+> **H.E.R.MCP 0.2.9.** [What you can do with your Dot](docs/release-notes-0.2.9.md#three-ways-to-run-a-project) · [Highlights since 0.2.0](docs/release-notes-0.2.9.md#changes-since-020) · [Upgrade guide](docs/release-notes-0.2.9.md#upgrading-from-an-earlier-02-release)
 
 This independent community project has no affiliation with or endorsement from Nous Research or OpenAI.
 
@@ -20,13 +27,11 @@ This independent community project has no affiliation with or endorsement from N
 
 ## Why H.E.R.MCP?
 
-**Keep your self-hosted agents. Choose how you work with them.** H.E.R.MCP is the controlled collaboration layer between your existing Hermes installation and the human or AI clients you already use. It connects a personal assistant, coding agent or another Hermes instance to real ongoing work without moving the execution environment or handing the client unrestricted host access.
+Connect with a scoped key or OAuth. A read-only client can inspect the profiles you allow. A project coordinator can dispatch work if you grant the corresponding tools. Neither needs direct shell access.
 
 | What you want to do | How H.E.R.MCP helps |
 |---|---|
-| Coordinate ongoing work | Delegate through Bot Chats, runs and Kanban; follow the exact sessions and workstreams. |
 | Stay informed without constant polling | Start with the compact `ledger` digest; receive supported native events or query status on demand. |
-| Collaborate from the client you prefer | Connect any compatible MCP client, including OpenAI Dots, Claude or Codex; voice is supplied by the client. |
 | Keep control of access | Use scoped keys or OAuth, optional Hermes OIDC sign-in, explicit approval permissions and auditable results. |
 | Avoid a huge initial tool catalog | Discover and describe the relevant tools only when needed. |
 
