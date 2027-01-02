@@ -661,3 +661,23 @@ who started it. The source is the stored Hermes origin, not a runtime host. List
 Hermes' latest trusted activity or stored message, falling back to the start time; session detail uses
 the stored activity timestamp, which can be absent. The session peek and detail show the existing
 absolute timestamp with its timezone.
+
+## Native Hermes WebApp preview (bounded)
+
+An enabled H.E.R.MCP dashboard plugin can expose a **Ledger preview** tab
+(`/hermcp-ledger`) using Hermes' dashboard Plugin SDK 1.1.0, as found in stock
+Hermes v1.1.2 (`d8778557d325`). On opening or manually refreshing the tab the
+host's authenticated, same-origin `authedFetch` reads only
+`/api/plugins/hermcp/ledger` and, if published, `/api/plugins/hermcp/ledger/projections`.
+Existing principal and primary-profile checks, the peer-uid bridge, and the
+standalone opt-in `HERMCP_LEDGER=1` are unchanged. The tab does not expose
+additional Ledger data, mint a browser session, use browser-stored credentials,
+or imply that the caller is an admin. Denial, a missing bridge, and malformed
+responses display an unavailable or denied state rather than invented counts.
+
+This is only the native **connection/status preview**, not the standalone Ledger
+embedded with single sign-on. Use the existing standalone Ledger URL and login
+for session details and other views. Hosted plugin isolation without a typed
+principal remains refused; the Desktop plugin's own authenticated transport and
+the complete native Ledger session handoff are separate, still unverified work
+under [#207](https://github.com/HearthCore/hermcp/issues/207).

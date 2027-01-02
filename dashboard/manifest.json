@@ -1,6 +1,12 @@
 {
   "name": "hermcp",
-  "title": "Ledger",
-  "description": "Read-only Ledger status in the Hermes dashboard. Asks the standalone hermcp over a peer-uid-verified socket and refuses when it cannot.",
+  "label": "Ledger preview",
+  "description": "Read-only preview of the standalone Ledger connection. No browser-session handoff.",
+  "icon": "Activity",
+  "tab": {
+    "path": "/hermcp-ledger",
+    "position": "end"
+  },
+  "entry": "ledger-preview.js",
   "api": "plugin_api.py"
 }
