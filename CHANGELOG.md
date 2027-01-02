@@ -1,20 +1,20 @@
 # Changelog
 
-H.E.R.MCP's user-visible milestones, grouped by the week they **landed** in the project (not time spent developing). Merge dates are based on GitHub pull requests; the first public baseline is identified by its commit. No release date is assigned until a release is tagged.
-
-For the original detailed chronology, fixes, tests and commit-level links, see the preserved [pre-0.2.0 change history](docs/CHANGELOG-pre-0.2.0.md). This summary does not remove that information.
+Changes by release, newest first. For earlier milestones, see the [pre-0.2.0 history](docs/CHANGELOG-pre-0.2.0.md).
 
 ## [Unreleased]
 
-## [0.2.9]
+## [0.2.9] - 2027-01-02
+
+[Release notes and upgrade guidance](docs/release-notes-0.2.9.md) · [Compare with 0.2.8](https://github.com/HearthCore/hermcp/compare/v0.2.8...v0.2.9)
 
 ### Added
 
-- An enabled Hermes WebApp dashboard plugin can show a read-only Ledger connection/status preview using existing access checks, without a standalone Ledger browser-session handoff ([#290](https://github.com/HearthCore/hermcp/pull/290), [#291](https://github.com/HearthCore/hermcp/pull/291)).
+- **Check the Ledger connection in Hermes WebApp.** Open [Ledger preview](docs/ledger.md#native-hermes-webapp-preview-bounded) to see availability, the time window and whether the session registry is connected. The optional tab uses your existing dashboard access. Session details and sign-in stay in the standalone Ledger. [#290](https://github.com/HearthCore/hermcp/pull/290) · [#291](https://github.com/HearthCore/hermcp/pull/291)
 
 ### Fixed
 
-- Invalid flat approval event selectors name the accepted key alternatives in the validation error without changing permissions or subscription identity ([#262](https://github.com/HearthCore/hermcp/issues/262)).
+- **Know how to correct a rejected approval subscription.** Errors for flat requests now show which identifiers to send. Use `approval_id` alone or pair `profile` with `session_id`. Valid subscriptions and permissions are unchanged. [Examples](docs/mcp-events-slices.md#approval-subscription-examples) · [#262](https://github.com/HearthCore/hermcp/issues/262) · [#289](https://github.com/HearthCore/hermcp/pull/289)
 
 ## [0.2.8]
 

@@ -10,6 +10,8 @@ The MCP `gateway` tool uses complete lines from one snapshot of up to 512 KiB of
 could not be read consistently. Request `provenance: true` on `ledger` for the `plugin_host_evidence` note.
 Confirmed crash loops degrade an otherwise healthy gateway and Ledger verdict. A down verdict stays down.
 
+[Checking connectivity from Hermes WebApp? Jump to Ledger preview.](#native-hermes-webapp-preview-bounded)
+
 Five pages share one shell and one stylesheet:
 
 | Route | What it is |
@@ -664,20 +666,23 @@ absolute timestamp with its timezone.
 
 ## Native Hermes WebApp preview (bounded)
 
-An enabled H.E.R.MCP dashboard plugin can expose a **Ledger preview** tab
-(`/hermcp-ledger`) using Hermes' dashboard Plugin SDK 1.1.0, as found in stock
-Hermes v1.1.2 (`d8778557d325`). On opening or manually refreshing the tab the
-host's authenticated, same-origin `authedFetch` reads only
-`/api/plugins/hermcp/ledger` and, if published, `/api/plugins/hermcp/ledger/projections`.
-Existing principal and primary-profile checks, the peer-uid bridge, and the
-standalone opt-in `HERMCP_LEDGER=1` are unchanged. The tab does not expose
-additional Ledger data, mint a browser session, use browser-stored credentials,
-or imply that the caller is an admin. Denial, a missing bridge, and malformed
-responses display an unavailable or denied state rather than invented counts.
+Use **Ledger preview** to check connectivity from Hermes WebApp. To read session details, open the standalone Ledger separately. To get a summary inside an MCP client, call `ledger`. The digest works without the web UI.
 
-This is only the native **connection/status preview**, not the standalone Ledger
-embedded with single sign-on. Use the existing standalone Ledger URL and login
-for session details and other views. Hosted plugin isolation without a typed
-principal remains refused; the Desktop plugin's own authenticated transport and
-the complete native Ledger session handoff are separate, still unverified work
-under [#207](https://github.com/HearthCore/hermcp/issues/207).
+### Check the connection
+
+1. Confirm the operator has enabled the `hermcp` dashboard plugin and the standalone H.E.R.MCP service is running with `HERMCP_LEDGER=1`. Review [access settings](#two-auth-modes) before enabling the browser UI.
+2. Sign in to Hermes WebApp with access to the primary profile. Open **Ledger preview** (`/hermcp-ledger`). The tab checks automatically on open.
+3. Select **Refresh status** to check again. **Available** means the service answered. **Window (hours)** is the configured lookback period. **Session registry bound** reports whether the registry is connected, regardless of how many sessions are active.
+
+### If the preview cannot load
+
+| What you see | What to check |
+|---|---|
+| No tab or unsupported SDK | Check that Hermes loaded the dashboard plugin and supports authenticated plugin requests. The reference host was Hermes v1.1.2 with dashboard Plugin SDK 1.1.0. |
+| Identity denied | Check the WebApp sign-in and primary profile. A secondary profile or a hosted admission flag alone cannot authorize this read. Keep isolation enabled. |
+| No standalone Ledger published | The status response reported no published Ledger. Ask the operator to confirm that the optional Ledger is enabled. |
+| Bridge unavailable | Check that H.E.R.MCP is running with the Ledger enabled and that the gateway can reach its owner-only local Unix socket. A disabled Ledger may have no socket. Failed requests and malformed replies also show this state. |
+
+The host uses authenticated same-origin requests to `/api/plugins/hermcp/ledger` and, only when published, `/api/plugins/hermcp/ledger/projections`. The [native bridge](native-ledger-bridge.md) forwards no login tickets and creates no browser sessions. The tab exposes no session contents, approval controls or additional privileges.
+
+The WebApp integration was exercised with a native host. The Desktop plugin's authenticated transport remains unverified. A full session handoff is outside this preview. See [#207](https://github.com/HearthCore/hermcp/issues/207).

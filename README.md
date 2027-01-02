@@ -6,7 +6,9 @@
 
 **H.E.R.MCP (Hermes Environment Remote MCP)** connects your personal or specialist Hermes agents to MCP clients, without giving those clients direct shell access to the host. Ask from ChatGPT, your Dot, Claude, Codex or another compatible client; Hermes does the authorized work on your own infrastructure.
 
-> **H.E.R.MCP 0.2.9.** The current interfaces and limitations are documented below. This is an independent community project, not affiliated with or endorsed by Nous Research or OpenAI.
+> **H.E.R.MCP 0.2.9.** Check the Ledger connection in Hermes WebApp and see which IDs a rejected approval subscription needs. [What changed and how to upgrade](docs/release-notes-0.2.9.md)
+
+This independent community project has no affiliation with or endorsement from Nous Research or OpenAI.
 
 <p align="center">
   <img src="docs/architecture.svg" alt="H.E.R.MCP architecture: client, optional TLS proxy, and self-hosted Hermes trust boundaries, scoped authorization, execution and native event return paths" width="900">
@@ -355,7 +357,7 @@ Start with the guide that fits what you need.
 | Connect a client safely | [OAuth / OIDC](docs/oauth.md) · [Keys and scopes](docs/keys-and-scopes.md) |
 | Work with agents, sessions and Kanban | [Inbox and runs](docs/inbox-and-runs.md) · [Result contract](docs/result-contract.md) · [Session inspection](docs/session-inspection.md) · [Open decisions](docs/decisions.md) · [Client sessions](docs/client-sessions.md) · [Approvals](docs/approvals.md) · [Clarification controls](docs/clarify-controls.md) · [Ledger card](docs/ledger-card.md) · [Workboard](docs/workboard.md) |
 | Subscribe to native events | [MCP Events contract](docs/mcp-events-slices.md) · [Inbox and runs](docs/inbox-and-runs.md) |
-| Understand the Ledger | [Tool surface and Ledger digest](docs/tool-surface.md) · [Optional experimental web UI](#ledger-web-ui-optional-experimental) |
+| Understand the Ledger | [Choose a view](#which-ledger-view-should-i-use) · [Ledger digest](docs/tool-surface.md) · [Preview troubleshooting](docs/ledger.md#native-hermes-webapp-preview-bounded) |
 | Discover exact tools | [Tool surface](docs/tool-surface.md) · [Schemas](docs/tools.html) |
 | Find every technical detail | [Extended README and documentation index](docs/README-extended.md) |
 | Develop and contribute | [Development](docs/development.md) · [Design contract](docs/DESIGN.md) · [Contributing](CONTRIBUTING.md) |
@@ -373,9 +375,20 @@ The status interface is smaller: `hermes_status` is replaced by `ledger`; `herme
 - [ ] Further image-attachment and group-chat exploration ([#178](https://github.com/HearthCore/hermcp/issues/178), [#147](https://github.com/HearthCore/hermcp/issues/147))
 - [ ] Dot Voice Panel feasibility first ([#180](https://github.com/HearthCore/hermcp/issues/180))
 
-See [CHANGELOG.md](CHANGELOG.md) for dated development milestones and the [release review checklist](docs/release-0.2.0.md) for pending acceptance.
+See the [changelog](CHANGELOG.md) for shipped features and fixes.
 
 ## Experimental UI & extras
+
+### Which Ledger view should I use?
+
+| I want to… | Open |
+|---|---|
+| Find out what needs attention in any MCP client | The scoped `ledger` text digest. No browser setup required. |
+| See a visual summary in a client with MCP Apps | The [Ledger card](docs/ledger-card.md) for the digest or [Workboard](docs/workboard.md) for work in progress. Both are read-only and respect key permissions. |
+| Check whether Hermes WebApp can reach the Ledger | [Ledger preview](docs/ledger.md#native-hermes-webapp-preview-bounded) → **Refresh status**. The optional tab shows connection facts only. |
+| Inspect session history, runs or cron jobs in a browser | The [standalone Ledger](#ledger-web-ui-optional-experimental) with its own access settings. |
+
+The native preview cannot sign you into the standalone Ledger. A notification never authorizes an action. Each [approval decision](docs/approvals.md) requires separate permission.
 
 ### Ledger web UI (optional, experimental)
 
@@ -396,7 +409,7 @@ These screenshots show the existing UI, not a redesigned or production-ready int
 
 </details>
 
-A future Hermes Desktop/Webapp integration could offer a protected Ledger tab, or present the same scoped data in the host application's native design. This is a direction for future exploration, not a shipped feature or a dependency of the current MCP release. See the [Desktop/Dot integration roadmap (#180)](https://github.com/HearthCore/hermcp/issues/180).
+The WebApp preview was exercised with authenticated requests. Desktop transport remains unverified. [Integration status](docs/native-ledger-bridge.md)
 
 ## Contributing and license
 
