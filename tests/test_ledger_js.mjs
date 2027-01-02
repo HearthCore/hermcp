@@ -478,3 +478,145 @@ test("session status labels localize without changing filter values", () => {
   assert.match(H.sessionHelpText("en")[0][1], /600 seconds/);
   assert.match(H.sessionHelpText("de")[0][1], /600 Sekunden/);
 });
+
+const PREVIEW_SOURCE = readFileSync(path.join(import.meta.dirname, "..", "dashboard", "ledger-preview.js"), "utf8");
+
+function previewHarness(authedFetch) {
+  const values = [];
+  let index = 0;
+  let effect;
+  let Component;
+  let name;
+  let cleanup;
+  const React = {
+    createElement(tag, props, ...children) { return { tag, props, children }; },
+    useState(initial) {
+      const current = index++;
+      if (!(current in values)) values[current] = initial;
+      return [values[current], (next) => {
+        values[current] = typeof next === "function" ? next(values[current]) : next;
+      }];
+    },
+    useEffect(fn) { effect = fn; },
+  };
+  const sandbox = { window: {
+    __HERMES_PLUGIN_SDK__: { React, authedFetch },
+    __HERMES_PLUGINS__: { register(n, c) { name = n; Component = c; } },
+  }, AbortController };
+  vm.runInNewContext(PREVIEW_SOURCE, sandbox);
+  function render() { index = 0; return Component(); }
+  function mount() { render(); cleanup = effect(); }
+  return { name, render, mount, unmount: () => cleanup(), values };
+}
+
+function previewText(tree) {
+  if (typeof tree === "string") return tree;
+  return (tree?.children || []).map(previewText).join(" ");
+}
+
+function response(status, data) {
+  return { status, ok: status >= 200 && status < 300, json: async () => data };
+}
+
+const flushPreview = () => new Promise(setImmediate);
+
+test("native Ledger preview registers and reads only its two SDK-authenticated GETs", async () => {
+  const calls = [];
+  const preview = previewHarness(async (url, opts) => {
+    calls.push([url, opts]);
+    return calls.length === 1
+      ? response(200, { enabled: true, authoritative: "standalone" })
+      : response(200, { window_hours: 24, sessions_bound: true, unexpected: "not rendered" });
+  });
+  assert.equal(preview.name, "hermcp");
+  preview.mount();
+  await flushPreview();
+  assert.deepEqual(calls.map(([url]) => url), [
+    "/api/plugins/hermcp/ledger", "/api/plugins/hermcp/ledger/projections",
+  ]);
+  assert.ok(calls.every(([, opts]) => opts.method === "GET" && opts.cache === "no-store"));
+  assert.equal(calls[0][1].signal, calls[1][1].signal);
+  const body = previewText(preview.render());
+  assert.match(body, /Available/);
+  assert.match(body, /24/);
+  assert.match(body, /Session registry bound Yes/);
+  assert.doesNotMatch(body, /not rendered/);
+  preview.unmount();
+});
+
+test("native Ledger preview never reads projections when unavailable or unpublished", async () => {
+  for (const [status, payload, expected] of [
+    [401, { detail: "private" }, /permitted identity/],
+    [403, { detail: "private" }, /permitted identity/],
+    [404, { detail: "private" }, /unavailable/],
+    [503, { detail: "private" }, /unavailable/],
+    [200, { enabled: false, authoritative: "standalone" }, /currently published/],
+    [200, { enabled: "yes", authoritative: "standalone" }, /unavailable/],
+  ]) {
+    let calls = 0;
+    const preview = previewHarness(async () => { calls++; return response(status, payload); });
+    preview.mount();
+    await flushPreview();
+    assert.equal(calls, 1);
+    const body = previewText(preview.render());
+    assert.match(body, expected);
+    assert.doesNotMatch(body, /private|Session registry bound/);
+    preview.unmount();
+  }
+});
+
+test("native Ledger preview rejects a refused or malformed projection", async () => {
+  for (const [status, payload, expected] of [
+    [401, { detail: "private" }, /permitted identity/],
+    [403, { detail: "private" }, /permitted identity/],
+    [503, { detail: "private" }, /unavailable/],
+    [200, { window_hours: "24", sessions_bound: true }, /unavailable/],
+    [200, { window_hours: 24, sessions_bound: "yes" }, /unavailable/],
+    [200, { window_hours: -1, sessions_bound: true }, /unavailable/],
+  ]) {
+    let calls = 0;
+    const preview = previewHarness(async () => ++calls === 1
+      ? response(200, { enabled: true, authoritative: "standalone" })
+      : response(status, payload));
+    preview.mount();
+    await flushPreview();
+    assert.equal(calls, 2);
+    const body = previewText(preview.render());
+    assert.match(body, expected);
+    assert.doesNotMatch(body, /private|Window \(hours\)/);
+    preview.unmount();
+  }
+});
+
+test("native Ledger preview has no authentication fallback without the host SDK fetch", async () => {
+  const preview = previewHarness(undefined);
+  preview.mount();
+  await flushPreview();
+  assert.match(previewText(preview.render()), /SDK does not support/);
+  preview.unmount();
+});
+
+test("a native Ledger request cannot publish stale state after unmount", async () => {
+  let complete;
+  let seenSignal;
+  const preview = previewHarness((_url, opts) => {
+    seenSignal = opts.signal;
+    return new Promise((resolve) => { complete = resolve; });
+  });
+  preview.mount();
+  preview.unmount();
+  assert.equal(seenSignal.aborted, true);
+  complete(response(200, { enabled: false, authoritative: "standalone" }));
+  await flushPreview();
+  assert.equal(preview.values[0].kind, "loading");
+});
+
+test("native Ledger preview reports network failure without leaking its details", async () => {
+  const preview = previewHarness(async () => { throw new Error("private diagnostic"); });
+  preview.mount();
+  await flushPreview();
+  const body = previewText(preview.render());
+  assert.match(body, /unavailable/);
+  assert.doesNotMatch(body, /private diagnostic/);
+  preview.unmount();
+});

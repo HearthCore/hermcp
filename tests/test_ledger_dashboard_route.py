@@ -319,3 +319,42 @@ def test_the_manifest_declares_no_invented_keys(mounted):
     _client, plugin, _app = mounted
     manifest = json.loads((Path(plugin["_dir"]) / "manifest.json").read_text())
     assert "api_routes" not in manifest, "invented keys are not part of the manifest schema"
+
+
+def test_native_preview_tab_is_discovered_with_a_real_entry(mounted):
+    _client, plugin, _app = mounted
+    assert plugin["label"] == "Ledger preview"
+    assert plugin["tab"]["path"] == "/hermcp-ledger"
+    assert plugin["entry"] == "ledger-preview.js"
+    assert (Path(plugin["_dir"]) / plugin["entry"]).is_file()
+    assert plugin["has_api"]
+
+
+def test_native_preview_reads_the_published_bridge(mounted, monkeypatch):
+    """Use the real mounted API and real peer-uid-checked socket for both preview reads."""
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+
+    from hermcp import ledger_bridge as bridge
+    from hermcp.settings import data_dir
+
+    client, _plugin, app = mounted
+    # Keep the actual AF_UNIX path below its platform limit even on deep CI scratch dirs.
+    with TemporaryDirectory(prefix="hp", dir="/tmp") as home:
+        monkeypatch.setenv("HERMES_HOME", home)
+        _as_principal(app, native_grant())
+        bridge.stop()
+        bridge.publish(SimpleNamespace(ledger_window_hours=24), SimpleNamespace(tools={}))
+        try:
+            assert bridge.start(data_dir(Path(home))) is not None
+            status = client.get(LEDGER)
+            assert status.status_code == 200
+            assert status.json() == {"enabled": True, "authoritative": "standalone"}
+            projections = client.get(LEDGER + "/projections")
+            assert projections.status_code == 200
+            assert projections.json() == {"window_hours": 24, "sessions_bound": True}
+        finally:
+            bridge.stop()
+            bridge.unpublish()
+        # Real publisher shutdown is a refusal, not an apparently healthy or empty preview.
+        assert client.get(LEDGER).status_code == 503

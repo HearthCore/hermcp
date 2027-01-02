@@ -6,6 +6,10 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+### Fixed
+
+- Invalid flat approval event selectors name the accepted key alternatives in the validation error without changing permissions or subscription identity ([#262](https://github.com/HearthCore/hermcp/issues/262)).
+
 ## [0.2.8]
 
 ### Changed
