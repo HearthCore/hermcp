@@ -1,12 +1,21 @@
-# H.E.R.MCP — keep your Hermes agent within reach
+# H.E.R.MCP — Manage Hermes and your projects with OpenAI Dots or other MCP agents
 
 [![CI](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml/badge.svg)](https://github.com/HearthCore/hermcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-0.2.9-green.svg)](CHANGELOG.md)
 
-**H.E.R.MCP (Hermes Environment Remote MCP)** connects your personal or specialist Hermes agents to MCP clients, without giving those clients direct shell access to the host. Ask from ChatGPT, your Dot, Claude, Codex or another compatible client; Hermes does the authorized work on your own infrastructure.
+**H.E.R.MCP (Hermes Environment Remote MCP)** lets your Dot, Claude, Codex or another MCP agent manage your self-hosted Hermes installation and coordinate ongoing projects. You choose which profiles, tools and actions each client can use. Hermes runs the work on your infrastructure.
 
-> **H.E.R.MCP 0.2.9.** The current interfaces and limitations are documented below. This is an independent community project, not affiliated with or endorsed by Nous Research or OpenAI.
+| When you want to… | Ask your agent to… |
+|---|---|
+| Continue a long-running conversation | Resume a **Named Bot Chat** by name so your specialist can pick up where you left off. |
+| Get a second opinion | Start a **separate Hermes session** for a focused review and bring the findings back to your conversation. |
+| Coordinate a project over time | Break a milestone into **native Hermes Kanban** cards and follow each card as work progresses. |
+| Manage the installation | Check gateway health, inspect profiles and manage scheduled jobs within the permissions you grant. |
+
+> **H.E.R.MCP 0.2.9.** [What you can do with your Dot](docs/release-notes-0.2.9.md#three-ways-to-run-a-project) · [Highlights since 0.2.0](docs/release-notes-0.2.9.md#changes-since-020) · [Upgrade guide](docs/release-notes-0.2.9.md#upgrading-from-an-earlier-02-release)
+
+This independent community project has no affiliation with or endorsement from Nous Research or OpenAI.
 
 <p align="center">
   <img src="docs/architecture.svg" alt="H.E.R.MCP architecture: client, optional TLS proxy, and self-hosted Hermes trust boundaries, scoped authorization, execution and native event return paths" width="900">
@@ -18,13 +27,11 @@
 
 ## Why H.E.R.MCP?
 
-**Keep your self-hosted agents. Choose how you work with them.** H.E.R.MCP is the controlled collaboration layer between your existing Hermes installation and the human or AI clients you already use. It connects a personal assistant, coding agent or another Hermes instance to real ongoing work without moving the execution environment or handing the client unrestricted host access.
+Connect with a scoped key or OAuth. A read-only client can inspect the profiles you allow. A project coordinator can dispatch work if you grant the corresponding tools. Neither needs direct shell access.
 
 | What you want to do | How H.E.R.MCP helps |
 |---|---|
-| Coordinate ongoing work | Delegate through Bot Chats, runs and Kanban; follow the exact sessions and workstreams. |
 | Stay informed without constant polling | Start with the compact `ledger` digest; receive supported native events or query status on demand. |
-| Collaborate from the client you prefer | Connect any compatible MCP client, including OpenAI Dots, Claude or Codex; voice is supplied by the client. |
 | Keep control of access | Use scoped keys or OAuth, optional Hermes OIDC sign-in, explicit approval permissions and auditable results. |
 | Avoid a huge initial tool catalog | Discover and describe the relevant tools only when needed. |
 
@@ -167,7 +174,7 @@ Delegation uses the chat and Kanban tools, not a separate delegation toolset. Ch
 | Key profile | Access | Scope |
 |---|---|---|
 | **Global admin** | Admin | All agents and toolsets; trusted owners only |
-| **Read-only monitoring** | Read | Status, sessions, cron and Kanban; expires after 30 days |
+| **Read-only monitoring** | Read | Status, sessions, cron and Kanban |
 | **Specific agent** | Write | One agent's chat, Kanban, sessions and status |
 
 <details>
@@ -180,7 +187,7 @@ hermes hermcp keys create --name owner-admin --access admin \
 
 # Read-only monitoring
 hermes hermcp keys create --name monitoring --access read \
-  --toolsets status,sessions,cron,kanban --expires 30d
+  --toolsets status,sessions,cron,kanban
 
 # One strictly bound agent (replace researcher with your agent)
 hermes hermcp keys create --name researcher-assistant --access write \
@@ -197,7 +204,7 @@ hermes hermcp keys create --name researcher-assistant --access write \
 | `--profile` / `--profiles` | One strictly bound agent / allowed agent list |
 | `--toolsets` | Allowed toolsets; omitted toolsets are excluded |
 | `--deny-tools` | Explicitly blocked individual tools (overrides the allowlist) |
-| `--expires` | Optional expiry, e.g. `30d` |
+| `--expires` | No expiry by default. Append `--expires 30d` for a 30-day key. |
 
 > Even global admin does not automatically grant approval access, secret writes, dangerous actions, inbox event injection or permanent approval decisions. These require explicit opt-ins; permanent decisions also require admin access. OAuth inherits the selected key's scopes.
 
@@ -227,6 +234,8 @@ Scope changes keep the existing token valid. Lists passed to `keys scopes` repla
 [Full key and scope reference](docs/keys-and-scopes.md) · [Profile-bound policy](docs/profile-bound-keys.md) · [CLI reference](docs/cli.md)
 
 ### 3. Remote access on your existing Hermes hostname
+
+For a private OpenAI connection, follow the [Secure MCP Tunnel guide](docs/openai-setup.md) instead of publishing the MCP route.
 
 Use your existing trusted HTTPS reverse proxy. Where you already publish Hermes Webapp, **prefer the same hostname** with a separate path-routed MCP backend. You do not need a new domain or a second Hermes instance.
 
@@ -302,6 +311,8 @@ Do not log or publish secrets.
 
 ## Connect an AI client
 
+**OpenAI Dots and Codex** · [Connect with your existing HTTPS proxy or OpenAI Secure MCP Tunnel](docs/openai-setup.md). The guide enables Dot updates by default and includes an opt-out for on-demand use. Choose Pangolin, Cloudflare Tunnel, Caddy or another proxy.
+
 The server runs Streamable HTTP MCP at `/mcp`. Use a securely published URL such as `https://mcp.example.com/mcp`, or `http://127.0.0.1:9230/mcp` locally.
 
 | Client / use case | Connection |
@@ -355,7 +366,7 @@ Start with the guide that fits what you need.
 | Connect a client safely | [OAuth / OIDC](docs/oauth.md) · [Keys and scopes](docs/keys-and-scopes.md) |
 | Work with agents, sessions and Kanban | [Inbox and runs](docs/inbox-and-runs.md) · [Result contract](docs/result-contract.md) · [Session inspection](docs/session-inspection.md) · [Open decisions](docs/decisions.md) · [Client sessions](docs/client-sessions.md) · [Approvals](docs/approvals.md) · [Clarification controls](docs/clarify-controls.md) · [Ledger card](docs/ledger-card.md) · [Workboard](docs/workboard.md) |
 | Subscribe to native events | [MCP Events contract](docs/mcp-events-slices.md) · [Inbox and runs](docs/inbox-and-runs.md) |
-| Understand the Ledger | [Tool surface and Ledger digest](docs/tool-surface.md) · [Optional experimental web UI](#ledger-web-ui-optional-experimental) |
+| Understand the Ledger | [Choose a view](#which-ledger-view-should-i-use) · [Ledger digest](docs/tool-surface.md) · [Preview troubleshooting](docs/ledger.md#native-hermes-webapp-preview-bounded) |
 | Discover exact tools | [Tool surface](docs/tool-surface.md) · [Schemas](docs/tools.html) |
 | Find every technical detail | [Extended README and documentation index](docs/README-extended.md) |
 | Develop and contribute | [Development](docs/development.md) · [Design contract](docs/DESIGN.md) · [Contributing](CONTRIBUTING.md) |
@@ -373,9 +384,20 @@ The status interface is smaller: `hermes_status` is replaced by `ledger`; `herme
 - [ ] Further image-attachment and group-chat exploration ([#178](https://github.com/HearthCore/hermcp/issues/178), [#147](https://github.com/HearthCore/hermcp/issues/147))
 - [ ] Dot Voice Panel feasibility first ([#180](https://github.com/HearthCore/hermcp/issues/180))
 
-See [CHANGELOG.md](CHANGELOG.md) for dated development milestones and the [release review checklist](docs/release-0.2.0.md) for pending acceptance.
+See the [changelog](CHANGELOG.md) for shipped features and fixes.
 
 ## Experimental UI & extras
+
+### Which Ledger view should I use?
+
+| I want to… | Open |
+|---|---|
+| Find out what needs attention in any MCP client | The scoped `ledger` text digest. No browser setup required. |
+| See a visual summary in a client with MCP Apps | The [Ledger card](docs/ledger-card.md) for the digest or [Workboard](docs/workboard.md) for work in progress. Both are read-only and respect key permissions. |
+| Check whether Hermes WebApp can reach the Ledger | [Ledger preview](docs/ledger.md#native-hermes-webapp-preview-bounded) → **Refresh status**. The optional tab shows connection facts only. |
+| Inspect session history, runs or cron jobs in a browser | The [standalone Ledger](#ledger-web-ui-optional-experimental) with its own access settings. |
+
+The native preview cannot sign you into the standalone Ledger. A notification never authorizes an action. Each [approval decision](docs/approvals.md) requires separate permission.
 
 ### Ledger web UI (optional, experimental)
 
@@ -396,7 +418,7 @@ These screenshots show the existing UI, not a redesigned or production-ready int
 
 </details>
 
-A future Hermes Desktop/Webapp integration could offer a protected Ledger tab, or present the same scoped data in the host application's native design. This is a direction for future exploration, not a shipped feature or a dependency of the current MCP release. See the [Desktop/Dot integration roadmap (#180)](https://github.com/HearthCore/hermcp/issues/180).
+The WebApp preview was exercised with authenticated requests. Desktop transport remains unverified. [Integration status](docs/native-ledger-bridge.md)
 
 ## Contributing and license
 

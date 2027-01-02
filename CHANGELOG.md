@@ -1,28 +1,30 @@
 # Changelog
 
-H.E.R.MCP's user-visible milestones, grouped by the week they **landed** in the project (not time spent developing). Merge dates are based on GitHub pull requests; the first public baseline is identified by its commit. No release date is assigned until a release is tagged.
+Changes by release, newest first. Dates follow GitHub publication in UTC. For earlier milestones, see the [pre-0.2.0 history](docs/CHANGELOG-pre-0.2.0.md).
 
-For the original detailed chronology, fixes, tests and commit-level links, see the preserved [pre-0.2.0 change history](docs/CHANGELOG-pre-0.2.0.md). This summary does not remove that information.
+[Highlights since 0.2.0](docs/release-notes-0.2.9.md#changes-since-020) · [Release timeline](docs/release-notes-0.2.9.md#release-timeline) · [Troubleshoot a delegated task](docs/release-notes-0.2.9.md#when-a-delegated-task-goes-quiet) · [Upgrade guidance](docs/release-notes-0.2.9.md#upgrading-from-an-earlier-02-release)
 
 ## [Unreleased]
 
-## [0.2.9]
+## [0.2.9] - 2027-01-02
+
+[Release notes and upgrade guidance](docs/release-notes-0.2.9.md) · [Compare with 0.2.8](https://github.com/HearthCore/hermcp/compare/v0.2.8...v0.2.9)
 
 ### Added
 
-- An enabled Hermes WebApp dashboard plugin can show a read-only Ledger connection/status preview using existing access checks, without a standalone Ledger browser-session handoff ([#290](https://github.com/HearthCore/hermcp/pull/290), [#291](https://github.com/HearthCore/hermcp/pull/291)).
+- **Check the Ledger connection in Hermes WebApp.** Open [Ledger preview](docs/ledger.md#native-hermes-webapp-preview-bounded) to see availability, the time window and whether the session registry is connected. The optional tab uses your existing dashboard access. Session details and sign-in stay in the standalone Ledger. [#290](https://github.com/HearthCore/hermcp/pull/290) · [#291](https://github.com/HearthCore/hermcp/pull/291)
 
 ### Fixed
 
-- Invalid flat approval event selectors name the accepted key alternatives in the validation error without changing permissions or subscription identity ([#262](https://github.com/HearthCore/hermcp/issues/262)).
+- **Know how to correct a rejected approval subscription.** Errors for flat requests now show which identifiers to send. Use `approval_id` alone or pair `profile` with `session_id`. Valid subscriptions and permissions are unchanged. [Examples](docs/mcp-events-slices.md#approval-subscription-examples) · [#262](https://github.com/HearthCore/hermcp/issues/262) · [#289](https://github.com/HearthCore/hermcp/pull/289)
 
-## [0.2.8]
+## [0.2.8] - 2027-01-01
 
 ### Changed
 
 - Ledger session status labels and field help clarify recency, origin and client attribution in German or English ([#257](https://github.com/HearthCore/hermcp/issues/257)).
 
-## [0.2.7]
+## [0.2.7] - 2026-12-29
 
 ### Added
 
@@ -62,7 +64,7 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
   ([#266](https://github.com/HearthCore/hermcp/issues/266)): its argument `_meta` used the MCP protocol's own name. It
   is now `provenance`; `_meta: true` is still accepted. An object or `null` under `_meta` is ignored on every tool.
 
-## [0.2.6]
+## [0.2.6] - 2026-12-28
 
 ### Added
 
@@ -112,7 +114,7 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 - The tool surface and status docs describe the client-visible changes since the [v0.2.5 tag](https://github.com/HearthCore/hermcp/tree/v0.2.5).
 
-## [0.2.5]
+## [0.2.5] - 2026-12-28
 
 ### Changed
 
@@ -254,7 +256,7 @@ Hardening release. Four things can need action: list extra systemd units in `HER
 - **The HTTP transport hop and scope enforcement are fixture-only:** the real HTTP hop and `SessionAuthority` scope enforcement are covered by fixtures and fake-gateway tests, not by a live end-to-end run against a real gateway.
 - **Answer authorization is outside the `clarify` scope:** the `clarify` scope governs the question text. Answer authorization is separate and is not covered by it. Review the current scopes before enabling. A tighter answer-scope policy is follow-up work, not part of this release.
 
-## [0.2.1] - 2026-12-26
+## [0.2.1] - 2026-12-27
 
 Security release. Update and restart hermcp, then check `mcp_list`, `hooks`, `quick_commands` and your cron jobs for entries you did not add.
 
@@ -272,7 +274,7 @@ Security release. Update and restart hermcp, then check `mcp_list`, `hooks`, `qu
 
 - Native, durable lifecycle event subscriptions for authorized operators (H.E.R.MCP service recovery, gateway restart requests/recovery and native Hermes update outcomes) ([#191](https://github.com/HearthCore/hermcp/issues/191)).
 
-## [0.2.0]
+## [0.2.0] - 2026-12-24
 
 ### Release highlights
 

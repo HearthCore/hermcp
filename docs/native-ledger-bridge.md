@@ -1,12 +1,11 @@
-# Native Ledger route: two separate questions
+# Native Ledger preview in Hermes WebApp
 
-**Verdict: a read-only native route is feasible on the supported contract — by bridge, not by
-ticket forwarding.** The route reports Ledger status; it does not open a browser Ledger session on
-its own.
+The [Ledger preview tab](ledger.md#native-hermes-webapp-preview-bounded) checks the standalone Ledger connection. The native route verifies the caller and primary profile first. The local Unix socket then verifies the connecting process and returns limited status information. Neither step starts a standalone browser session.
 
-The correction this document carries, after review: **who is calling and whether the Ledger is
-reachable are two different questions.** An earlier version let the socket's peer credential answer
-both, which was wrong — see "What the peer credential is not".
+## How the two reads work
+
+1. The dashboard requests `GET /api/plugins/hermcp/ledger`. A missing identity returns 401, a secondary profile returns 403 and a failed bridge read returns 503.
+2. When the Ledger is published, the dashboard requests `GET /api/plugins/hermcp/ledger/projections`. The route checks access again and returns only `window_hours` and `sessions_bound`.
 
 ## What #228 got right, and the one thing it did not use
 
@@ -48,14 +47,15 @@ the guard passed. So:
 The order and the sources are the ones `web_server_sessions._session_mutation_context` already
 uses, not a new rule. A request admitted only by the last two is refused with `401`.
 
-## What this branch adds
+## Implementation
 
 | Piece | Role |
 |---|---|
 | `ledger_bridge.py` | `0600` AF_UNIX socket in hermcp's data dir; `SO_PEERCRED` uid check before any byte is read; two read ops (`status`, `projections`); bounded request **and response** size, per-connection timeout, bounded concurrent handlers; a live socket is never unlinked; no global umask |
 | `server.py` lifespan | `publish(settings, registry)` then `start(...)` — the projections are the process's real objects, so there is no separate module that can be missing |
 | `dashboard/plugin_api.py` | the route: principal first, bridge second; `401` without a typed principal, `503` when the bridge cannot answer; the blocking socket call is offloaded off the event loop |
-| `dashboard/manifest.json` | `name` **is the plugin's directory name** (`hermcp`) and `api` is the only key — Hermes refuses a foreign name or an invented key |
+| `dashboard/manifest.json` | Registers the `hermcp` plugin, the `/hermcp-ledger` tab, the JavaScript entry point and the API module. |
+| `dashboard/ledger-preview.js` | Uses the host SDK's authenticated fetch on open and manual refresh. |
 
 ## Modes
 
@@ -91,8 +91,6 @@ exercises the real import path (`spec_from_file_location`, so no parent package)
 fields refused, a foreign peer uid gets nothing, malformed and oversized input dropped, owner-only
 mode, and no write entry point at all.
 
-## What remains unproven
+## Verification limits
 
-A **rendered tab in a real browser**. These tests prove discovery, import, mount, the principal
-decision and the bridge round trip; they do not prove a UI, so no tab is claimed. A browser Ledger
-*session* minted through this route also remains contract work on the Hermes side.
+The [0.2.9 integration](release-notes-0.2.9.md) was exercised in a native WebApp, including refusal of anonymous requests. The mounted route tests cover tab discovery and reads from the published bridge. [JavaScript tests](../tests/test_ledger_js.mjs) cover the preview states. This evidence does not establish Desktop transport compatibility or a production rollout. No login ticket or standalone session passes through the preview.

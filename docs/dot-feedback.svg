@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="184" viewBox="0 0 800 184" role="img" aria-labelledby="title description">
+  <title id="title">From your Dot to Hermes and back</title>
+  <desc id="description">You and your Dot delegate work through H.E.R.MCP. Signed updates on subscribed events return to your Dot for review. Approval requires a separate authorized decision.</desc>
+  <defs>
+    <marker id="go" markerWidth="6" markerHeight="6" refX="6" refY="3" orient="auto"><path d="M0 0L6 3 0 6Z" fill="#00ff41"/></marker>
+    <marker id="back" markerWidth="6" markerHeight="6" refX="6" refY="3" orient="auto"><path d="M0 0L6 3 0 6Z" fill="#66d9d4"/></marker>
+    <style>
+      text {text-anchor:middle;font:15px Sora,'DejaVu Sans',sans-serif;fill:#d6e4d8}
+      .name {font:700 18px 'JetBrains Mono','DejaVu Sans Mono',monospace;fill:#00ff41}
+      .status {fill:#66d9d4;font-weight:600}
+    </style>
+  </defs>
+  <rect width="800" height="184" rx="14" fill="#070a08"/>
+  <g fill="#101711" stroke="#39804b">
+    <rect x="18" y="18" width="212" height="74" rx="10"/>
+    <rect x="294" y="18" width="212" height="74" rx="10"/>
+    <rect x="570" y="18" width="212" height="74" rx="10"/>
+  </g>
+  <text class="name" x="124" y="49">You + your Dot</text>
+  <text x="124" y="73">Delegate or respond</text>
+  <text class="name" x="400" y="49">H.E.R.MCP</text>
+  <text x="400" y="73">Check permissions</text>
+  <text class="name" x="676" y="49">Hermes</text>
+  <text x="676" y="73">Run the task</text>
+  <g fill="none" stroke-width="2.5">
+    <path d="M230 55H294" stroke="#00ff41" marker-end="url(#go)"/>
+    <path d="M506 55H570" stroke="#00ff41" marker-end="url(#go)"/>
+    <path d="M676 92V127Q676 143 660 143H140Q124 143 124 127V92" stroke="#66d9d4" stroke-dasharray="7 4" marker-end="url(#back)"/>
+  </g>
+  <text class="status" x="400" y="128">Completed · Failed · Approval needed · Question</text>
+  <text x="400" y="169">Signed updates via H.E.R.MCP · subscribed events only</text>
+</svg>

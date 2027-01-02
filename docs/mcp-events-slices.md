@@ -32,6 +32,17 @@ In `adapters/mcp_events.py`, add to `SELECTORS` a `SelectorDefinition(keys, vali
 
 Trusted producers call `Inbox.append_typed_event(*, name, identity, observed_at, selectors, payload, db=None)`. Supply the persisted source identity (unique within the event type), observation time in Unix seconds, and a mapping from each applicable selector kind to its exact keys. Pass the current SQLite writer transaction for Inbox-owned changes. The first retained append persists the timestamp and fans out atomically into the existing outbox; duplicate appends do not replay history. These rows are excluded from normal Inbox reads and have a separate retention budget in the same event table. Pending deliveries protect their source event in either partition.
 
+### Approval subscription examples
+
+For a flat `events/subscribe` request, choose an event advertised by `events/list` and **one** identifier set. These are selection fragments for `hermes.approval.decided`. Keep your required `delivery` configuration alongside them.
+
+| Scope | Selection fragment |
+|---|---|
+| One approval | `{"name":"hermes.approval.decided","arguments":{"approval_id":"req1"}}` |
+| One session in a specific profile | `{"name":"hermes.approval.decided","arguments":{"profile":"default","session_id":"sess1"}}` |
+
+Replace the sample IDs with nonempty identifiers from your own authorized records. Sending only `session_id`, mixing both sets or using wildcards fails validation. Since 0.2.9 the flat approval error lists the accepted alternatives. The typed form and permission checks are unchanged. If a valid request is denied, verify the key's access to the target. An event never grants authority to [decide an approval](approvals.md).
+
 ## File ownership and integration order
 
 Each slice owns its new producer, registrations and tests. The only allowed edits to shared code are the slice's import and designated `SELECTORS` slot in `adapters/mcp_events.py`, plus the source wiring below. Keep implementations out of those shared files.
