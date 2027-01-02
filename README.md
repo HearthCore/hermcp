@@ -235,6 +235,8 @@ Scope changes keep the existing token valid. Lists passed to `keys scopes` repla
 
 ### 3. Remote access on your existing Hermes hostname
 
+For a private OpenAI connection, follow the [Secure MCP Tunnel guide](docs/openai-setup.md) instead of publishing the MCP route.
+
 Use your existing trusted HTTPS reverse proxy. Where you already publish Hermes Webapp, **prefer the same hostname** with a separate path-routed MCP backend. You do not need a new domain or a second Hermes instance.
 
 ```mermaid
@@ -308,6 +310,8 @@ Do not log or publish secrets.
 [Setup skill](skills/setup/SKILL.md) · [Extended reference](docs/README-extended.md) · [Development agent instructions](AGENTS.md)
 
 ## Connect an AI client
+
+**OpenAI Dots and Codex** · [Set up a private plugin with Secure MCP Tunnel and OAuth](docs/openai-setup.md). Includes endpoint routing, key permissions and a read-only connection check.
 
 The server runs Streamable HTTP MCP at `/mcp`. Use a securely published URL such as `https://mcp.example.com/mcp`, or `http://127.0.0.1:9230/mcp` locally.
 
