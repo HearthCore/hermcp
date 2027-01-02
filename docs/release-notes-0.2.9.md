@@ -1,20 +1,45 @@
-# H.E.R.MCP 0.2.9 — Check Ledger status from Hermes WebApp
+# H.E.R.MCP 0.2.9 — From delegating work to tracking the outcome
 
-You can now check whether Hermes WebApp can reach your standalone Ledger without leaving the dashboard. If you build an MCP client, failed approval subscriptions now tell you which identifiers to send.
+A specialist takes your task, delegates a step and then goes quiet. Did the worker fail, ask a question or stop for approval? Did your client miss an update?
 
-**Upgrading from 0.2.8?** Existing MCP clients can keep their keys and valid subscriptions. The preview is optional. You can continue using the `ledger` digest without enabling the browser UI.
+Since 0.2.0, H.E.R.MCP has added ways to answer each question. You can inspect the run, find a pending decision, follow a delegated worker through its workstream and check delivery of supported events. Each read and decision stays within the permissions of your key.
 
-## New · Check the Ledger connection
+## Changes since 0.2.0
 
-1. On a compatible Hermes WebApp with the H.E.R.MCP dashboard plugin enabled, sign in with access to the primary profile.
-2. Open **Ledger preview** (`/hermcp-ledger`) and select **Refresh status**.
-3. Look for **Available**, the configured time window in hours and whether the session registry is connected.
+Dates are GitHub publication dates in UTC. The first release is included as a baseline.
 
-**Available** means the bridge answered. It tells you nothing about whether a particular run finished. To inspect sessions, use the standalone Ledger with its own access checks. The preview shows no session contents, cannot decide approvals and never creates a browser session.
+| Released | Milestone | What changed for you |
+|---|---|---|
+| 24 Dec 2026 · [0.2.0](https://github.com/HearthCore/hermcp/releases/tag/v0.2.0) | **Delegate from your client** | Connect OpenAI Dots or another compatible MCP client with OAuth or a scoped key. Send work to Hermes and follow runs, sessions and direct workstream members through supported events. |
+| 27 Dec · [0.2.1](https://github.com/HearthCore/hermcp/releases/tag/v0.2.1) | **Keep configuration changes within scope** | Remote MCP setup became HTTP-only. Command-running configuration was locked down. Operators gained durable gateway recovery and update notifications, and workstreams retained evidence linking a run to its session. |
+| 27 Dec · [0.2.2](https://github.com/HearthCore/hermcp/releases/tag/v0.2.2) | **Unblock a waiting run** | Answer a clarification on the original run. Separately, an opt-in approval request lets an owner review a call that needs admin access. A clarification answer grants no approval. |
+| 27 Dec · [0.2.3](https://github.com/HearthCore/hermcp/releases/tag/v0.2.3) | **Review decisions in the browser** | Owners gained optional Hermes OIDC sign-in and a dedicated `/approvals` page. The mapped key still needs explicit permission to decide requests. |
+| 27 Dec · [0.2.4](https://github.com/HearthCore/hermcp/releases/tag/v0.2.4) | **See work in chat** | Clients with MCP Apps can display a read-only Workboard for ongoing work and a Ledger card for a quick summary. Other clients can still read the tool results. |
+| 28 Dec · [0.2.5](https://github.com/HearthCore/hermcp/releases/tag/v0.2.5) | **Restore sign-in and speed up discovery** | Configured browser sign-in started working on both standalone pages. `tools_list` stopped launching the CLI on every request, and diagnostics learned to recognize a gateway-hosted dashboard. |
+| 28 Dec · [0.2.6](https://github.com/HearthCore/hermcp/releases/tag/v0.2.6) | **Find the right tool and diagnose failures** | `hermes_guide` and MCP prompts help clients choose tools. Workboard gained health and failure information. Gateway checks flag repeated plugin crashes, and paused jobs no longer inflate failure counts. |
+| 29 Dec · [0.2.7](https://github.com/HearthCore/hermcp/releases/tag/v0.2.7) | **Trace a task through delegation** | Run results distinguish acceptance, execution and completion. Workstreams surface verified worker failures and approval waits. You can inspect session context, list open decisions and check event delivery. Failed reads no longer look like an empty queue. |
+| 1 Jan 2027 · [0.2.8](https://github.com/HearthCore/hermcp/releases/tag/v0.2.8) | **Understand session activity** | English and German labels explain when a session was active, where it started and which client was involved. |
+| 2 Jan · [0.2.9](https://github.com/HearthCore/hermcp/releases/tag/v0.2.9) | **Correct subscription errors** | Approval subscription errors now spell out the accepted identifiers. An optional WebApp tab also checks the standalone Ledger connection. |
 
-If the bridge is unavailable, check that the standalone service is running with `HERMCP_LEDGER=1`. If access is denied, check the signed-in identity and profile. [Preview setup and troubleshooting](https://github.com/HearthCore/hermcp/blob/main/docs/ledger.md#native-hermes-webapp-preview-bounded)
+## When a delegated task goes quiet
 
-## Fixed · Correct a rejected approval subscription
+1. **Check the run.** Read `chat_run_status` and inspect `outcome` before retrying. An accepted request can still be waiting to execute.
+2. **Find the blocker.** Inspect the linked session with `sessions_get` and `inspect=true`. If a worker needs input, use `clarify_pending` to find the question or `approvals_pending` to find a permission request. Check for unread runs before concluding that nothing is waiting.
+3. **Check the return path.** For a supported subscription, `events_delivery_status` shows retries and abandoned deliveries. A callback accepting a notification confirms delivery to that endpoint. Read the underlying run to confirm the result.
+
+[Run outcomes](https://github.com/HearthCore/hermcp/blob/v0.2.9/docs/result-contract.md) · [Session inspection](https://github.com/HearthCore/hermcp/blob/v0.2.9/docs/session-inspection.md) · [Open decisions](https://github.com/HearthCore/hermcp/blob/v0.2.9/docs/decisions.md) · [Event delivery](https://github.com/HearthCore/hermcp/blob/v0.2.9/docs/mcp-events-slices.md#delivery-health-and-recovery-267)
+
+## Upgrading from an earlier 0.2 release
+
+- **From 0.2.0**, review remote configuration writes and move stdio server setup to the local `hermes mcp add` command. Recreate subscriptions that use retired lifecycle event names. Review existing MCP servers, hooks, quick commands and cron jobs for unexpected entries.
+- **From 0.2.0 or 0.2.1**, check custom service units against `HERMCP_OPS_UNITS`. Review automation that uses `tools_enable` or `secret_set` with a write key. Some operations now require admin access.
+- **From 0.2.8**, keep existing keys and valid subscriptions. The WebApp preview is optional.
+
+[Full comparison from 0.2.0 to 0.2.9](https://github.com/HearthCore/hermcp/compare/v0.2.0...v0.2.9) · [Detailed changelog](https://github.com/HearthCore/hermcp/blob/main/CHANGELOG.md)
+
+## What changed in 0.2.9
+
+### Fixed · Correct a rejected approval subscription
 
 Previously, a client could receive only “unsupported event or arguments” when it sent the wrong identifiers. The error now lists both accepted alternatives for the flat `name` and `arguments` form. For example, when subscribing to `hermes.approval.decided`, choose one row.
 
@@ -24,6 +49,10 @@ Previously, a client could receive only “unsupported event or arguments” whe
 | Approvals in one session | `{"profile":"default","session_id":"sess1"}` |
 
 Replace the examples with your own identifiers. A session ID alone is incomplete. Combining all three fields also fails. The fix changes the message only. Receiving an event never grants permission to decide an approval.
+
+### New · Check connectivity from Hermes WebApp
+
+With the dashboard plugin enabled, sign in with access to the primary profile and choose **Ledger preview → Refresh status**. The tab reports availability, the time window and whether the session registry is connected. Session details and sign-in stay in the standalone Ledger. [Preview setup and troubleshooting](https://github.com/HearthCore/hermcp/blob/main/docs/ledger.md#native-hermes-webapp-preview-bounded)
 
 ## Compatibility and verification
 

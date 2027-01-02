@@ -6,7 +6,7 @@
 
 **H.E.R.MCP (Hermes Environment Remote MCP)** connects your personal or specialist Hermes agents to MCP clients, without giving those clients direct shell access to the host. Ask from ChatGPT, your Dot, Claude, Codex or another compatible client; Hermes does the authorized work on your own infrastructure.
 
-> **H.E.R.MCP 0.2.9.** Check the Ledger connection in Hermes WebApp and see which IDs a rejected approval subscription needs. [What changed and how to upgrade](docs/release-notes-0.2.9.md)
+> **H.E.R.MCP 0.2.9.** Follow delegated work from the first request to the final result. See when a worker needs input, answer a clarification and check whether an event reached your client. [Release timeline since 0.2.0](docs/release-notes-0.2.9.md#changes-since-020) · [Upgrade guide](docs/release-notes-0.2.9.md#upgrading-from-an-earlier-02-release)
 
 This independent community project has no affiliation with or endorsement from Nous Research or OpenAI.
 
