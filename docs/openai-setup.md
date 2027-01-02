@@ -43,17 +43,17 @@ Save the one-time `hmcp_…` value in a password manager for step 4. Never paste
 
 ```bash
 hermes hermcp keys create --name openai-operator --access admin \
-  --profiles '*' --toolsets '*' --approvals --expires 30d
+  --profiles '*' --toolsets '*' --approvals
 ```
 
 **Project coordinator** · Chats, sessions and Kanban without installation administration.
 
 ```bash
 hermes hermcp keys create --name openai-project --access write \
-  --profiles '*' --toolsets status,profiles,chat,sessions,kanban,inbox --expires 30d
+  --profiles '*' --toolsets status,profiles,chat,sessions,kanban,inbox
 ```
 
-Both keys expire after 30 days. OAuth inherits the [key permissions](keys-and-scopes.md).
+**Optional expiry.** These API keys have no expiration date by default. To limit a key to 30 days, append `--expires 30d` to the last line of either command. OAuth inherits the [key permissions](keys-and-scopes.md).
 
 ## 2. Route HTTPS through your preferred proxy
 

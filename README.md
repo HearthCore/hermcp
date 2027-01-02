@@ -174,7 +174,7 @@ Delegation uses the chat and Kanban tools, not a separate delegation toolset. Ch
 | Key profile | Access | Scope |
 |---|---|---|
 | **Global admin** | Admin | All agents and toolsets; trusted owners only |
-| **Read-only monitoring** | Read | Status, sessions, cron and Kanban; expires after 30 days |
+| **Read-only monitoring** | Read | Status, sessions, cron and Kanban |
 | **Specific agent** | Write | One agent's chat, Kanban, sessions and status |
 
 <details>
@@ -187,7 +187,7 @@ hermes hermcp keys create --name owner-admin --access admin \
 
 # Read-only monitoring
 hermes hermcp keys create --name monitoring --access read \
-  --toolsets status,sessions,cron,kanban --expires 30d
+  --toolsets status,sessions,cron,kanban
 
 # One strictly bound agent (replace researcher with your agent)
 hermes hermcp keys create --name researcher-assistant --access write \
@@ -204,7 +204,7 @@ hermes hermcp keys create --name researcher-assistant --access write \
 | `--profile` / `--profiles` | One strictly bound agent / allowed agent list |
 | `--toolsets` | Allowed toolsets; omitted toolsets are excluded |
 | `--deny-tools` | Explicitly blocked individual tools (overrides the allowlist) |
-| `--expires` | Optional expiry, e.g. `30d` |
+| `--expires` | No expiry by default. Append `--expires 30d` for a 30-day key. |
 
 > Even global admin does not automatically grant approval access, secret writes, dangerous actions, inbox event injection or permanent approval decisions. These require explicit opt-ins; permanent decisions also require admin access. OAuth inherits the selected key's scopes.
 
