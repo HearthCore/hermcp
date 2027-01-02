@@ -1,7 +1,7 @@
 {
   "name": "hermcp",
   "label": "Ledger preview",
-  "description": "Read-only preview of the standalone Ledger connection. No browser-session handoff.",
+  "description": "Check the standalone Ledger connection in Hermes WebApp. This read-only preview shows status only; Ledger sign-in stays separate.",
   "icon": "Activity",
   "tab": {
     "path": "/hermcp-ledger",

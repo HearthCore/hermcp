@@ -6,6 +6,12 @@ For the original detailed chronology, fixes, tests and commit-level links, see t
 
 ## [Unreleased]
 
+## [0.2.9]
+
+### Added
+
+- An enabled Hermes WebApp dashboard plugin can show a read-only Ledger connection/status preview using existing access checks, without a standalone Ledger browser-session handoff ([#290](https://github.com/HearthCore/hermcp/pull/290), [#291](https://github.com/HearthCore/hermcp/pull/291)).
+
 ### Fixed
 
 - Invalid flat approval event selectors name the accepted key alternatives in the validation error without changing permissions or subscription identity ([#262](https://github.com/HearthCore/hermcp/issues/262)).
