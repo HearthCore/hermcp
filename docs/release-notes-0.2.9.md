@@ -14,6 +14,16 @@ Imagine you are preparing a release. You can ask your Dot to use all three workf
 
 A fresh session has its own conversation history. Starting one does not automatically create a parent–child relationship in Hermes. Link the run and its related cards to a workstream to track them together.
 
+### Get updates back in your Dot conversation
+
+**Ask once and stay in the loop.** With [MCP Events](https://developers.openai.com/plugins/build/mcp-events) enabled, your OpenAI Dot can subscribe to supported updates across these workflows. When a run finishes, fails or needs an approval or clarification, your Dot can check the details with its existing permissions and bring the next step back to you.
+
+![You and your Dot delegate work through H.E.R.MCP to Hermes. Signed updates return to your Dot for review.](https://raw.githubusercontent.com/HearthCore/hermcp/d0ad556754d944f33739a31eba2b010841d9e60f/docs/dot-feedback.svg)
+
+Talk it through [on a live call](https://developers.openai.com/training/walkthroughs/dots/reach-your-dot), or catch up later in your Dot’s native task cards and Activity view where available. Each approval still requires a separate authorized decision.
+
+> “Follow the migration review. Tell me if it fails, bring any questions or approval requests to me, and summarize the findings when it finishes.”
+
 ## Manage the installation from chat
 
 Ask your agent to check gateway health, identify a repeatedly crashing plugin or inspect failed scheduled jobs. With the appropriate permissions, it can also change a schedule. Give a monitoring client read-only access and reserve changes for a separately scoped key.
